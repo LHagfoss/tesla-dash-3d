@@ -1,0 +1,38 @@
+# Footage, frames, scenes and model weights stay out of git
+data/
+clips/
+TeslaCam/
+scene/
+scenes/
+out/
+scratch/
+*.mp4
+*.mov
+*.h264
+*.ply
+*.splat
+*.spz
+*.ksplat
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# JS / Rust
+node_modules/
+dist/
+target/
+
+# Local
+.env
+.env.*
+.DS_Store
+.claude/settings.local.json
