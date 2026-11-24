@@ -7,8 +7,8 @@ view: the car seen from behind and above, with the road, lanes, other vehicles
 and surroundings around it, in the spirit of the FSD v15 visualisation
 ("Reality View"). The input is the car's own camera footage.
 
-The project is at day zero. Nothing is decided beyond what is written under
-"Decisions". Read `docs/` before proposing an architecture.
+Read `docs/STATUS.md` first, then `docs/PLAN.md`. Nothing is decided beyond
+what is written under "Decisions".
 
 These repository instructions take precedence over generic skills or workflow
 recipes when they conflict.
@@ -42,11 +42,13 @@ Record a decision here in one line and its reasoning in `docs/decisions/`
 
 - Offline replay of USB dashcam clips is the first target (see above).
 - dashsplat is a reference, not a dependency or a base to fork (see below).
+- All Rust: one Cargo workspace, the `tdash` CLI and a Bevy viewer sharing
+  `crates/core` (`docs/decisions/0001`).
+- Diffusion is inference only: a fast pretrained one-step model polishes
+  rendered frames as the last layer; no training (`docs/decisions/0002`).
 
-Open, ask the user before settling: the stack (web viewer vs native, Python
-vs Rust for the pipeline), how much of the scene is reconstructed versus drawn
-as clean stand-in models (the FSD look is mostly the latter), and the car's
-hardware (HW3 four cameras or HW4 six; check before writing camera code).
+Open, ask the user before settling: the car's hardware (HW3 four cameras or
+HW4 six; check before writing camera code).
 
 ## Reference repositories (outside this repo)
 
@@ -132,3 +134,16 @@ also their working machine.
 Do not start delegate threads or subagents unless the user asks. When they
 do, keep each task small with its own worktree and disjoint files, repeat the
 rules above in the prompt and tell it to read this file.
+
+## Start here
+
+Read `docs/STATUS.md` (where we are, the next step), then `docs/PLAN.md`
+(architecture and milestones). Before ending a session, update
+`docs/STATUS.md`: what changed, the exact next step, blockers. Keep it under
+a page so a fresh agent or a compacted thread can pick up from it alone.
+
+## Checks
+
+- `cargo check --workspace` and `cargo fmt --all -- --check` before a commit.
+- Tests that need real footage read it from `data/` and skip when it is
+  missing; never commit footage.
