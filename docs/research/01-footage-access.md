@@ -12,7 +12,7 @@ behind, through a Raspberry Pi pretending to be the USB drive.
 | Route | Live? | Notes |
 |---|---|---|
 | USB drive (`TeslaCam/`) read after the drive | No | The base route. One-minute H.264 clips per camera; front 2896x1876, others 1448x938 on HW4. Carries SEI telemetry since firmware 2025.44.25. |
-| dashcam.tesla.com / in-car Dashcam app | No | Needed to decrypt clips when encryption is on. Check that downloads from it keep the SEI telemetry. |
+| dashcam.tesla.com / in-car Dashcam app | No | Not a cloud copy: you drag files from the USB drive into the page, it fetches your account's keys and decrypts in the browser; nothing is uploaded. Needed to decrypt clips when encryption is on. Check that its downloads keep the SEI telemetry (`tdash probe`). |
 | Tesla phone app export | No | Strips the SEI telemetry on iOS and Android (teslamotors/dashcam issues #10, #12). Do not use. |
 | Tesla app Sentry "Live Camera" | Parked only | Phone app only, no API. |
 | Fleet API / Fleet Telemetry | Data only | Speed, location, state; no video. Could feed a live HUD, not the 3D scene. |
@@ -21,6 +21,9 @@ behind, through a Raspberry Pi pretending to be the USB drive.
 
 ## Encryption (firmware 2026.20 and later)
 
+- There is no cloud copy of dashcam footage to download. Tesla does not
+  upload clips; the USB drive is the only source. Encryption only matters on
+  2026.20+; on older firmware the clips are plain MP4.
 - Dashcam clips are encrypted by default and tied to the Tesla account; a USB
   drive read on a computer shows unplayable files.
 - Turn it off in Controls > Safety > Encrypt Dashcam Recordings, or decrypt
@@ -44,6 +47,8 @@ behind, through a Raspberry Pi pretending to be the USB drive.
 
 ## Sources
 
+- [Tesla Oracle: decrypting clips with dashcam.tesla.com](https://www.teslaoracle.com/2026/06/06/heres-how-to-use-teslas-online-tool-to-unlock-encrypted-dashcam-video-clips-update-2026-20-or-later/)
+- [teslamotors/dashcam](https://github.com/teslamotors/dashcam) (`dashcam.proto`, SEI layout; no licence file, so we reimplement from the format rather than copy code)
 - [Not a Tesla App: dashcam encryption in 2026.20](https://www.notateslaapp.com/news/4225/tesla-enables-dashcam-clip-encryption-in-update-202620)
 - [Not a Tesla App: web dashcam viewer](https://www.notateslaapp.com/news/4236/tesla-launches-new-web-based-dashcam-viewer)
 - [Tesla Oracle: 2026.20 release notes](https://www.teslaoracle.com/2026/06/02/tesla-update-2026-20-improves-parental-controls-and-encrypts-dashcam-footage-release-notes-rollout-status/)

@@ -34,7 +34,7 @@ layers exist:
 ```
 data/drives/<id>/          git-ignored
   drive.json               manifest: clips, cameras, firmware, stages run
-  telemetry.*              per-frame speed, heading, GPS, steering, AP state
+  telemetry.jsonl          per-frame speed, heading, GPS, steering, AP state
   stages/<name>/           one folder per stage, with its own small manifest
 ```
 
@@ -78,7 +78,7 @@ The viewer composes layers; each milestone adds one.
 - [ ] **M0 Footage**: check HW3 or HW4 and firmware (SEI needs 2025.44.25+),
       turn off dashcam encryption, copy 5-10 minutes of `RecentClips` into
       `data/`.
-- [ ] **M1 Ingest**: `tdash ingest <folder>` groups clips into a drive,
+- [~] **M1 Ingest** (code done, untested on real footage): `tdash ingest <folder>` groups clips into a drive,
       parses SEI telemetry, writes `drive.json`; `tdash info` prints
       duration, cameras, distance and the GPS track.
 - [ ] **M2 Replay**: Bevy viewer moves an ego car model along the real path

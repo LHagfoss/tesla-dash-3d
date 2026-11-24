@@ -1,4 +1,8 @@
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use tdash_core::Camera;
+use tdash_ingest as ingest;
 
 #[derive(Parser)]
 #[command(
@@ -12,16 +16,139 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Group a folder of dashcam clips into a drive and parse its telemetry
-    Ingest { folder: std::path::PathBuf },
+    /// Group a folder of dashcam clips into drives and parse their telemetry
+    Ingest {
+        /// A TeslaCam folder or any folder holding its clips
+        folder: PathBuf,
+        /// Where drive folders are written
+        #[arg(long, default_value = "data/drives")]
+        out: PathBuf,
+    },
     /// Print a summary of an ingested drive
-    Info { drive: std::path::PathBuf },
+    Info {
+        drive: PathBuf,
+        /// Also print the GPS track as CSV, one point per second
+        #[arg(long)]
+        track: bool,
+    },
+    /// Check one MP4: frame count and whether it carries SEI telemetry
+    Probe { clip: PathBuf },
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Ingest { .. } | Command::Info { .. } => {
-            anyhow::bail!("not implemented yet (milestone M1)")
+        Command::Ingest { folder, out } => run_ingest(&folder, &out),
+        Command::Info { drive, track } => run_info(&drive, track),
+        Command::Probe { clip } => run_probe(&clip),
+    }
+}
+
+fn run_ingest(folder: &Path, out: &Path) -> Result<()> {
+    let drives = ingest::scan(folder)?;
+    if drives.is_empty() {
+        bail!(
+            "no dashcam clips (YYYY-MM-DD_HH-MM-SS-<camera>.mp4) under {}",
+            folder.display()
+        );
+    }
+    for mut drive in drives {
+        let (samples, warnings) = ingest::parse_telemetry(&mut drive);
+        for w in &warnings {
+            eprintln!("warning: {}: {}", w.clip, w.message);
+        }
+        let dir = out.join(&drive.id);
+        ingest::write_drive(&dir, &drive, &samples)?;
+        let t = drive.telemetry.clone().unwrap_or_default();
+        println!(
+            "{}  {} clips  {} cameras  {} samples  {:.1} km  -> {}",
+            drive.id,
+            drive.clips.len(),
+            drive.cameras.len(),
+            t.samples,
+            t.distance_m / 1000.0,
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_info(dir: &Path, track: bool) -> Result<()> {
+    let drive = ingest::read_drive(dir)?;
+    let t = drive
+        .telemetry
+        .clone()
+        .context("drive.json has no telemetry summary; run tdash ingest again")?;
+    let cams: Vec<_> = drive.cameras.iter().map(|c| c.file_suffix()).collect();
+    let hw = match drive.cameras.len() {
+        6 => " (six cameras: HW4)",
+        4 => " (four cameras: HW3)",
+        _ => "",
+    };
+    println!("drive      {}", drive.id);
+    println!("clips      {}", drive.clips.len());
+    println!("cameras    {}{hw}", cams.join(", "));
+    println!("duration   {}", hms(t.duration_s));
+    println!(
+        "samples    {} ({} frames without SEI)",
+        t.samples, t.frames_without_sei
+    );
+    println!("distance   {:.2} km", t.distance_m / 1000.0);
+    println!("max speed  {:.0} km/h", f64::from(t.max_speed_mps) * 3.6);
+    println!("autopilot  {:.0}% of samples", t.autopilot_share * 100.0);
+    match t.bounds {
+        Some([a, b, c, d]) => println!("gps box    {a:.5},{b:.5} .. {c:.5},{d:.5}"),
+        None => println!("gps box    no fix"),
+    }
+    let missing_front = drive
+        .clips
+        .iter()
+        .filter(|c| !c.files.iter().any(|f| f.camera == Camera::Front))
+        .count();
+    if missing_front > 0 {
+        println!("note       {missing_front} clip sets have no front camera");
+    }
+
+    if track {
+        println!("\nt_s,lat,lon,speed_kmh,heading_deg");
+        let mut next = f64::MIN;
+        for s in ingest::read_telemetry(dir)?.iter().filter(|s| s.has_fix()) {
+            if s.t_s >= next {
+                println!(
+                    "{:.1},{:.7},{:.7},{:.1},{:.1}",
+                    s.t_s,
+                    s.lat,
+                    s.lon,
+                    f64::from(s.speed_mps) * 3.6,
+                    s.heading_deg
+                );
+                next = s.t_s + 1.0;
+            }
         }
     }
+    Ok(())
+}
+
+fn run_probe(path: &Path) -> Result<()> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let clip = ingest::sei::parse_clip(&data)?;
+    let n = clip.frames.len();
+    let with = clip.with_sei();
+    println!("frames     {n}");
+    println!("with SEI   {with}");
+    if let Some(last) = clip.frames.last() {
+        println!("length     {:.2} s", last.t_s);
+    }
+    match clip.frames.iter().find_map(|f| f.sei.as_ref()) {
+        Some(m) => println!("first SEI  {m:?}"),
+        None => println!(
+            "no SEI: needs firmware 2025.44.25+, a file straight off the USB drive \
+             (not a phone-app export), and the car not parked"
+        ),
+    }
+    Ok(())
+}
+
+fn hms(s: f64) -> String {
+    let s = s.max(0.0).round() as u64;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
