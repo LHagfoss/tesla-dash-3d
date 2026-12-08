@@ -58,3 +58,16 @@ behind, through a Raspberry Pi pretending to be the USB drive.
 - [Tesla manual: USB drive requirements](https://www.tesla.com/ownersmanual/model3/en_sg/GUID-F311BBCA-2532-4D04-B88C-DBA784ADEE21.html)
 - `~/code/dashsplat/research/01-tesla-cameras-and-reality-view.md` (camera
   sizes, SEI fields, app exports stripping SEI)
+
+## Public sample clips (checked 2026-12-08)
+
+Almost nothing public carries SEI: shared videos are re-encoded. The one
+real set found is `TayZak/TeslaClip` on GitHub (the demo behind tesclip.com):
+one 30 s HW3 drive from 2025-12-21, four cameras, SEI on every frame. No
+licence, so local testing only. Checked without success: dashsplat and
+forks, `teslamotors/dashcam`, about 120 repos using `dashcam.proto`
+(trees and releases), Hugging Face, Kaggle, Roboflow, archive.org, and the
+viewer sites (tslacam, exportdash, cardboardbrick, tesla-atlas, decoder
+sites). `Guyungy/Tesla-cam` and `joekiller/VideoSpeedTracker` ship
+stand-in clips without SEI.
+
