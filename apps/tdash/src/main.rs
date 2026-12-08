@@ -18,7 +18,8 @@ struct Cli {
 enum Command {
     /// Group a folder of dashcam clips into drives and parse their telemetry
     Ingest {
-        /// A TeslaCam folder or any folder holding its clips
+        /// A TeslaCam folder or any folder holding its clips, or a dataset
+        /// folder (`videos/metadata.jsonl` + `data/telemetry.parquet`)
         folder: PathBuf,
         /// Where drive folders are written
         #[arg(long, default_value = "data/drives")]
@@ -44,6 +45,13 @@ fn main() -> Result<()> {
 }
 
 fn run_ingest(folder: &Path, out: &Path) -> Result<()> {
+    if ingest::dataset::is_dataset(folder) {
+        let (drive, samples) = ingest::dataset::load(folder)?;
+        let dir = out.join(&drive.id);
+        ingest::write_drive(&dir, &drive, &samples)?;
+        report(&drive, &dir);
+        return Ok(());
+    }
     let drives = ingest::scan(folder)?;
     if drives.is_empty() {
         bail!(
@@ -58,18 +66,22 @@ fn run_ingest(folder: &Path, out: &Path) -> Result<()> {
         }
         let dir = out.join(&drive.id);
         ingest::write_drive(&dir, &drive, &samples)?;
-        let t = drive.telemetry.clone().unwrap_or_default();
-        println!(
-            "{}  {} clips  {} cameras  {} samples  {:.1} km  -> {}",
-            drive.id,
-            drive.clips.len(),
-            drive.cameras.len(),
-            t.samples,
-            t.distance_m / 1000.0,
-            dir.display()
-        );
+        report(&drive, &dir);
     }
     Ok(())
+}
+
+fn report(drive: &tdash_core::Drive, dir: &Path) {
+    let t = drive.telemetry.clone().unwrap_or_default();
+    println!(
+        "{}  {} clips  {} cameras  {} samples  {:.1} km  -> {}",
+        drive.id,
+        drive.clips.len(),
+        drive.cameras.len(),
+        t.samples,
+        t.distance_m / 1000.0,
+        dir.display()
+    );
 }
 
 fn run_info(dir: &Path, track: bool) -> Result<()> {
@@ -98,6 +110,9 @@ fn run_info(dir: &Path, track: bool) -> Result<()> {
     match t.bounds {
         Some([a, b, c, d]) => println!("gps box    {a:.5},{b:.5} .. {c:.5},{d:.5}"),
         None => println!("gps box    no fix"),
+    }
+    if t.heading_relative {
+        println!("heading    relative to the first sample (no GPS in source)");
     }
     let missing_front = drive
         .clips

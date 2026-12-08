@@ -7,46 +7,48 @@ Updated: 2026-12-08
 
 ## Where we are
 
-- Milestone: M1 (ingest) works on real footage; M2 (Bevy replay) next.
-  Branch `feat/ingest-sei-telemetry`.
-- `crates/ingest` reads MP4 boxes, finds frames through the sample table
-  (`stsz`/`stsc`/`stco`; linear `mdat` walk as fallback), decodes Tesla's SEI
-  protobuf (`dashcam.proto`), groups clips into drives (gap over 90 s
-  splits) and writes `data/drives/<id>/{drive.json,telemetry.jsonl}`.
-- CLI: `tdash ingest <folder> [--out data/drives]`, `tdash info <drive>
-  [--track]`, `tdash probe <clip.mp4>`.
-- Real test drive: `TayZak/TeslaClip` (public demo clips of tesclip.com, no
-  licence, local only) in `data/samples/public/tayzak/`: one 30 s HW3 drive,
-  four cameras, SEI on every frame, speed and GPS distance agree within
-  1.5%. Numbers in `crates/ingest/REPORT.md`. Re-fetch with
-  `curl -L -o <name> https://raw.githubusercontent.com/TayZak/TeslaClip/main/2025-12-21_20-59-54-<camera>.mp4`.
-- Decoded-only telemetry (no clip, no GPS): `eried/teslavisionfake`
-  `docs/minute/telemetry.json` (MIT).
-- Day + HW4 drive: `cfahlgren1/tesla-fsd-drive-5min` (Hugging Face, CC BY
-  4.0): 5 min, six cameras, daylight, FSD. Re-encoded, so no SEI; telemetry
-  is a separate parquet without GPS (heading relative to start). Only
-  `metadata.jsonl` and `telemetry.parquet` are in
-  `data/samples/public/cfahlgren1/`; videos (1.8 GB) not fetched yet, needs
-  the user's OK. Using it needs a second ingest path (parquet + MP4s).
-  Details in `docs/research/01-footage-access.md`.
+- M1 (ingest) and M2 (replay viewer) work on two public drives. Branch
+  `feat/viewer-replay` (on top of `feat/ingest-sei-telemetry`; neither merged
+  to `main` yet).
+- `tdash ingest <folder>` reads either TeslaCam clips (SEI telemetry from the
+  MP4s) or a dataset folder (`videos/metadata.jsonl` +
+  `data/telemetry.parquet`, auto-detected) and writes
+  `data/drives/<id>/{drive.json,telemetry.jsonl}`. Also `tdash info`,
+  `tdash probe`.
+- `crates/core/src/track.rs`: ego path from speed and heading, pulled toward
+  GPS when present.
+- `cargo run -p tdash-viewer -- data/drives/<id> [--start s]`: Bevy 0.20.1
+  window with the car on its path, lane ribbon, chase/orbit/top views, an
+  overlay, a timeline and a synced camera panel (ffmpeg). Keys and numbers in
+  `apps/viewer/REPORT.md`.
+- Drives on disk (git-ignored):
+  - `data/samples/public/cfahlgren1/` (Hugging Face
+    `cfahlgren1/tesla-fsd-drive-5min`, CC BY 4.0): day, HW4, 6 cameras,
+    5 min, FSD, no GPS. Telemetry + all five `front.mp4` downloaded (660 MB);
+    the other five cameras (about 1.2 GB) not yet.
+  - `data/samples/public/tayzak/` (`TayZak/TeslaClip`, no licence, local
+    only): night, HW3, 4 cameras, 30 s, SEI + GPS.
+  - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
+- First Bevy build takes about 7.5 min (deps at opt-level 2), then seconds.
 
 ## Next step
 
-1. Agent: M2, a Bevy viewer that replays `data/drives/2025-12-21_20-59-54`:
-   car moving along the GPS path (interpolate the 10 Hz fixes), front
-   camera video in sync, speed/steering/Autopilot overlay.
-2. User: when convenient, copy a few minutes of `TeslaCam/RecentClips` off
-   the USB drive into `data/raw/` (encryption off on 2026.20+) to test a
-   longer, multi-clip drive and your own car (HW3 or HW4).
+1. User: try the viewer, say what to change in look or controls.
+2. Agent: merge both branches to `main` when the user agrees.
+3. Agent, M3: detect cars and lanes per camera (ONNX) and place them in the
+   scene; start with the front camera of the day drive. Check model licences
+   first (`THIRD_PARTY.md`).
+4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
+   off the USB drive into `data/raw/`, to confirm SEI on your own car.
 
 ## Blockers
 
-- None for M2. Own footage still needed to test SEI on HW4 and long drives.
-- User to decide: download the cfahlgren1 videos (on Wi-Fi), and whether
-  `tdash` should ingest that parquet layout.
+- None for M3 on the dataset drive. Own footage still needed to test SEI on
+  HW4 and multi-clip TeslaCam drives.
 
 ## Open questions
 
 - The user's car: HW3 (four cameras) or HW4 (six)? `tdash info` tells.
 - Does a dashcam.tesla.com download keep the SEI telemetry? `tdash probe`
   answers it on one decrypted clip.
+- Fetch the dataset's other cameras (1.2 GB) now, or when M3/M4 needs them?

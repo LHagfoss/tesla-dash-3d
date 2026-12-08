@@ -1,6 +1,7 @@
 //! Turn a folder of Tesla dashcam clips into drive folders: `drive.json` and
 //! per-frame telemetry parsed from the front camera's SEI messages.
 
+pub mod dataset;
 pub mod mp4;
 pub mod scan;
 pub mod sei;
@@ -131,6 +132,10 @@ pub fn summarize(samples: &[Sample]) -> TelemetrySummary {
             }
             None => last = Some(x),
         }
+    }
+    if s.bounds.is_none() {
+        // No GPS: integrate speed over the same steps the track uses.
+        s.distance_m = tdash_core::track::Track::from_samples(samples).length_m();
     }
     s
 }

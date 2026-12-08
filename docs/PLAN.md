@@ -81,7 +81,7 @@ The viewer composes layers; each milestone adds one.
 - [~] **M1 Ingest** (code done, untested on real footage): `tdash ingest <folder>` groups clips into a drive,
       parses SEI telemetry, writes `drive.json`; `tdash info` prints
       duration, cameras, distance and the GPS track.
-- [ ] **M2 Replay**: Bevy viewer moves an ego car model along the real path
+- [x] **M2 Replay**: Bevy viewer moves an ego car model along the real path
       on a flat ground, with synced camera views and a speed and steering
       overlay.
 - [ ] **M3 Perceive**: cars and lanes detected per camera (ONNX), placed in

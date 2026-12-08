@@ -119,6 +119,7 @@ pub fn group_drives(clips: Vec<(String, Camera, PathBuf)>) -> Vec<Drive> {
                         .unwrap_or(path)
                         .to_string_lossy()
                         .into_owned(),
+                    start_s: None,
                 })
                 .collect(),
         });

@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod track;
+
 pub const DRIVE_FILE: &str = "drive.json";
 pub const TELEMETRY_FILE: &str = "telemetry.jsonl";
 
@@ -74,6 +76,17 @@ pub struct ClipFile {
     pub camera: Camera,
     /// Absolute path to the source MP4. Footage is never copied.
     pub path: String,
+    /// Drive time of the file's first frame, when it differs from the clip
+    /// set's `offset_s` (cameras in a set may start a few frames apart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_s: Option<f64>,
+}
+
+impl ClipSet {
+    /// Drive time of `file`'s first frame.
+    pub fn file_start_s(&self, file: &ClipFile) -> f64 {
+        file.start_s.unwrap_or(self.offset_s)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,6 +101,10 @@ pub struct TelemetrySummary {
     pub autopilot_share: f64,
     /// `[min_lat, min_lon, max_lat, max_lon]` over samples with a GPS fix.
     pub bounds: Option<[f64; 4]>,
+    /// `heading_deg` is relative to the first sample, not to north (sources
+    /// that strip location).
+    #[serde(default)]
+    pub heading_relative: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,6 +147,8 @@ pub struct Sample {
     pub blinker_right: bool,
     pub lat: f64,
     pub lon: f64,
+    /// Degrees clockwise from north (or from the first sample, see
+    /// [`TelemetrySummary::heading_relative`]).
     pub heading_deg: f64,
     pub accel_mps2: [f64; 3],
 }

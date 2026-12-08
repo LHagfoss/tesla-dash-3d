@@ -276,3 +276,41 @@ fn real_footage_has_sei() {
     eprintln!("{} samples, {} warnings", samples.len(), warnings.len());
     assert!(!samples.is_empty(), "{warnings:?}");
 }
+
+#[test]
+fn dataset_metadata_groups_clips() {
+    use tdash_core::Camera::*;
+    let jsonl = r#"{"file_name": "clip_00/front.mp4", "clip_id": "clip_00", "camera": "front", "start_s": 0.333}
+{"file_name": "clip_00/back.mp4", "clip_id": "clip_00", "camera": "back", "start_s": 0.861}
+{"file_name": "clip_00/left_pillar.mp4", "clip_id": "clip_00", "camera": "left_pillar", "start_s": 0.0}
+{"file_name": "clip_01/front.mp4", "clip_id": "clip_01", "camera": "front", "start_s": 60.333}
+"#;
+    let d = dataset::drive_from_metadata(jsonl, Path::new("/v")).unwrap();
+    assert_eq!(d.cameras, vec![Front, Back, LeftPillar]);
+    assert_eq!(d.clips.len(), 2);
+    assert_eq!(d.clips[0].offset_s, 0.0);
+    assert_eq!(d.clips[0].files[0].camera, Front);
+    assert_eq!(d.clips[0].file_start_s(&d.clips[0].files[0]), 0.333);
+    assert_eq!(d.clips[1].files[0].path, "/v/clip_01/front.mp4");
+    assert!(dataset::drive_from_metadata("", Path::new("/v")).is_err());
+}
+
+/// Runs on the public dataset drive when it is in `data/samples/public/`.
+#[test]
+fn dataset_drive_loads() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/samples/public/cfahlgren1");
+    if !dataset::is_dataset(&dir) {
+        eprintln!("skipping: no {}", dir.display());
+        return;
+    }
+    let (drive, samples) = dataset::load(&dir).unwrap();
+    assert_eq!(drive.clips.len(), 5);
+    assert_eq!(drive.cameras.len(), 6);
+    assert_eq!(samples.len(), 10_757);
+    assert!(samples.windows(2).all(|w| w[0].t_s <= w[1].t_s));
+    let t = drive.telemetry.unwrap();
+    assert!(t.heading_relative && t.bounds.is_none());
+    assert!((t.autopilot_share - 1.0).abs() < 1e-9);
+    // Speed integrated over the drive, as measured with pyarrow: 5.72 km.
+    assert!((t.distance_m - 5_719.0).abs() < 60.0, "{}", t.distance_m);
+}
