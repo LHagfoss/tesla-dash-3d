@@ -35,9 +35,11 @@ Updated: 2026-12-08
 
 1. User: try the viewer, say what to change in look or controls.
 2. Agent: merge both branches to `main` when the user agrees.
-3. Agent, M3: detect cars and lanes per camera (ONNX) and place them in the
-   scene; start with the front camera of the day drive. Check model licences
-   first (`THIRD_PARTY.md`).
+3. Agent: make the scene look real, in the order set out in
+   `docs/research/02-scene-layers.md`. First the look pass (renderer, glTF
+   car, paint, overlay), then the front camera projected onto the road, then
+   the openpilot model for lanes and lead cars (M3a), then RF-DETR for all
+   cars (M3b). The user picks the car model and approves model downloads.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
    off the USB drive into `data/raw/`, to confirm SEI on your own car.
 
@@ -52,3 +54,4 @@ Updated: 2026-12-08
 - Does a dashcam.tesla.com download keep the SEI telemetry? `tdash probe`
   answers it on one decrypted clip.
 - Fetch the dataset's other cameras (1.2 GB) now, or when M3/M4 needs them?
+- Ego car model: CC0 generic saloon, or a CC BY Model 3 with credit?
