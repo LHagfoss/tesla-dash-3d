@@ -8,6 +8,7 @@
 
 use crate::mp4;
 use anyhow::{Result, bail};
+use std::ops::Range;
 use tdash_core::{Autopilot, Gear};
 
 /// Field numbers follow `dashcam.proto` exactly.
@@ -86,6 +87,27 @@ impl ClipTelemetry {
     }
 }
 
+/// The length-prefixed NAL units in `range`, stopping at the first bad length.
+fn nal_units(data: &[u8], range: Range<usize>, len_size: usize) -> impl Iterator<Item = &[u8]> {
+    let mut pos = range.start;
+    std::iter::from_fn(move || {
+        if pos + len_size > range.end {
+            return None;
+        }
+        let len = data[pos..pos + len_size]
+            .iter()
+            .fold(0usize, |n, &b| (n << 8) | usize::from(b));
+        pos += len_size;
+        if len == 0 || pos + len > range.end {
+            pos = range.end;
+            return None;
+        }
+        let nal = &data[pos..pos + len];
+        pos += len;
+        Some(nal)
+    })
+}
+
 /// Parse a dashcam MP4 already read into memory.
 pub fn parse_clip(data: &[u8]) -> Result<ClipTelemetry> {
     if data.get(4..8) != Some(b"ftyp") {
@@ -101,39 +123,42 @@ pub fn parse_clip(data: &[u8]) -> Result<ClipTelemetry> {
     } else {
         1.0 / 36.0
     };
-    let mdat = mp4::mdat(data)?;
     let len_size = track.nal_length_size;
+    let time_of = |i: usize| starts.get(i).copied().unwrap_or(i as f64 * mean_s);
 
     let mut frames = Vec::new();
-    let mut pending: Option<SeiMetadata> = None;
-    let mut pos = mdat.start;
-    while pos + len_size <= mdat.end {
-        let len = data[pos..pos + len_size]
-            .iter()
-            .fold(0usize, |n, &b| (n << 8) | usize::from(b));
-        pos += len_size;
-        if len == 0 || pos + len > mdat.end {
-            break;
-        }
-        let nal = &data[pos..pos + len];
-        match nal[0] & 0x1f {
-            6 => {
-                if let Some(meta) = decode_sei(nal) {
-                    pending = Some(meta);
+    if let Some(samples) = &track.samples {
+        // One sample is one frame; its SEI travels in the same sample.
+        for (i, range) in samples.iter().enumerate() {
+            let mut sei = None;
+            for nal in nal_units(data, range.clone(), len_size) {
+                if nal[0] & 0x1f == 6 {
+                    sei = decode_sei(nal).or(sei);
                 }
             }
-            // Tesla clips carry one slice per frame.
-            1 | 5 => {
-                let i = frames.len();
-                let t_s = starts.get(i).copied().unwrap_or(i as f64 * mean_s);
-                frames.push(Frame {
-                    t_s,
-                    sei: pending.take(),
-                });
-            }
-            _ => {}
+            frames.push(Frame {
+                t_s: time_of(i),
+                sei,
+            });
         }
-        pos += len;
+    } else {
+        // No sample table: walk mdat as one run of video NAL units.
+        let mut pending: Option<SeiMetadata> = None;
+        for nal in nal_units(data, mp4::mdat(data)?, len_size) {
+            match nal[0] & 0x1f {
+                6 => {
+                    if let Some(meta) = decode_sei(nal) {
+                        pending = Some(meta);
+                    }
+                }
+                // Tesla clips carry one slice per frame.
+                1 | 5 => frames.push(Frame {
+                    t_s: time_of(frames.len()),
+                    sei: pending.take(),
+                }),
+                _ => {}
+            }
+        }
     }
     Ok(ClipTelemetry { frames })
 }

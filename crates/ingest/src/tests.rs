@@ -41,11 +41,51 @@ fn sei_nal(meta: &SeiMetadata) -> Vec<u8> {
     nal
 }
 
+/// How `synthetic_clip_with` lays out the file.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// No stsz/stsc/stco: readers must walk mdat linearly.
+    NoSampleTable,
+    /// One chunk per frame, frames back to back (Tesla's layout).
+    SampleTable,
+    /// Like `SampleTable`, with non-video bytes between frames (a remuxed
+    /// file with audio).
+    Interleaved,
+}
+
 /// A minimal MP4: one video track at 36 fps, a SEI before each frame except
 /// those in `skip_sei`.
 fn synthetic_clip(metas: &[SeiMetadata], skip_sei: &[usize]) -> Vec<u8> {
+    synthetic_clip_with(metas, skip_sei, Layout::SampleTable)
+}
+
+fn synthetic_clip_with(metas: &[SeiMetadata], skip_sei: &[usize], layout: Layout) -> Vec<u8> {
     let timescale = 36_000u32;
     let delta = 1_000u32;
+    let ftyp = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+
+    let mut mdat = Vec::new();
+    let mut offsets = Vec::new();
+    let mut sizes = Vec::new();
+    for (i, m) in metas.iter().enumerate() {
+        if layout == Layout::Interleaved {
+            // Audio-like bytes whose first word reads as a huge NAL length.
+            mdat.extend_from_slice(&[0xff; 37]);
+        }
+        offsets.push((ftyp.len() + 8 + mdat.len()) as u32);
+        let start = mdat.len();
+        let mut nals = Vec::new();
+        if !skip_sei.contains(&i) {
+            nals.push(sei_nal(m));
+        }
+        nals.push(vec![if i == 0 { 0x65 } else { 0x41 }, 0x88, 0x84, 0x00]);
+        for nal in nals {
+            mdat.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            mdat.extend(nal);
+        }
+        sizes.push((mdat.len() - start) as u32);
+    }
+
     let mut hdlr = vec![0u8; 8];
     hdlr.extend_from_slice(b"vide");
     hdlr.extend_from_slice(&[0u8; 13]);
@@ -56,32 +96,34 @@ fn synthetic_clip(metas: &[SeiMetadata], skip_sei: &[usize]) -> Vec<u8> {
     stts.extend_from_slice(&1u32.to_be_bytes());
     stts.extend_from_slice(&(metas.len() as u32).to_be_bytes());
     stts.extend_from_slice(&delta.to_be_bytes());
-    let stbl = mp4_box(b"stbl", &mp4_box(b"stts", &stts));
-    let minf = mp4_box(b"minf", &stbl);
+    let mut stbl = mp4_box(b"stts", &stts);
+    if layout != Layout::NoSampleTable {
+        let mut stsz = vec![0u8; 8];
+        stsz.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+        sizes
+            .iter()
+            .for_each(|n| stsz.extend_from_slice(&n.to_be_bytes()));
+        let mut stsc = vec![0u8; 4];
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        for v in [1u32, 1, 1] {
+            stsc.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut stco = vec![0u8; 4];
+        stco.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+        offsets
+            .iter()
+            .for_each(|o| stco.extend_from_slice(&o.to_be_bytes()));
+        stbl.extend(mp4_box(b"stsz", &stsz));
+        stbl.extend(mp4_box(b"stsc", &stsc));
+        stbl.extend(mp4_box(b"stco", &stco));
+    }
+    let minf = mp4_box(b"minf", &mp4_box(b"stbl", &stbl));
     let mdia = mp4_box(
         b"mdia",
         &[mp4_box(b"hdlr", &hdlr), mp4_box(b"mdhd", &mdhd), minf].concat(),
     );
     let moov = mp4_box(b"moov", &mp4_box(b"trak", &mdia));
-
-    let mut mdat = Vec::new();
-    for (i, m) in metas.iter().enumerate() {
-        let mut nals = Vec::new();
-        if !skip_sei.contains(&i) {
-            nals.push(sei_nal(m));
-        }
-        nals.push(vec![if i == 0 { 0x65 } else { 0x41 }, 0x88, 0x84, 0x00]);
-        for nal in nals {
-            mdat.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            mdat.extend(nal);
-        }
-    }
-    [
-        mp4_box(b"ftyp", b"isom\0\0\0\0isom"),
-        mp4_box(b"mdat", &mdat),
-        moov,
-    ]
-    .concat()
+    [ftyp, mp4_box(b"mdat", &mdat), moov].concat()
 }
 
 fn meta(i: u64) -> SeiMetadata {
@@ -118,6 +160,22 @@ fn parses_sei_per_frame() {
     assert!(clip.frames[5].sei.is_none());
     assert_eq!(clip.frames[3].sei.as_ref(), Some(&metas[3]));
     assert!((clip.frames[36].t_s - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn parses_every_layout_alike() {
+    let metas: Vec<_> = (0..72).map(meta).collect();
+    for layout in [
+        Layout::NoSampleTable,
+        Layout::SampleTable,
+        Layout::Interleaved,
+    ] {
+        let clip = sei::parse_clip(&synthetic_clip_with(&metas, &[5], layout)).unwrap();
+        assert_eq!(clip.frames.len(), 72);
+        assert_eq!(clip.with_sei(), 71);
+        assert!(clip.frames[5].sei.is_none());
+        assert_eq!(clip.frames[40].sei.as_ref(), Some(&metas[40]));
+    }
 }
 
 #[test]
