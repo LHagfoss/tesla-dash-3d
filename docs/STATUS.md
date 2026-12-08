@@ -22,6 +22,13 @@ Updated: 2026-12-08
   `curl -L -o <name> https://raw.githubusercontent.com/TayZak/TeslaClip/main/2025-12-21_20-59-54-<camera>.mp4`.
 - Decoded-only telemetry (no clip, no GPS): `eried/teslavisionfake`
   `docs/minute/telemetry.json` (MIT).
+- Day + HW4 drive: `cfahlgren1/tesla-fsd-drive-5min` (Hugging Face, CC BY
+  4.0): 5 min, six cameras, daylight, FSD. Re-encoded, so no SEI; telemetry
+  is a separate parquet without GPS (heading relative to start). Only
+  `metadata.jsonl` and `telemetry.parquet` are in
+  `data/samples/public/cfahlgren1/`; videos (1.8 GB) not fetched yet, needs
+  the user's OK. Using it needs a second ingest path (parquet + MP4s).
+  Details in `docs/research/01-footage-access.md`.
 
 ## Next step
 
@@ -34,7 +41,9 @@ Updated: 2026-12-08
 
 ## Blockers
 
-- None for M2. Own footage still needed for multi-minute drives and HW4.
+- None for M2. Own footage still needed to test SEI on HW4 and long drives.
+- User to decide: download the cfahlgren1 videos (on Wi-Fi), and whether
+  `tdash` should ingest that parquet layout.
 
 ## Open questions
 

@@ -71,3 +71,22 @@ viewer sites (tslacam, exportdash, cardboardbrick, tesla-atlas, decoder
 sites). `Guyungy/Tesla-cam` and `joekiller/VideoSpeedTracker` ship
 stand-in clips without SEI.
 
+Day and HW4: `cfahlgren1/tesla-fsd-drive-5min` on Hugging Face (CC BY 4.0,
+credit the author). Model Y HW4, five continuous minutes, all six cameras
+(front 2896x1876, others 1448x938, 36 fps), overcast daylight, suburban
+roads and a divided highway, FSD on 100% of frames, 0 to 63 mph, about
+5.7 km. The MP4s are re-encoded (x264 crf 20 with B-frames, plates and
+faces blurred), so they carry no Tesla SEI: telemetry ships separately in
+`data/telemetry.parquet` (one row per front frame, joined on
+`frame_seq_no`), with GPS and absolute heading removed (`heading_change_deg`
+relative to the start, so the path comes from integrating speed and heading).
+`data/camera_frames.parquet` maps every frame of every camera to
+`frame_seq_no`. Videos total about 1.8 GB; one minute of all six is about
+360 MB, the front camera alone about 125 MB. The same author's
+`tesla-fsd-street-splat` is a Gaussian splat of one intersection from this
+drive (a useful reference for what M3/M4 can look like).
+
+Also scanned (2026-12-08), about 230 dashcam repos for clips named with
+2025/2026 timestamps: only stub fixtures of 2 to 4 KB
+(`aditano/tesla-dashcam-splat-mac`, `kandotrun/teslacam-viewer`).
+
