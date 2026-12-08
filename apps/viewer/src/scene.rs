@@ -1,71 +1,106 @@
-//! The 3D world: flat ground, the driven lane as a ribbon, the ego car built
-//! from primitives, lane gizmos and the camera rig.
+//! The 3D world: ground and road along the path, lane paint, the planned
+//! path ahead, the ego car, sky and light, and the camera rig.
 //!
 //! World axes: +X east, -Z north, +Y up (Bevy's forward is -Z).
 
+use crate::car::{self, CarLamps, Spin, Steer};
 use crate::{Replay, Scrubbing, mouse_look};
+use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::Exposure;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::light::atmosphere::ScatteringMedium;
+use bevy::light::{
+    Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, NotShadowCaster,
+    light_consts::lux,
+};
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
+use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::view::Msaa;
 use bevy::window::PrimaryWindow;
 use tdash_core::Autopilot;
 use tdash_core::track::Pose;
 
-/// Lane width used for the ribbon and its edge lines, metres.
-const LANE_W: f32 = 3.7;
+/// Lane width used for the road and its paint, metres.
+pub const LANE_W: f32 = 3.7;
 /// Path resampling step, metres.
 const STEP_M: f64 = 1.0;
 /// Steering wheel degrees per degree of road-wheel angle (typical ratio).
 const STEERING_RATIO: f32 = 15.0;
-const BACKGROUND: Color = Color::srgb(0.075, 0.085, 0.105);
+const NIGHT_SKY: Color = Color::srgb(0.012, 0.016, 0.026);
+/// Blue of the planned path while the car steers itself.
+pub const ASSIST_BLUE: Color = Color::srgb(0.16, 0.48, 1.0);
 
 pub struct ScenePlugin;
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ClearColor(BACKGROUND))
-            .insert_resource(GlobalAmbientLight {
-                color: Color::WHITE,
-                brightness: 350.0,
-                ..default()
-            })
-            .init_resource::<Rig>()
+        app.init_resource::<Rig>()
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
-                (move_car, camera_rig, draw_lanes).after(crate::advance_clock),
+                (move_car, camera_rig, path_ahead, lane_paint).after(crate::advance_clock),
             );
     }
 }
 
-/// The path resampled every `STEP_M`, for the ribbon and the gizmos.
-#[derive(Resource)]
-struct Path {
-    points: Vec<PathPoint>,
+/// Day or night look, chosen at start (from the clip time or `--night`).
+#[derive(Resource, Clone, Copy)]
+pub struct Look {
+    pub night: bool,
 }
 
-struct PathPoint {
-    t_s: f64,
-    pos: Vec3,
+/// The path resampled every `STEP_M`, for the road meshes.
+#[derive(Resource)]
+pub struct Path {
+    pub points: Vec<PathPoint>,
+}
+
+pub struct PathPoint {
+    pub t_s: f64,
+    pub pos: Vec3,
     /// Unit vector pointing to the left of the direction of travel.
-    left: Vec3,
+    pub left: Vec3,
     /// Distance along the path, metres.
-    dist: f32,
+    pub dist: f32,
+}
+
+impl Path {
+    /// Distance driven at drive time `t`, metres.
+    pub fn dist_at(&self, t: f64) -> f32 {
+        let i = self.points.partition_point(|p| p.t_s <= t);
+        match (
+            i.checked_sub(1).map(|k| &self.points[k]),
+            self.points.get(i),
+        ) {
+            (Some(a), Some(b)) => {
+                let f = ((t - a.t_s) / (b.t_s - a.t_s).max(1e-6)) as f32;
+                a.dist + (b.dist - a.dist) * f
+            }
+            (Some(a), None) => a.dist,
+            (None, _) => 0.0,
+        }
+    }
 }
 
 #[derive(Component)]
-struct EgoCar;
+pub struct EgoCar;
 
 #[derive(Component)]
-struct FrontWheel;
+struct Headlight;
 
+#[derive(Component)]
+struct PathAhead;
+
+/// The drawn lane paint; hidden while the camera ground shows real paint.
+#[derive(Component)]
+pub struct LanePaint;
+
+/// Whether drawn lane paint is shown (off while the camera ground is on).
 #[derive(Resource)]
-struct CarLights {
-    brake: Handle<StandardMaterial>,
-    blink_left: Handle<StandardMaterial>,
-    blink_right: Handle<StandardMaterial>,
-}
+pub struct ShowPaint(pub bool);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum View {
@@ -101,17 +136,20 @@ pub fn world(p: &Pose) -> Vec3 {
 }
 
 /// Rotation that turns Bevy's forward (-Z) to the pose's heading.
-fn yaw_of(p: &Pose) -> Quat {
+pub fn yaw_of(p: &Pose) -> Quat {
     Quat::from_rotation_y(-(p.heading as f32))
 }
 
-fn setup(
+pub fn setup(
     mut commands: Commands,
     replay: Res<Replay>,
+    look: Res<Look>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut media: ResMut<Assets<ScatteringMedium>>,
 ) {
     let path = resample(&replay);
+    let night = look.night;
 
     // Ground sized to the drive plus a margin.
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -120,152 +158,255 @@ fn setup(
         hi = hi.max(p.pos);
     }
     let center = (lo + hi) / 2.0;
-    let size = (hi - lo).max(Vec3::splat(1.0)) + Vec3::splat(2000.0);
+    let size = (hi - lo).max(Vec3::splat(1.0)) + Vec3::splat(4000.0);
     commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(size.x, size.z))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.11, 0.12, 0.14),
-            perceptual_roughness: 1.0,
-            ..default()
-        })),
-        Transform::from_xyz(center.x, -0.02, center.z),
-    ));
-
-    commands.spawn((
-        Mesh3d(meshes.add(ribbon(&path.points, LANE_W * 3.0, 0.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.16, 0.17, 0.2),
-            perceptual_roughness: 0.95,
-            ..default()
-        })),
-    ));
-    commands.spawn((
-        Mesh3d(meshes.add(ribbon(&path.points, LANE_W, 0.005))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.2, 0.215, 0.25),
-            perceptual_roughness: 0.9,
-            ..default()
-        })),
-    ));
-    commands.insert_resource(path);
-
-    spawn_car(&mut commands, &mut meshes, &mut materials);
-
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 4000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(30.0, 60.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-
-    commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(0.0, 6.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
-        DistanceFog {
-            color: BACKGROUND,
-            falloff: FogFalloff::Linear {
-                start: 120.0,
-                end: 600.0,
+            base_color: if night {
+                Color::srgb(0.035, 0.04, 0.045)
+            } else {
+                Color::srgb(0.4, 0.42, 0.39)
             },
+            perceptual_roughness: 1.0,
+            reflectance: 0.2,
             ..default()
-        },
+        })),
+        Transform::from_xyz(center.x, -0.03, center.z),
     ));
-}
 
-fn spawn_car(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) {
-    let paint = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.88, 0.89, 0.92),
-        perceptual_roughness: 0.35,
-        metallic: 0.2,
-        ..default()
-    });
-    let glass = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.06, 0.07, 0.09),
-        perceptual_roughness: 0.15,
-        ..default()
-    });
-    let tyre = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.03, 0.03, 0.035),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    let lamp = |materials: &mut Assets<StandardMaterial>, c: Color| {
-        materials.add(StandardMaterial {
+    // Asphalt: three lanes wide, plus a lighter shoulder band.
+    let asphalt = |m: &mut Assets<StandardMaterial>, c: Color| {
+        m.add(StandardMaterial {
             base_color: c,
-            emissive: LinearRgba::BLACK,
+            perceptual_roughness: 0.92,
+            reflectance: 0.3,
             ..default()
         })
     };
-    let lights = CarLights {
-        brake: lamp(materials, Color::srgb(0.35, 0.02, 0.02)),
-        blink_left: lamp(materials, Color::srgb(0.35, 0.2, 0.0)),
-        blink_right: lamp(materials, Color::srgb(0.35, 0.2, 0.0)),
-    };
+    let mut road = Strips::default();
+    road.add(&path.points, 0.0, LANE_W * 3.0 + 1.6, -0.012, None);
+    commands.spawn((
+        Mesh3d(meshes.add(road.mesh())),
+        MeshMaterial3d(asphalt(&mut materials, Color::srgb(0.42, 0.42, 0.41))),
+    ));
+    let mut road = Strips::default();
+    road.add(&path.points, 0.0, LANE_W * 3.0, -0.008, None);
+    commands.spawn((
+        Mesh3d(meshes.add(road.mesh())),
+        MeshMaterial3d(asphalt(&mut materials, Color::srgb(0.27, 0.275, 0.28))),
+    ));
 
-    let wheel = meshes.add(Cylinder::new(0.36, 0.26));
-    let wheel_rot = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    // Lane paint: dashed lines between the lanes, solid edge lines.
+    let mut paint = Strips::default();
+    for side in [-1.0, 1.0] {
+        paint.add(
+            &path.points,
+            side * LANE_W / 2.0,
+            0.13,
+            0.0,
+            Some((3.0, 12.0)),
+        );
+        paint.add(&path.points, side * LANE_W * 1.5, 0.15, 0.0, None);
+    }
+    commands.spawn((
+        LanePaint,
+        Mesh3d(meshes.add(paint.mesh())),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.85, 0.86, 0.84),
+            perceptual_roughness: 0.6,
+            emissive: if night {
+                LinearRgba::rgb(0.25, 0.25, 0.25)
+            } else {
+                LinearRgba::BLACK
+            },
+            ..default()
+        })),
+        NotShadowCaster,
+    ));
+
+    commands.spawn((
+        PathAhead,
+        Mesh3d(meshes.add(Strips::default().mesh())),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            unlit: true,
+            alpha_mode: AlphaMode::Blend,
+            // Drawn after the camera ground layers (sorts as closer).
+            depth_bias: 100.0,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 0.04, 0.0),
+        NotShadowCaster,
+    ));
+    commands.insert_resource(path);
+
+    let mut lamps = None;
     commands
         .spawn((EgoCar, Transform::default(), Visibility::default()))
-        .with_children(|car| {
-            // Body: 1.9 m wide, 4.75 m long, forward is -Z.
-            car.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.9, 0.75, 4.75))),
-                MeshMaterial3d(paint.clone()),
-                Transform::from_xyz(0.0, 0.7, 0.0),
+        .with_children(|c| {
+            lamps = Some(car::spawn(
+                c,
+                &car::SALOON,
+                &car::PEARL,
+                &mut meshes,
+                &mut materials,
             ));
-            car.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.6, 0.55, 2.5))),
-                MeshMaterial3d(glass),
-                Transform::from_xyz(0.0, 1.33, 0.25),
-            ));
-            car.spawn((
-                Mesh3d(meshes.add(Cuboid::new(1.5, 0.08, 1.6))),
-                MeshMaterial3d(paint),
-                Transform::from_xyz(0.0, 1.62, 0.35),
-            ));
-            for x in [-0.88, 0.88] {
-                car.spawn((
-                    Mesh3d(wheel.clone()),
-                    MeshMaterial3d(tyre.clone()),
-                    Transform::from_xyz(x, 0.36, 1.45).with_rotation(wheel_rot),
-                ));
-                car.spawn((
-                    FrontWheel,
-                    Transform::from_xyz(x, 0.36, -1.45),
-                    Visibility::default(),
-                ))
-                .with_child((
-                    Mesh3d(wheel.clone()),
-                    MeshMaterial3d(tyre.clone()),
-                    Transform::from_rotation(wheel_rot),
-                ));
-            }
-            let lamp_mesh = meshes.add(Cuboid::new(0.5, 0.1, 0.05));
-            for x in [-0.6, 0.6] {
-                car.spawn((
-                    Mesh3d(lamp_mesh.clone()),
-                    MeshMaterial3d(lights.brake.clone()),
-                    Transform::from_xyz(x, 0.9, 2.38),
-                ));
-            }
-            let blink_mesh = meshes.add(Cuboid::new(0.12, 0.1, 0.3));
-            for (x, mat) in [(-0.96, &lights.blink_left), (0.96, &lights.blink_right)] {
-                for z in [-2.2, 2.2] {
-                    car.spawn((
-                        Mesh3d(blink_mesh.clone()),
-                        MeshMaterial3d(mat.clone()),
-                        Transform::from_xyz(x, 0.85, z),
+            if night {
+                for sx in [-0.6, 0.6] {
+                    c.spawn((
+                        Headlight,
+                        SpotLight {
+                            color: Color::srgb(1.0, 0.95, 0.86),
+                            intensity: 2.0e6,
+                            range: 120.0,
+                            inner_angle: 0.18,
+                            outer_angle: 0.5,
+                            shadow_maps_enabled: false,
+                            ..default()
+                        },
+                        Transform::from_xyz(sx, 0.65, -2.3)
+                            .looking_at(Vec3::new(sx * 1.5, 0.0, -30.0), Vec3::Y),
                     ));
                 }
             }
         });
-    commands.insert_resource(lights);
+    if let Some(l) = lamps {
+        commands.insert_resource(EgoLamps(l));
+    }
+
+    let shadows = CascadeShadowConfigBuilder {
+        first_cascade_far_bound: 12.0,
+        maximum_distance: 160.0,
+        ..default()
+    }
+    .build();
+    if night {
+        commands.insert_resource(ClearColor(NIGHT_SKY));
+        commands.insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.6, 0.7, 1.0),
+            brightness: 60.0,
+            ..default()
+        });
+        commands.spawn((
+            DirectionalLight {
+                color: Color::srgb(0.7, 0.8, 1.0),
+                illuminance: 2.0,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(-20.0, 60.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+    } else {
+        commands.insert_resource(GlobalAmbientLight::NONE);
+        commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::default())));
+        // Sun 38 degrees up, from the south-west.
+        commands.spawn((
+            DirectionalLight {
+                illuminance: lux::RAW_SUNLIGHT,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            shadows,
+            Transform::from_rotation(Quat::from_euler(EulerRot::YXZ, 2.4, -0.66, 0.0)),
+        ));
+    }
+
+    let mut cam = commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 6.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Msaa::Off,
+        TemporalAntiAliasing::default(),
+        ScreenSpaceAmbientOcclusion::default(),
+        Bloom::NATURAL,
+    ));
+    if night {
+        cam.insert((
+            Exposure { ev100: 4.0 },
+            DistanceFog {
+                color: NIGHT_SKY,
+                falloff: FogFalloff::Linear {
+                    start: 60.0,
+                    end: 400.0,
+                },
+                ..default()
+            },
+        ));
+    } else {
+        cam.insert((
+            Exposure::SUNLIGHT,
+            AtmosphereSettings::default(),
+            AtmosphereEnvironmentMapLight::default(),
+        ));
+    }
+}
+
+#[derive(Resource)]
+struct EgoLamps(CarLamps);
+
+/// Flat strips laid along the path, collected into one mesh. Vertex colours
+/// carry per-vertex tint and alpha.
+#[derive(Default)]
+pub struct Strips {
+    pos: Vec<[f32; 3]>,
+    color: Vec<[f32; 4]>,
+    idx: Vec<u32>,
+}
+
+impl Strips {
+    /// A strip `width` wide centred `offset` metres to the left of the path,
+    /// `y` above the ground; `dash` is `(on, period)` in metres.
+    pub fn add(
+        &mut self,
+        points: &[PathPoint],
+        offset: f32,
+        width: f32,
+        y: f32,
+        dash: Option<(f32, f32)>,
+    ) {
+        let mut prev: Option<u32> = None;
+        for p in points {
+            let on = dash.is_none_or(|(on, period)| p.dist.rem_euclid(period) <= on);
+            if !on {
+                prev = None;
+                continue;
+            }
+            let c = p.pos + p.left * offset + Vec3::Y * y;
+            let i = self.push(c, p.left, width, [1.0; 4]);
+            if let Some(j) = prev {
+                self.quad(j, i);
+            }
+            prev = Some(i);
+        }
+    }
+
+    /// Two vertices across the strip at `c`; returns the first index.
+    pub fn push(&mut self, c: Vec3, left: Vec3, width: f32, color: [f32; 4]) -> u32 {
+        let i = self.pos.len() as u32;
+        self.pos.push((c + left * width / 2.0).to_array());
+        self.pos.push((c - left * width / 2.0).to_array());
+        self.color.extend_from_slice(&[color, color]);
+        i
+    }
+
+    /// Join the vertex pairs starting at `a` and `b`, counter-clockwise from
+    /// above.
+    pub fn quad(&mut self, a: u32, b: u32) {
+        let (l0, r0, l1, r1) = (a, a + 1, b, b + 1);
+        self.idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
+    }
+
+    pub fn mesh(self) -> Mesh {
+        let n = self.pos.len();
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; n])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; n])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.color)
+        .with_inserted_indices(Indices::U32(self.idx))
+    }
 }
 
 /// The track resampled every `STEP_M` of distance.
@@ -294,36 +435,15 @@ fn resample(replay: &Replay) -> Path {
     Path { points }
 }
 
-/// A flat strip `width` wide along the path, `y` above the ground.
-fn ribbon(points: &[PathPoint], width: f32, y: f32) -> Mesh {
-    let mut pos = Vec::with_capacity(points.len() * 2);
-    for p in points {
-        let base = p.pos + Vec3::Y * y;
-        pos.push((base + p.left * width / 2.0).to_array());
-        pos.push((base - p.left * width / 2.0).to_array());
-    }
-    let normals = vec![[0.0, 1.0, 0.0]; pos.len()];
-    let mut idx = Vec::with_capacity(points.len() * 6);
-    for i in 0..points.len().saturating_sub(1) as u32 {
-        let (l0, r0, l1, r1) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
-        // Counter-clockwise seen from above (+Y).
-        idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
-    }
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_indices(Indices::U32(idx))
-}
-
 fn move_car(
     replay: Res<Replay>,
-    lights: Res<CarLights>,
+    path: Res<Path>,
+    look: Res<Look>,
+    lamps: Res<EgoLamps>,
     time: Res<Time>,
-    mut car: Single<&mut Transform, (With<EgoCar>, Without<FrontWheel>)>,
-    mut wheels: Query<&mut Transform, With<FrontWheel>>,
+    mut car: Single<&mut Transform, (With<EgoCar>, Without<Steer>, Without<Spin>)>,
+    mut steer: Query<&mut Transform, (With<Steer>, Without<Spin>)>,
+    mut spin: Query<&mut Transform, (With<Spin>, Without<Steer>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let pose = replay.track.at(replay.t);
@@ -335,35 +455,93 @@ fn move_car(
     let angle = (-s.steering_deg / STEERING_RATIO)
         .clamp(-35.0, 35.0)
         .to_radians();
-    for mut w in &mut wheels {
+    for mut w in &mut steer {
         w.rotation = Quat::from_rotation_y(angle);
+    }
+    // Rolling forward turns the top of the wheel forward (-Z): negative X.
+    let roll = -path.dist_at(replay.t) / car::SALOON.wheel_r;
+    for mut w in &mut spin {
+        w.rotation = Quat::from_rotation_x(roll);
     }
 
     let blink_on = (time.elapsed_secs() * 3.0).fract() < 0.55;
-    let set = |materials: &mut Assets<StandardMaterial>, h: &Handle<StandardMaterial>, on, c| {
+    let l = &lamps.0;
+    let set = |materials: &mut Assets<StandardMaterial>, h: &Handle<StandardMaterial>, c| {
         if let Some(mut m) = materials.get_mut(h) {
-            m.emissive = if on { c } else { LinearRgba::BLACK };
+            m.emissive = c;
         }
     };
+    let on = |b: bool, c: LinearRgba| if b { c } else { LinearRgba::BLACK };
+    // Emissive values are in nits; tail lamps glow faintly at night.
+    let tail = if look.night { 400.0 } else { 0.0 };
+    let brake = if s.brake { 30_000.0 } else { tail };
+    set(&mut materials, &l.brake, LinearRgba::rgb(brake, 0.0, 0.0));
+    let amber = LinearRgba::rgb(20_000.0, 7_000.0, 0.0);
     set(
         &mut materials,
-        &lights.brake,
-        s.brake,
-        LinearRgba::rgb(12.0, 0.2, 0.2),
-    );
-    let amber = LinearRgba::rgb(10.0, 4.0, 0.0);
-    set(
-        &mut materials,
-        &lights.blink_left,
-        s.blinker_left && blink_on,
-        amber,
+        &l.blink_left,
+        on(s.blinker_left && blink_on, amber),
     );
     set(
         &mut materials,
-        &lights.blink_right,
-        s.blinker_right && blink_on,
-        amber,
+        &l.blink_right,
+        on(s.blinker_right && blink_on, amber),
     );
+    let head = if look.night { 20_000.0 } else { 3_000.0 };
+    set(
+        &mut materials,
+        &l.head,
+        LinearRgba::rgb(head, head, head * 1.05),
+    );
+}
+
+/// The planned path: a ribbon from under the car forward, blue while the car
+/// steers itself, fading out with distance.
+fn path_ahead(
+    replay: Res<Replay>,
+    path: Res<Path>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    ribbon: Single<&Mesh3d, With<PathAhead>>,
+) {
+    let s = replay.sample();
+    let assisted = s.autopilot != Autopilot::None;
+    let here = path.dist_at(replay.t);
+    // About 6 s of travel, at least 25 m.
+    let reach = (f64::from(s.speed_mps) * 6.0).max(25.0) as f32;
+    let rgb = if assisted {
+        ASSIST_BLUE.to_linear()
+    } else {
+        LinearRgba::rgb(0.6, 0.62, 0.66)
+    };
+    let peak = if assisted { 0.85 } else { 0.35 };
+    let pts = &path.points;
+    let lo = pts.partition_point(|p| p.dist < here + 1.0);
+    let hi = pts.partition_point(|p| p.dist < here + reach);
+    let mut strips = Strips::default();
+    let mut prev = None;
+    for p in &pts[lo..hi] {
+        let f = ((p.dist - here) / reach).clamp(0.0, 1.0);
+        // Fade in over the first metres, out towards the end.
+        let a = peak * (f * 8.0).min(1.0) * (1.0 - f).powf(1.5);
+        let i = strips.push(p.pos, p.left, 1.1, [rgb.red, rgb.green, rgb.blue, a]);
+        if let Some(j) = prev {
+            strips.quad(j, i);
+        }
+        prev = Some(i);
+    }
+    if let Some(mut m) = meshes.get_mut(&ribbon.0) {
+        *m = strips.mesh();
+    }
+}
+
+fn lane_paint(show: Res<ShowPaint>, mut paint: Single<&mut Visibility, With<LanePaint>>) {
+    if show.is_changed() {
+        **paint = if show.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
 }
 
 fn camera_rig(
@@ -399,6 +577,7 @@ fn camera_rig(
         // Dragging leaves the chase view where it is and starts orbiting.
         rig.view = View::Orbit;
         rig.yaw = -heading;
+        info!("drag {drag:?}: orbit view");
     }
     rig.dist = (rig.dist * (1.0 - wheel * 0.1)).clamp(4.0, 400.0);
     rig.yaw -= drag.x * 0.005;
@@ -409,8 +588,8 @@ fn camera_rig(
         View::Chase => {
             let k = rig.dist / 14.0;
             (
-                car - fwd * 12.0 * k + Vec3::Y * 4.8 * k,
-                car + fwd * 10.0 + Vec3::Y * 0.8,
+                car - fwd * 11.0 * k + Vec3::Y * 4.4 * k,
+                car + fwd * 12.0 + Vec3::Y * 0.6,
             )
         }
         View::Orbit => {
@@ -435,54 +614,4 @@ fn camera_rig(
     }
     let focus = rig.focus;
     cam.look_at(focus, Vec3::Y);
-}
-
-/// Lane edges as dashes, and the path ahead (blue while the car steers
-/// itself), drawn only near the car.
-fn draw_lanes(replay: Res<Replay>, path: Res<Path>, mut gizmos: Gizmos) {
-    let pts = &path.points;
-    if pts.len() < 2 {
-        return;
-    }
-    let i = pts
-        .partition_point(|p| p.t_s <= replay.t)
-        .min(pts.len() - 1);
-    let here = pts[i].dist;
-    let lo = pts.partition_point(|p| p.dist < here - 80.0);
-    let hi = pts.partition_point(|p| p.dist < here + 250.0);
-    let near = &pts[lo..hi];
-
-    let edge = Color::srgba(0.85, 0.88, 0.95, 0.75);
-    for w in near.windows(2) {
-        // 3 m dashes every 9 m.
-        if w[0].dist.rem_euclid(9.0) > 3.0 {
-            continue;
-        }
-        for side in [1.0, -1.0] {
-            let off = Vec3::Y * 0.03;
-            gizmos.line(
-                w[0].pos + w[0].left * side * LANE_W / 2.0 + off,
-                w[1].pos + w[1].left * side * LANE_W / 2.0 + off,
-                edge,
-            );
-        }
-    }
-
-    let assisted = replay.sample().autopilot != Autopilot::None;
-    let ahead = if assisted {
-        Color::srgb(0.25, 0.55, 1.0)
-    } else {
-        Color::srgba(0.7, 0.72, 0.78, 0.6)
-    };
-    let car = world(&replay.track.at(replay.t));
-    let start = pts.partition_point(|p| p.t_s <= replay.t);
-    let end = pts.partition_point(|p| p.dist < here + 120.0);
-    gizmos.linestrip(
-        std::iter::once(car + Vec3::Y * 0.04).chain(
-            pts[start.min(end)..end]
-                .iter()
-                .map(|p| p.pos + Vec3::Y * 0.04),
-        ),
-        ahead,
-    );
 }

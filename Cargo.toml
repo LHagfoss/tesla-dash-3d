@@ -23,5 +23,10 @@ parquet = { version = "60", default-features = false, features = ["snap"] }
 
 # Bevy and video decode are unusably slow unoptimised; keep our own crates
 # fast to rebuild and optimise dependencies once.
+# Our own crates: light optimisation so per-pixel loops (road texture) keep
+# up in debug builds, while still compiling fast.
+[profile.dev]
+opt-level = 1
+
 [profile.dev.package."*"]
 opt-level = 2

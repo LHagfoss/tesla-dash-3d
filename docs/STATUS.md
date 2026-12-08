@@ -31,6 +31,25 @@ Updated: 2026-12-08
   - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
 - First Bevy build takes about 7.5 min (deps at opt-level 2), then seconds.
 
+## In progress (branch `feat/viewer-look`, paused 2026-12-08)
+
+- Look pass and camera on the road work but need tuning:
+  - Procedural saloon (`apps/viewer/src/car.rs`).
+  - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
+    a night look picked from the clip time.
+  - Inter overlay, and a timeline with the assisted stretches in blue.
+  - Front video projected onto the road, plus a world-tile road texture
+    (`groundcam.rs`).
+- Known issues:
+  - The view sometimes starts in orbit: a drag is detected at launch, and
+    an info log now shows when.
+  - Verges and cars ahead smear into the road texture.
+  - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,
+    1.42 m).
+  - The night drive is untested with the new look.
+  - Frame time has not been measured.
+- The dataset drive's other five cameras are downloaded (1.7 GB total).
+
 ## Next step
 
 1. User: try the viewer, say what to change in look or controls.

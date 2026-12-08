@@ -5,6 +5,8 @@
 // Bevy systems take their data as many typed parameters by design.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+mod car;
+mod groundcam;
 mod hud;
 mod scene;
 mod video;
@@ -26,6 +28,19 @@ struct Args {
     /// Start this many seconds into the drive
     #[arg(long, default_value_t = 0.0)]
     start: f64,
+    /// Night look (default: from the clip's local time, day if unknown)
+    #[arg(long, conflicts_with = "day")]
+    night: bool,
+    /// Day look
+    #[arg(long)]
+    day: bool,
+}
+
+/// Whether the drive's first clip was recorded at night, from TeslaCam's
+/// `YYYY-MM-DD_HH-MM-SS` local stamp; `None` when the name has no time.
+fn stamp_is_night(stamp: &str) -> Option<bool> {
+    let hour: u32 = stamp.get(11..13)?.parse().ok()?;
+    Some(!(7..18).contains(&hour))
 }
 
 /// The loaded drive and the playback clock.
@@ -105,6 +120,18 @@ fn main() -> Result<()> {
         track,
     };
     let title = format!("tdash: {}", replay.drive.id);
+    let night = if args.night {
+        true
+    } else if args.day {
+        false
+    } else {
+        replay
+            .drive
+            .clips
+            .first()
+            .and_then(|c| stamp_is_night(&c.stamp))
+            .unwrap_or(false)
+    };
 
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -116,8 +143,13 @@ fn main() -> Result<()> {
             ..default()
         }))
         .insert_resource(replay)
+        .insert_resource(scene::Look { night })
         .init_resource::<Scrubbing>()
-        .add_plugins((scene::ScenePlugin, hud::HudPlugin))
+        .add_plugins((
+            scene::ScenePlugin,
+            groundcam::GroundCamPlugin,
+            hud::HudPlugin,
+        ))
         .add_systems(Update, (keys, timeline_scrub, advance_clock).chain())
         .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
         .run();
