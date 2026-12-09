@@ -37,9 +37,9 @@ Updated: 2026-12-08
   - Procedural saloon (`apps/viewer/src/car.rs`).
   - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
     a night look picked from the clip time (checked on the night drive).
-  - Inter overlay on dark grey frosted glass (`glass.rs`: a 1/16-size
-    backdrop camera, blurred and fully desaturated in `glass.wgsl`), cards
-    with a 10 px radius. The title bar is see-through (macOS; it still drags
+  - Inter overlay on borderless grey frosted glass (`glass.rs`: a 1/16-size
+    backdrop camera, a 3.5-texel blur, fully desaturated, 60 % dark tint in
+    `glass.wgsl`), cards with a 10 px radius. The title bar is see-through (macOS; it still drags
     the window), so the top cards sit 40 px down. The player is a compact
     600 px card at the bottom right: play glyph, times, a 10 px rounded
     timeline (16 px only while dragging, with a time tip) with assisted
@@ -48,7 +48,9 @@ Updated: 2026-12-08
     hover tip. A keys box sits bottom left; hidden, it is a keyboard-icon
     "Keys H" pill. Clicking the video opens a gapless 3x2 grid of all
     cameras playing live (six 384 px ffmpeg feeds, stopped when the grid
-    closes), laid out as they sit on the car; clicks in the first 0.5 s
+    closes), laid out as they sit on the car; it fades and scales in, each
+    tile fades in on its first frame, and the rear camera is zoomed 1.35x
+    (grid and video card); clicks in the first 0.5 s
     after opening are ignored so a double click does not pick. Scrubbing
     holds playback; `VideoFeed::seek` keeps only the latest seek while
     ffmpeg is still starting (up to 400 ms). The video card resizes from

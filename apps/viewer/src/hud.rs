@@ -162,7 +162,8 @@ struct Video {
 #[derive(Resource)]
 struct Thumbs {
     images: Vec<(Cam, Handle<Image>)>,
-    streams: Vec<(Cam, Stream)>,
+    /// Each open stream and its eased fade-in, 0 until its first frame.
+    streams: Vec<(Cam, Stream, f32)>,
 }
 
 /// Video panel resize drag.
@@ -345,7 +346,7 @@ fn setup(
         .with_children(|c| {
             c.spawn((
                 Panel,
-                ImageNode::new(image),
+                ImageNode::new(image).with_mode(NodeImageMode::Stretch),
                 RelativeCursorPosition::default(),
                 Node {
                     width: px(w),
@@ -625,7 +626,7 @@ fn video(
     resize: Res<Resize>,
     mut v: ResMut<Video>,
     mut images: ResMut<Assets<Image>>,
-    mut panel: Single<&mut Node, With<Panel>>,
+    panel: Single<(&mut Node, &mut ImageNode), With<Panel>>,
     mut label: Single<&mut Text, With<PanelLabel>>,
 ) {
     let v = &mut *v;
@@ -649,9 +650,14 @@ fn video(
     let (sw, sh) = v.stream.size;
     let w = resize.width.unwrap_or(prefs.panel_w);
     let h = w * sh as f32 / sw.max(1) as f32;
-    if panel.width != px(w) || panel.height != px(h) {
-        panel.width = px(w);
-        panel.height = px(h);
+    let (mut node, mut img) = panel.into_inner();
+    if node.width != px(w) || node.height != px(h) {
+        node.width = px(w);
+        node.height = px(h);
+    }
+    let rect = crop(sw as f32, sh as f32, w / h.max(1.0), replay.camera);
+    if img.rect != Some(rect) {
+        img.rect = Some(rect);
     }
 }
 
@@ -1193,9 +1199,9 @@ fn activate(
         Act::Pick(c) => {
             // The second click of a double click on the video lands on a
             // tile; only a deliberate click picks.
-            if time.elapsed_secs_f64() - picker_open.2 > 0.5 {
+            if time.elapsed_secs_f64() - picker_open.opened_at > 0.5 {
                 replay.camera = *c;
-                picker_open.1 = true;
+                picker_open.picked = true;
             }
         }
     }
@@ -1222,14 +1228,28 @@ fn hover(
     }
 }
 
-/// Whether the camera picker is open, whether a camera was just picked
-/// (which closes it), and when it opened.
+/// The camera picker's state.
 #[derive(Resource, Default)]
-struct PickerOpen(bool, bool, f64);
+struct PickerOpen {
+    open: bool,
+    /// A camera was just picked, which closes the picker.
+    picked: bool,
+    /// When it last opened, in real seconds.
+    opened_at: f64,
+    /// Eased open amount, 0 to 1, for the fade.
+    shown: f32,
+}
 
 /// A camera's tile in the picker, and the ring that marks the one shown.
 #[derive(Component)]
-struct Tile(Cam);
+struct Tile {
+    cam: Cam,
+    /// Eased brightness, 0 (dimmed) to 1 (hovered or shown).
+    lit: f32,
+}
+/// A tile's name; holds its full alpha.
+#[derive(Component)]
+struct TileLabel(f32);
 #[derive(Component)]
 struct TileRing(Cam);
 
@@ -1246,6 +1266,7 @@ fn picker(p: &mut ChildSpawnerCommands, f: &Fonts, have: &[Cam], thumbs: &Thumbs
         Picker,
         Visibility::Hidden,
         BackgroundColor(Color::BLACK),
+        UiTransform::default(),
         Node {
             position_type: PositionType::Absolute,
             left: px(0),
@@ -1282,7 +1303,7 @@ fn picker(p: &mut ChildSpawnerCommands, f: &Fonts, have: &[Cam], thumbs: &Thumbs
                         .map(|(_, h)| h.clone())
                         .unwrap_or_default();
                     let mut e = rr.spawn((
-                        Tile(cam),
+                        Tile { cam, lit: 0.0 },
                         ImageNode {
                             image,
                             image_mode: NodeImageMode::Stretch,
@@ -1318,6 +1339,7 @@ fn picker(p: &mut ChildSpawnerCommands, f: &Fonts, have: &[Cam], thumbs: &Thumbs
                         ));
                         let c = if on { TEXT } else { FAINT };
                         t.spawn((
+                            TileLabel(c.alpha()),
                             label(camera_name(cam), f.regular(11.5), c),
                             TextShadow {
                                 offset: Vec2::new(0.0, 1.0),
@@ -1334,9 +1356,35 @@ fn picker(p: &mut ChildSpawnerCommands, f: &Fonts, have: &[Cam], thumbs: &Thumbs
     });
 }
 
-/// Click the video to open the picker; its tiles play while it is open.
-/// The current camera is ringed blue.
-#[allow(clippy::too_many_arguments)]
+/// How far to zoom into a camera's frame, and the height of the zoom's
+/// centre (0 top, 1 bottom). The rear fisheye is zoomed so cars behind
+/// are easier to see, a little above centre to drop the bumper.
+fn zoom_of(c: Cam) -> (f32, f32) {
+    match c {
+        Cam::Back => (1.35, 0.42),
+        _ => (1.0, 0.5),
+    }
+}
+
+/// The part of a `w` x `h` frame to show in a box of aspect `aspect`:
+/// cropped to fill it, then zoomed in on the camera's centre.
+fn crop(w: f32, h: f32, aspect: f32, cam: Cam) -> Rect {
+    let (zoom, cy) = zoom_of(cam);
+    let (cw, ch) = if w / h > aspect {
+        (h * aspect, h)
+    } else {
+        (w, w / aspect)
+    };
+    let (cw, ch) = (cw / zoom, ch / zoom);
+    let x0 = (w - cw) / 2.0;
+    let y0 = (h * cy - ch / 2.0).clamp(0.0, h - ch);
+    Rect::new(x0, y0, x0 + cw, y0 + ch)
+}
+
+/// Click the video to open the picker; its tiles play while it is shown.
+/// The picker fades and settles in, each tile fades in on its first frame,
+/// and the current camera is ringed blue.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn pick(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1346,56 +1394,75 @@ fn pick(
     mut thumbs: ResMut<Thumbs>,
     mut images: ResMut<Assets<Image>>,
     panel: Single<&RelativeCursorPosition, With<Panel>>,
-    mut picker: Single<&mut Visibility, (With<Picker>, Without<TileRing>)>,
-    mut tiles: Query<(&Tile, &ComputedNode, Option<&Hovered>, &mut ImageNode)>,
-    mut rings: Query<(&TileRing, &mut Visibility), Without<Picker>>,
+    picker: Single<
+        (&mut Visibility, &mut BackgroundColor, &mut UiTransform),
+        (With<Picker>, Without<TileRing>),
+    >,
+    mut tiles: Query<(&mut Tile, &ComputedNode, Option<&Hovered>, &mut ImageNode)>,
+    mut rings: Query<(&TileRing, &mut Visibility, &mut BorderColor), Without<Picker>>,
+    mut labels: Query<(&TileLabel, &mut TextColor)>,
 ) {
     // Clicking the video only opens it (a double click must not close it
     // again); a pick, a click elsewhere or Escape closes it.
     // A pick closes the picker, sometimes in the same frame as its press
     // (a quick tap), so that press must not reopen it.
-    if std::mem::take(&mut open.1) {
-        open.0 = false;
+    let now = time.elapsed_secs_f64();
+    if std::mem::take(&mut open.picked) {
+        open.open = false;
     } else if mouse.just_pressed(MouseButton::Left) {
-        if panel.cursor_over() && !open.0 {
-            open.2 = time.elapsed_secs_f64();
+        if panel.cursor_over() && !open.open {
+            open.opened_at = now;
         }
-        open.0 = panel.cursor_over();
+        open.open = panel.cursor_over();
     }
     if keys.just_pressed(KeyCode::Escape) {
-        open.0 = false;
+        open.open = false;
     }
-    let v = if open.0 {
+    let dt = time.delta_secs();
+    let ease = |x: &mut f32, to: f32, rate: f32| *x += (to - *x) * (1.0 - (-dt * rate).exp());
+    let target = f32::from(u8::from(open.open));
+    ease(&mut open.shown, target, 18.0);
+    if (open.shown - target).abs() < 0.005 {
+        open.shown = target;
+    }
+    let shown = open.shown;
+
+    let (mut vis, mut bg, mut tf) = picker.into_inner();
+    let v = if shown > 0.0 {
         Visibility::Inherited
     } else {
         Visibility::Hidden
     };
-    if **picker != v {
-        **picker = v;
+    if *vis != v {
+        *vis = v;
     }
 
-    // Decoders run only while the picker is open; dropping a feed stops
+    // Decoders run only while the picker is shown; dropping a feed stops
     // its ffmpeg.
     let thumbs = &mut *thumbs;
-    if !open.0 {
+    if shown == 0.0 {
         thumbs.streams.clear();
         return;
     }
+    bg.0 = Color::BLACK.with_alpha(shown);
+    // Settle in from slightly smaller, quick at first then slow.
+    tf.scale = Vec2::splat(0.96 + 0.04 * (1.0 - (1.0 - shown).powi(2)));
+
     if thumbs.streams.is_empty() {
         for &(cam, ref image) in &thumbs.images {
             if replay.drive.cameras.contains(&cam) {
                 let files = replay.video_files(cam);
                 let s = Stream::new(THUMB_WIDTH, image.clone(), files);
-                thumbs.streams.push((cam, s));
+                thumbs.streams.push((cam, s, 0.0));
             }
         }
     }
-    let now = time.elapsed_secs_f64();
-    for (_, s) in &mut thumbs.streams {
+    for (_, s, fade) in &mut thumbs.streams {
         s.update(now, replay.t, replay.jumped, &mut images);
+        ease(fade, f32::from(u8::from(s.shown_t.is_some())), 10.0);
     }
 
-    for (ring, mut vis) in &mut rings {
+    for (ring, mut vis, mut border) in &mut rings {
         let want = if ring.0 == replay.camera {
             Visibility::Inherited
         } else {
@@ -1404,34 +1471,24 @@ fn pick(
         if *vis != want {
             *vis = want;
         }
+        *border = BorderColor::all(ASSIST_BLUE.with_alpha(shown));
     }
-    for (tile, node, hovered, mut img) in &mut tiles {
-        let Some((_, s)) = thumbs.streams.iter().find(|(c, _)| *c == tile.0) else {
+    for (l, mut c) in &mut labels {
+        c.0 = c.0.with_alpha(l.0 * shown);
+    }
+    for (mut tile, node, hovered, mut img) in &mut tiles {
+        let Some((_, s, fade)) = thumbs.streams.iter().find(|(c, ..)| *c == tile.cam) else {
             continue;
         };
-        // Fill the tile: crop the frame's sides (or top and bottom) to the
-        // tile's shape.
         let (w, h) = (s.size.0 as f32, s.size.1 as f32);
-        let a = node.size.x / node.size.y.max(1.0);
-        let rect = if w / h > a {
-            let cw = h * a;
-            Rect::new((w - cw) / 2.0, 0.0, (w + cw) / 2.0, h)
-        } else {
-            let ch = w / a;
-            Rect::new(0.0, (h - ch) / 2.0, w, (h + ch) / 2.0)
-        };
+        let rect = crop(w, h, node.size.x / node.size.y.max(1.0), tile.cam);
         if img.rect != Some(rect) {
             img.rect = Some(rect);
         }
-        let lit = hovered.is_some_and(Hovered::get) || tile.0 == replay.camera;
-        let c = if lit {
-            Color::WHITE
-        } else {
-            Color::srgb(0.72, 0.72, 0.72)
-        };
-        if img.color != c {
-            img.color = c;
-        }
+        let lit = hovered.is_some_and(Hovered::get) || tile.cam == replay.camera;
+        ease(&mut tile.lit, f32::from(u8::from(lit)), 14.0);
+        let b = 0.72 + 0.28 * tile.lit;
+        img.color = Color::srgba(b, b, b, shown * fade);
     }
 }
 

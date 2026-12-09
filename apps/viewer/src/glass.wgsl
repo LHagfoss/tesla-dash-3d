@@ -1,5 +1,5 @@
 // Frosted glass for overlay cards: the scene behind the card, blurred and
-// tinted, with rounded corners and a faint lit edge. See glass.rs.
+// tinted, with rounded corners and no border. See glass.rs.
 
 struct UiVertexOutput {
     @location(0) uv: vec2<f32>,
@@ -25,13 +25,13 @@ fn rounded_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
     let uv = in.position.xy * scale.xy;
 
-    // 32 taps on a golden-angle spiral, up to 5 backdrop texels out; with
-    // linear filtering on the 1/16 size image that is a wide, soft blur.
+    // 32 taps on a golden-angle spiral, up to 3.5 backdrop texels out; with
+    // linear filtering on the 1/16 size image that is a soft blur.
     var sum = vec3(0.0);
     let n = 32.0;
     for (var i = 0; i < 32; i++) {
         let f = f32(i);
-        let r = sqrt((f + 0.5) / n) * 5.0;
+        let r = sqrt((f + 0.5) / n) * 3.5;
         let a = f * 2.39996;
         let o = vec2(cos(a), sin(a)) * r * scale.zw;
         sum += textureSampleLevel(backdrop, backdrop_sampler, uv + o, 0.0).rgb;
@@ -46,9 +46,5 @@ fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
     let r = min(in.border_radius_x.x, min(in.size.x, in.size.y) * 0.5);
     let d = rounded_box(p, in.size * 0.5, r);
     let alpha = saturate(0.5 - d);
-
-    // A faint inner edge, brighter along the top, and a slight sheen.
-    let edge = saturate(1.0 - abs(d + 0.75)) * mix(0.1, 0.03, in.uv.y);
-    c += vec3(edge) + vec3(0.012 * (1.0 - in.uv.y));
     return vec4(c, alpha);
 }
