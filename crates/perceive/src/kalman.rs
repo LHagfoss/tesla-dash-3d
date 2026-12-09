@@ -34,7 +34,65 @@ pub struct Meas {
     pub height: Option<f32>,
     /// Height of a light's or sign's middle above the road, metres.
     pub elev: Option<f32>,
+    /// What the range was worked out from, to work it out again once the
+    /// track's own height is known.
+    pub cue: Option<Cue>,
 }
+
+/// The range cues of one box standing on the road.
+#[derive(Debug, Clone, Copy)]
+pub struct Cue {
+    /// Range from where the box meets the road and its uncertainty,
+    /// metres from the camera, the camera's range correction applied.
+    pub ground: Option<(f32, f32)>,
+    /// Angle the box spans top to bottom, radians, if its top is in view.
+    pub angle: Option<f32>,
+    /// Half the object's depth along the line of sight, added to the
+    /// range to reach its middle, metres.
+    pub push: f32,
+    /// Position variance across the line of sight, metres squared.
+    pub across: f32,
+}
+
+impl Meas {
+    /// The same box at `range` metres from the camera (to its near face),
+    /// known to `range_sd`.
+    pub fn at_range(&self, range: f32, range_sd: f32) -> Meas {
+        let Some(cue) = self.cue else {
+            return *self;
+        };
+        let (de, dn) = (self.east - self.from[0], self.north - self.from[1]);
+        let len = de.hypot(dn);
+        if len < 1e-6 {
+            return *self;
+        }
+        let (ue, un) = (de / len, dn / len);
+        let d = f64::from(range + cue.push);
+        let along = f64::from(range_sd * range_sd + 0.25);
+        let across = f64::from(cue.across);
+        // Along (ue, un), across (-un, ue).
+        let cov = [
+            [
+                along * ue * ue + across * un * un,
+                (along - across) * ue * un,
+            ],
+            [
+                (along - across) * ue * un,
+                along * un * un + across * ue * ue,
+            ],
+        ];
+        Meas {
+            east: self.from[0] + ue * d,
+            north: self.from[1] + un * d,
+            cov,
+            ..*self
+        }
+    }
+}
+
+/// Works a track's boxes out again as one object (its own size instead of
+/// a typical one); None leaves the track as it is.
+pub type Refine<'a> = &'a dyn Fn(&[Meas]) -> Option<Vec<Meas>>;
 
 /// A track ends after this long unseen. Coasting longer, its gate grows
 /// past the next lane and it picks up another car's box (2 s gave tracks
@@ -315,9 +373,32 @@ impl Tracker {
     /// Smooths every track kept, resamples it at a steady rate and gives it
     /// headings. Also returns, per camera, the measurements' offsets from
     /// the smoothed tracks (for checking the rig).
-    pub fn finish(mut self, ego: &Track, cams: usize) -> (Vec<ObjectTrack>, Vec<Residuals>) {
+    pub fn finish(self, ego: &Track, cams: usize) -> (Vec<ObjectTrack>, Vec<Residuals>) {
+        self.finish_with(ego, cams, None)
+    }
+
+    /// `finish`, with every joined track's boxes passed through `refine`
+    /// and filtered again before smoothing.
+    pub fn finish_with(
+        mut self,
+        ego: &Track,
+        cams: usize,
+        refine: Option<Refine>,
+    ) -> (Vec<ObjectTrack>, Vec<Residuals>) {
         self.done.append(&mut self.open);
-        let done = stitch(std::mem::take(&mut self.done));
+        let mut done = stitch(std::mem::take(&mut self.done));
+        if let Some(refine) = refine {
+            for o in &mut done {
+                let meas: Vec<Meas> = o.steps.iter().map(|s| s.m).collect();
+                let Some(better) = refine(&meas) else {
+                    continue;
+                };
+                for (s, m) in o.steps.iter_mut().zip(better) {
+                    s.m = m;
+                }
+                o.steps = refilter(&o.steps, o.accel);
+            }
+        }
         let frame = PathFrame::new(ego);
         let mut res = vec![Residuals::default(); cams];
         let mut out = Vec::new();
@@ -1142,6 +1223,7 @@ mod tests {
             trusted: true,
             height: None,
             elev: None,
+            cue: None,
         }
     }
 
