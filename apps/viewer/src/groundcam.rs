@@ -188,7 +188,7 @@ fn setup(
     let tile_mesh = meshes.add(Plane3d::default().mesh().size(TILE_M, TILE_M));
     commands.insert_resource(ShowPaint(!on));
     commands.insert_resource(GroundCam {
-        feed: VideoFeed::spawn(),
+        feed: VideoFeed::spawn(crate::video::DECODE_WIDTH),
         files,
         on,
         calib: None,

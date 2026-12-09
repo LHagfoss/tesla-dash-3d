@@ -36,10 +36,10 @@ fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
         let o = vec2(cos(a), sin(a)) * r * scale.zw;
         sum += textureSampleLevel(backdrop, backdrop_sampler, uv + o, 0.0).rgb;
     }
-    // Mostly grey: keep a little of the scene's colour, then the tint.
+    // Grey only: the scene shows through as light and shade, not colour.
     let blurred = sum / n;
     let grey = dot(blurred, vec3(0.2126, 0.7152, 0.0722));
-    var c = mix(mix(vec3(grey), blurred, 0.45), tint.rgb, tint.a);
+    var c = mix(vec3(grey), tint.rgb, tint.a);
 
     // Rounded corners: Bevy passes the radius per corner; cards use one.
     let p = (in.uv - 0.5) * in.size;

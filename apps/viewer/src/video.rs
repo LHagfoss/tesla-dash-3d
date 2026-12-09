@@ -15,8 +15,11 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Decoded width; height follows the source aspect ratio.
+/// Decoded width for the video card and the road; height follows the
+/// source aspect ratio.
 pub const DECODE_WIDTH: u32 = 960;
+/// Decoded width for the camera picker's tiles.
+pub const THUMB_WIDTH: u32 = 384;
 /// Frames the worker may decode ahead of playback.
 const QUEUE: usize = 6;
 /// A seek waits for the previous one's first frame, up to this long, so
@@ -60,12 +63,13 @@ pub struct VideoFeed {
 }
 
 impl VideoFeed {
-    pub fn spawn() -> VideoFeed {
+    /// A feed decoding at `width` pixels wide; height follows the source.
+    pub fn spawn(width: u32) -> VideoFeed {
         let (req_tx, req_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::sync_channel(QUEUE);
         thread::Builder::new()
             .name("video-decode".into())
-            .spawn(move || worker(req_rx, frame_tx))
+            .spawn(move || worker(req_rx, frame_tx, width))
             .expect("spawning the video thread");
         VideoFeed {
             requests: req_tx,
@@ -139,7 +143,7 @@ impl VideoFeed {
     }
 }
 
-fn worker(requests: Receiver<Request>, frames: SyncSender<Frame>) {
+fn worker(requests: Receiver<Request>, frames: SyncSender<Frame>, width: u32) {
     let mut times: HashMap<PathBuf, Vec<f64>> = HashMap::new();
     let mut sizes: HashMap<PathBuf, (u32, u32)> = HashMap::new();
     let Ok(mut req) = requests.recv() else { return };
@@ -162,7 +166,7 @@ fn worker(requests: Receiver<Request>, frames: SyncSender<Frame>) {
             }
             let (w, h) = *sizes
                 .entry(file.path.clone())
-                .or_insert_with(|| decode_size(&file.path));
+                .or_insert_with(|| decode_size(&file.path, width));
             let Ok(mut child) = spawn_ffmpeg(&file.path, local, w, h) else {
                 eprintln!("video: could not run ffmpeg for {}", file.path.display());
                 break;
@@ -227,8 +231,8 @@ fn frame_times(path: &Path) -> Vec<f64> {
     }
 }
 
-/// Decoded size: `DECODE_WIDTH` wide, source aspect, even height.
-fn decode_size(path: &Path) -> (u32, u32) {
+/// Decoded size: `width` wide, source aspect, even height.
+fn decode_size(path: &Path, width: u32) -> (u32, u32) {
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0"])
         .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])
@@ -240,8 +244,8 @@ fn decode_size(path: &Path) -> (u32, u32) {
         Some((it.next()??, it.next()??))
     });
     let (w, h) = dims.unwrap_or((1448, 938));
-    let height = (DECODE_WIDTH as f64 * h as f64 / w as f64 / 2.0).round() as u32 * 2;
-    (DECODE_WIDTH, height)
+    let height = (width as f64 * h as f64 / w as f64 / 2.0).round() as u32 * 2;
+    (width, height)
 }
 
 fn spawn_ffmpeg(path: &Path, local_s: f64, w: u32, h: u32) -> std::io::Result<Child> {

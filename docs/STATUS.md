@@ -37,21 +37,23 @@ Updated: 2026-12-08
   - Procedural saloon (`apps/viewer/src/car.rs`).
   - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
     a night look picked from the clip time (checked on the night drive).
-  - Inter overlay on grey frosted glass (`glass.rs`: a 1/16-size backdrop
-    camera, blurred, mostly desaturated and tinted a mid-dark grey in `glass.wgsl`). The
-    window's title bar is see-through (macOS; it still drags the window),
-    so the top cards sit 40 px down. The player is a compact 600 px pill at
-    the bottom right; a keys box (keycaps and what they do) sits bottom
-    left, a small "H Keys" pill when hidden. Clicking the video opens a
-    camera picker laid out as the cameras sit on the car. The player has
-    a borderless play/pause glyph, times in tabular figures,
-    a thick knobless timeline (8 px, 14 px on hover) with assisted stretches
-    in blue and a hover time tip, and borderless speed and view buttons.
-    Scrubbing holds playback; `VideoFeed::seek` keeps only the latest seek
-    while ffmpeg is still starting (up to 400 ms), so dragging shows frames
-    instead of restarting decoders faster than they can deliver. The video
-    card resizes from its bottom-left corner; its width and the key help
-    toggle persist in `~/.config/tdash/viewer.conf` (`prefs.rs`).
+  - Inter overlay on dark grey frosted glass (`glass.rs`: a 1/16-size
+    backdrop camera, blurred and fully desaturated in `glass.wgsl`), cards
+    with a 10 px radius. The title bar is see-through (macOS; it still drags
+    the window), so the top cards sit 40 px down. The player is a compact
+    600 px card at the bottom right: play glyph, times, a 10 px rounded
+    timeline (16 px only while dragging, with a time tip) with assisted
+    stretches in blue, and icon buttons for speed (gauge, the speed shown
+    beside it when not 1x) and view (car, orbit or top icon), each with a
+    hover tip. A keys box sits bottom left; hidden, it is a keyboard-icon
+    "Keys H" pill. Clicking the video opens a gapless 3x2 grid of all
+    cameras playing live (six 384 px ffmpeg feeds, stopped when the grid
+    closes), laid out as they sit on the car; clicks in the first 0.5 s
+    after opening are ignored so a double click does not pick. Scrubbing
+    holds playback; `VideoFeed::seek` keeps only the latest seek while
+    ffmpeg is still starting (up to 400 ms). The video card resizes from
+    its bottom-left corner; its width and the key help toggle persist in
+    `~/.config/tdash/viewer.conf` (`prefs.rs`).
   - Front video projected onto the road, plus a world-tile road texture
     (`groundcam.rs`).
   - Camera (`camera.rs`): smoothed orbit; pan grabs the ground under the
@@ -67,6 +69,10 @@ Updated: 2026-12-08
   - Verges and cars ahead smear into the road texture (needs M3 masks).
   - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,
     1.42 m).
+  - Grid tiles take 1 to 3 s to show their first frame (six decoders
+    start at once).
+  - Once, a fresh viewer window stayed blank (logging 60 fps) until
+    restarted; not reproduced since.
   - The orbit-at-start bug was most likely a missed mouse release; it
     has not shown up again since the guard went in.
 - The dataset drive's other five cameras are downloaded (1.7 GB total).

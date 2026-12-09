@@ -101,8 +101,8 @@ pub fn spawn(
 
     let scale = scale_of(window);
     let card = materials.add(GlassMaterial {
-        // Neutral mid-dark grey (about #464649) over most of the blur.
-        tint: Vec4::new(0.06, 0.06, 0.066, 0.68),
+        // Neutral dark grey over most of the blur.
+        tint: Vec4::new(0.035, 0.035, 0.037, 0.76),
         scale,
         backdrop: image.clone(),
     });
