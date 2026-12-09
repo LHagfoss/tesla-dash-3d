@@ -5,7 +5,8 @@
 //! (`~/code/dashsplat/pipeline/calib/REPORT.md`, one Model 3 HW4): position
 //! from the rear axle on the ground (x forward, y left, z up), yaw (positive
 //! left) and pitch (positive up), and the sensor's horizontal field of view
-//! for an equidistant fisheye. Roll (under 1.1°) is ignored. The front
+//! for an equidistant fisheye. Roll differs between cars and is fitted per
+//! drive (`objects::calibrate_tilt`). The front
 //! camera's height and tilt follow our own `FrontCalib`, and the other
 //! cameras move up or down with it, so a taller car keeps one consistent
 //! rig. HW3 cameras are not covered yet.
@@ -25,6 +26,8 @@ pub struct Mount {
     pub pos: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Turn about the optical axis, radians (fitted per drive; starts at 0).
+    pub roll: f32,
     /// Horizontal field of view across the full sensor width, radians.
     pub hfov: f32,
 }
@@ -44,6 +47,7 @@ pub fn hw4(camera: Camera, front: &FrontCalib) -> Mount {
         pos: Vec3::new(x - AXLE_TO_MIDDLE, y, z + lift),
         yaw: f32::to_radians(yaw),
         pitch: f32::to_radians(pitch),
+        roll: 0.0,
         hfov: f32::to_radians(hfov),
     };
     if camera == Camera::Front {
@@ -71,8 +75,10 @@ impl Mount {
         let theta = dx.hypot(dy);
         let (s, c) = theta.sin_cos();
         let k = if theta > 1e-6 { s / theta } else { 1.0 };
-        // Camera frame: right, down, forward.
+        // Camera frame: right, down, forward; then the roll.
         let (right, down, fwd) = (dx * k, dy * k, c);
+        let (sr, cr) = self.roll.sin_cos();
+        let (right, down) = (right * cr - down * sr, right * sr + down * cr);
         // Level camera looking along +x: forward, left = -right, up = -down.
         let level = Vec3::new(fwd, -right, -down);
         // Pitch up about the left axis, then yaw left about up.

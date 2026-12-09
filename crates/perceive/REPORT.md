@@ -65,18 +65,38 @@ draws the tracks as stand-ins (`O` toggles).
   to the model's square (384, 512, 576 px) by ffmpeg, ImageNet
   normalisation, sigmoid scores, kept classes person, bicycle, car,
   motorcycle, bus, truck, score at least 0.45.
-- Placement (`rig.rs`): HW4 mounts and fields of view from dashsplat's
-  fitted rig, equidistant fisheye, front camera from our `FrontCalib`, all
-  cameras lifted with it. The middle of a box's bottom edge meets the flat
-  road; the object's centre is half its depth further along the line of
-  sight (assumed lined up with the ego car). Boxes cut by the image bottom,
-  on our own footprint, or beyond 70 m are dropped.
-- Merge: same class family within max(2 m, 8 % of range), score and
-  nearness weighted. Tracking: greedy nearest to each track's prediction,
-  gate 2.5 m + 6 % of range + speed slack (30 m/s for new tracks, 4 m/s
-  after); lost after 1.2 s; pieces joined across gaps up to 2.5 s; tracks
-  with fewer than 4 hits dropped; positions smoothed over ±0.6 s; heading
-  from motion above 2 m/s, else the road's (ego) heading.
+- Placement (`rig.rs`, `objects.rs`): HW4 mounts and fields of view from
+  dashsplat's fitted rig, equidistant fisheye, front camera from our
+  `FrontCalib`, all cameras lifted with it. Range blends two cues by
+  their uncertainty: where the box bottom meets the flat road (sharp
+  close by, poor far away) and the object's typical height (car 1.5 m,
+  about as good at any range). The centre is then half the object's
+  depth along the line of sight. Each box gets a covariance that is long
+  along the line of sight and narrow across it. Boxes cut by the image
+  bottom, on our own footprint, beyond 80 m, or more than 30° off the
+  rear camera's axis (its fisheye corners are poor) are dropped.
+- Self-calibration per drive, from the saved boxes (the rig is another
+  car's; v1 placed the left repeater's cars about 3x too close):
+  1. tilt and roll per camera, grid-fitted so the road-contact range
+     agrees with the range from car height (median |log ratio|);
+  2. how far to trust each camera's road-contact cue (tilt spread at
+     which its disagreements look like chance);
+  3. a range scale per camera from cars it shares with trusted cameras:
+     front first (checked against lane widths), then the pillars, then
+     repeaters and rear.
+- Tracking (`kalman.rs`): constant-velocity Kalman filter per object in
+  world metres, fed one camera frame at a time at its own time;
+  association by Mahalanobis distance (gate 16) plus log-determinant;
+  lost after 2 s; then Rauch-Tung-Striebel smoothing over the whole track
+  and resampling at 10 Hz (cubic Hermite). At least 4 hits over 0.5 s.
+  Tracks that never exceed 3 m/s and drift under 0.8 m/s are pinned in
+  one place. Heading from smoothed motion above 3 m/s, snapped to the
+  road (ours or reversed) within 25°, turning at most 1.6 rad/s. Tracks
+  following another for most of their life are dropped as duplicates.
+  "Trucks" under 2.3 m tall (pickups, vans) are drawn as cars.
+- `tdash objects --retrack` redoes calibration, placement and tracking
+  from `detections.jsonl` in about a second. `TDASH_DUMP_TRACKING=<csv>`
+  writes every box with the track it joined.
 
 ## Results (2026-12-09, M5 Pro, CPU, day drive `cfahlgren1`)
 
@@ -86,19 +106,23 @@ draws the tracks as stand-ins (`O` toggles).
 | CoreML (MLProgram, all units) | slower than CPU: nano 143 ms, medium 334 ms; batching 6 images slower still. Opt-in with `TDASH_COREML=1` |
 | Whole drive, nano, 5 Hz, 6 cameras | 8965 images in 17 min (113 ms each incl. decode), 13 733 placed boxes |
 | Detections by range | 0-10 m 1214, 10-30 m 6078, 30-50 m 3952, 50-70 m 2491 |
-| Tracks | 737; median life 2.0 s, p90 7.0 s (was 936 / 1.6 s before stitching and the new-track gate) |
+| Tracks, v1 (greedy, flat rig) | 737; median life 2.0 s, p90 7.0 s |
+| Fitted per camera | front tilt 0.0°, roll -1.0°; back -0.5°, -1.5°; left pillar -0.5°, +0.25°; right pillar -1.5°, 0°; left repeater +3.7°, -2.75°; right repeater -0.2°, -0.5°. Range scales 0.86 (left pillar, left repeater) to 1.07 |
+| v1 to v2 (vehicles, `examples/` dumps + scripts) | tracks 735 to 453; median life 2.0 to 2.8 s; born within 15 m of us 190 to 22; ending within 15 m 59 to 9; apparent acceleration median 6.5 to 0.6 m/s² (p90 25 to 3.0); heading jumps over 20° between 10 Hz points 273 to 0 |
+| Hand-off, oncoming car across the median (153-156 s) | one track from front through left pillar and left repeater, 14-16 m to our left in every camera (v1: front 17 m, repeater 11 m, new track at each camera) |
 | Stability, car ahead while stopped (50-65 s) | the same box every step, placed 9.9 m from our centre (openpilot: 6.4 m bumper to camera, so about 1 m apart) |
 | Viewer check | queue at the light: lead, SUV in the next lane and the truck and pickup behind all where the cameras show them; at speed, the box truck ahead in the left lane and traffic across the median |
 
 ## Limits and next
 
-- Tracks are still short at range and for oncoming traffic: nano at
-  384 px misses distant cars in some frames. Medium finds about a third
-  more boxes at 2.5x the time.
-- Flat road and objects lined up with us: turning cars and crossing
-  traffic get the wrong heading until they move.
-- Mounts come from another car (Model 3 HW4). Checking on the user's car
-  needs their footage.
+- Range from height assumes typical sizes: a tall SUV reads a little
+  near, a low sports car a little far.
+- Lens model is equidistant with the other car's fields of view; roll and
+  tilt are fitted, focal length only indirectly (range scale).
+- Flat road: slopes and the far carriageway being higher or lower show
+  up as range error.
+- Nano at 384 px still misses distant cars in some frames; medium finds
+  about a third more boxes at 2.5x the time.
 - HW3 rigs are not covered (the stage refuses them).
-- Next: fade stand-ins in and out, M4 proper (Kalman filter, per-track
-  size from box width), and masks to keep cars out of the road texture.
+- Next: fade stand-ins in and out, size per track from the box, masks
+  to keep cars out of the road texture.

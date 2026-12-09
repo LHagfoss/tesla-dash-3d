@@ -107,7 +107,7 @@ fn main() -> Result<()> {
                 min_score,
             };
             if retrack {
-                tdash_perceive::objects::retrack(&drive, &track, &opts)?;
+                tdash_perceive::objects::retrack(&drive, &d, &track, &opts)?;
             } else {
                 tdash_perceive::objects::run(&drive, &d, &track, &opts)?;
             }

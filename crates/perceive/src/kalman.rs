@@ -1,0 +1,700 @@
+//! Multi-camera tracking in world coordinates: a constant-velocity Kalman
+//! filter per object, fed one camera frame at a time at that frame's own
+//! time, then smoothed backwards over the whole track (Rauch-Tung-Striebel),
+//! since the replay is offline.
+//!
+//! Measurements carry their own 2x2 covariance: placement from one camera
+//! is good across the line of sight and poor along it, so a car seen by a
+//! side camera and then the front camera blends the best of both.
+
+use tdash_core::objects::{Class, ObjectTrack, TrackPoint};
+use tdash_core::track::Track;
+
+type M4 = [[f64; 4]; 4];
+type M2 = [[f64; 2]; 2];
+
+/// One placed detection, ready for the tracker.
+#[derive(Debug, Clone, Copy)]
+pub struct Meas {
+    pub t: f64,
+    /// Index of the camera that saw it.
+    pub cam: usize,
+    pub class: Class,
+    pub score: f32,
+    pub east: f64,
+    pub north: f64,
+    /// Position covariance, world metres squared (east, north).
+    pub cov: M2,
+    /// Where the camera was, world metres.
+    pub from: [f64; 2],
+    /// From a camera whose range is trusted.
+    pub trusted: bool,
+    /// Height of the object from its box and range, metres, if whole.
+    pub height: Option<f32>,
+}
+
+/// A track ends after this long unseen.
+const LOST_S: f64 = 2.0;
+/// Tracks with fewer measurements are dropped as noise.
+const MIN_HITS: usize = 4;
+/// Squared Mahalanobis gate (2 dof, 99.97 %).
+const GATE: f64 = 16.0;
+/// Starting speed uncertainty, m/s: anything from parked to oncoming.
+const INIT_SPEED_SD: f64 = 14.0;
+/// Below this speed the heading is held, not taken from motion.
+const MOVING_MPS: f64 = 3.0;
+/// A "truck" lower than this is drawn as a car (pickups, vans).
+const PICKUP_MAX_M: f32 = 2.3;
+/// Headings within this of the road's direction (either way) follow it.
+const ROAD_SNAP: f64 = 25.0 * std::f64::consts::PI / 180.0;
+/// Fastest a heading may turn, radians per second.
+const MAX_YAW_RATE: f64 = 1.6;
+/// A track never faster than this, and drifting less than
+/// `STILL_NET_MPS` overall, is parked: drawn in one place.
+const STILL_MAX_MPS: f64 = 3.0;
+const STILL_NET_MPS: f64 = 0.8;
+/// A trusted measurement this close in time pins a track's range.
+const RATIO_NEAR_S: f64 = 1.0;
+/// Output rate of the smoothed tracks, Hz.
+const OUT_HZ: f64 = 10.0;
+
+fn accel_sd(c: Class) -> f64 {
+    match c {
+        Class::Person => 1.5,
+        Class::Bicycle => 2.0,
+        _ => 3.0,
+    }
+}
+
+#[derive(Clone)]
+struct Step {
+    t: f64,
+    /// Predicted (before this measurement) and filtered (after) states.
+    xp: [f64; 4],
+    pp: M4,
+    xf: [f64; 4],
+    pf: M4,
+    cam: usize,
+    z: [f64; 2],
+    from: [f64; 2],
+    trusted: bool,
+}
+
+struct Open {
+    id: u32,
+    accel: f64,
+    x: [f64; 4],
+    p: M4,
+    last_t: f64,
+    votes: Vec<(Class, f32)>,
+    score_sum: f32,
+    heights: Vec<f32>,
+    steps: Vec<Step>,
+}
+
+impl Open {
+    fn family(&self) -> u8 {
+        self.votes[0].0.family()
+    }
+
+    /// State and covariance predicted to `t`, with the transition used.
+    fn predict(&self, t: f64) -> ([f64; 4], M4) {
+        let dt = (t - self.last_t).max(0.0);
+        let f = transition(dt);
+        let x = mul_v(&f, &self.x);
+        let p = add(
+            &mul(&mul(&f, &self.p), &transpose(&f)),
+            &noise(dt, self.accel),
+        );
+        (x, p)
+    }
+}
+
+/// Squared Mahalanobis distance of `m` from a prediction, and the
+/// innovation covariance's log-determinant (to prefer tight matches).
+fn distance(x: &[f64; 4], p: &M4, m: &Meas) -> (f64, f64) {
+    let s = [
+        [p[0][0] + m.cov[0][0], p[0][1] + m.cov[0][1]],
+        [p[1][0] + m.cov[1][0], p[1][1] + m.cov[1][1]],
+    ];
+    let det = s[0][0] * s[1][1] - s[0][1] * s[1][0];
+    if det <= 0.0 {
+        return (f64::INFINITY, 0.0);
+    }
+    let (dx, dy) = (m.east - x[0], m.north - x[1]);
+    let d2 = (dx * dx * s[1][1] - 2.0 * dx * dy * s[0][1] + dy * dy * s[0][0]) / det;
+    (d2, det.ln())
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    open: Vec<Open>,
+    done: Vec<Open>,
+    next_id: u32,
+}
+
+impl Tracker {
+    /// Takes the detections of one camera frame (all at time `t`).
+    pub fn frame(&mut self, t: f64, meas: &[Meas]) {
+        let (keep, lost): (Vec<Open>, Vec<Open>) =
+            self.open.drain(..).partition(|o| t - o.last_t <= LOST_S);
+        self.open = keep;
+        self.done.extend(lost);
+
+        let preds: Vec<([f64; 4], M4)> = self.open.iter().map(|o| o.predict(t)).collect();
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (ti, o) in self.open.iter().enumerate() {
+            let (x, p) = &preds[ti];
+            for (mi, m) in meas.iter().enumerate() {
+                if m.class.family() != o.family() {
+                    continue;
+                }
+                let (d2, logdet) = distance(x, p, m);
+                if d2 < GATE {
+                    pairs.push((d2 + logdet, ti, mi));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut used_t = vec![false; self.open.len()];
+        let mut used_m = vec![false; meas.len()];
+        for (_, ti, mi) in pairs {
+            if used_t[ti] || used_m[mi] {
+                continue;
+            }
+            used_t[ti] = true;
+            used_m[mi] = true;
+            let (xp, pp) = preds[ti];
+            let m = &meas[mi];
+            let o = &mut self.open[ti];
+            let (xf, pf) = update(&xp, &pp, m);
+            o.x = xf;
+            o.p = pf;
+            o.last_t = t;
+            o.score_sum += m.score;
+            o.heights.extend(m.height);
+            match o.votes.iter_mut().find(|v| v.0 == m.class) {
+                Some(v) => v.1 += m.score,
+                None => o.votes.push((m.class, m.score)),
+            }
+            o.steps.push(Step {
+                t,
+                xp,
+                pp,
+                xf,
+                pf,
+                cam: m.cam,
+                z: [m.east, m.north],
+                from: m.from,
+                trusted: m.trusted,
+            });
+        }
+        for (mi, m) in meas.iter().enumerate() {
+            if used_m[mi] {
+                continue;
+            }
+            self.next_id += 1;
+            let v = INIT_SPEED_SD * INIT_SPEED_SD;
+            let x = [m.east, m.north, 0.0, 0.0];
+            let mut p = [[0.0; 4]; 4];
+            p[0][0] = m.cov[0][0];
+            p[0][1] = m.cov[0][1];
+            p[1][0] = m.cov[1][0];
+            p[1][1] = m.cov[1][1];
+            p[2][2] = v;
+            p[3][3] = v;
+            self.open.push(Open {
+                id: self.next_id,
+                accel: accel_sd(m.class),
+                x,
+                p,
+                last_t: t,
+                votes: vec![(m.class, m.score)],
+                score_sum: m.score,
+                heights: m.height.into_iter().collect(),
+                steps: vec![Step {
+                    t,
+                    xp: x,
+                    pp: p,
+                    xf: x,
+                    pf: p,
+                    cam: m.cam,
+                    z: [m.east, m.north],
+                    from: m.from,
+                    trusted: m.trusted,
+                }],
+            });
+        }
+    }
+
+    /// Every measurement with the track it joined, as CSV lines
+    /// (id, t, camera, east, north), for checking.
+    pub fn dump(&self) -> String {
+        let mut s = String::from("id,t,cam,east,north\n");
+        for o in self.done.iter().chain(&self.open) {
+            for st in &o.steps {
+                s += &format!(
+                    "{},{:.3},{},{:.2},{:.2}\n",
+                    o.id, st.t, st.cam, st.z[0], st.z[1]
+                );
+            }
+        }
+        s
+    }
+
+    /// Smooths every track kept, resamples it at a steady rate and gives it
+    /// headings. Also returns, per camera, the measurements' offsets from
+    /// the smoothed tracks (for checking the rig).
+    pub fn finish(mut self, ego: &Track, cams: usize) -> (Vec<ObjectTrack>, Vec<Residuals>) {
+        self.done.append(&mut self.open);
+        let mut res = vec![Residuals::default(); cams];
+        let mut out = Vec::new();
+        for o in self.done {
+            if o.steps.len() < MIN_HITS {
+                continue;
+            }
+            let span = o.steps.last().map_or(0.0, |s| s.t) - o.steps[0].t;
+            if span < 0.5 {
+                continue;
+            }
+            let smooth = rts(&o.steps);
+            for (s, x) in o.steps.iter().zip(&smooth) {
+                res[s.cam].add(ego, s.t, s.z, x);
+                // Range against the path where trusted cameras pin it down.
+                let near = o
+                    .steps
+                    .iter()
+                    .any(|q| q.trusted && (q.t - s.t).abs() <= RATIO_NEAR_S);
+                if !s.trusted && near {
+                    let r_meas = (s.z[0] - s.from[0]).hypot(s.z[1] - s.from[1]);
+                    let r_path = (x[0] - s.from[0]).hypot(x[1] - s.from[1]);
+                    if r_path > 3.0 {
+                        res[s.cam].ratio.push(r_meas / r_path);
+                    }
+                }
+            }
+            let mut class = o
+                .votes
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(Class::Car, |v| v.0);
+            // Pickups and vans come out as trucks; their height tells.
+            if class == Class::Truck && median(&o.heights).is_some_and(|h| h < PICKUP_MAX_M) {
+                class = Class::Car;
+            }
+            out.push(ObjectTrack {
+                id: o.id,
+                class,
+                score: o.score_sum / o.steps.len() as f32,
+                points: resample(&o.steps, &smooth, ego),
+            });
+        }
+        let out = dedupe(out);
+        (out, res)
+    }
+}
+
+fn median(v: &[f32]) -> Option<f32> {
+    let mut v = v.to_vec();
+    v.sort_by(f32::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+/// `want`, or the road's direction (the ego car's, or its reverse) when
+/// it is close: traffic mostly drives along the road, and small sideways
+/// drift in the placement should not read as steering.
+fn along_road(want: f64, road: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let diff = |a: f64, b: f64| (a - b + pi).rem_euclid(std::f64::consts::TAU) - pi;
+    if diff(want, road).abs() < ROAD_SNAP {
+        road
+    } else if diff(want, road + pi).abs() < ROAD_SNAP {
+        road + pi
+    } else {
+        want
+    }
+}
+
+/// Rauch-Tung-Striebel smoothing of a filtered track.
+fn rts(steps: &[Step]) -> Vec<[f64; 4]> {
+    let n = steps.len();
+    let mut xs = vec![[0.0; 4]; n];
+    xs[n - 1] = steps[n - 1].xf;
+    for k in (0..n - 1).rev() {
+        let (a, b) = (&steps[k], &steps[k + 1]);
+        let f = transition(b.t - a.t);
+        let Some(inv) = invert(&b.pp) else {
+            xs[k] = a.xf;
+            continue;
+        };
+        let c = mul(&mul(&a.pf, &transpose(&f)), &inv);
+        let d = sub_v(&xs[k + 1], &b.xp);
+        xs[k] = add_v(&a.xf, &mul_v(&c, &d));
+    }
+    xs
+}
+
+/// Points at `OUT_HZ` from the first to the last measurement, interpolated
+/// between smoothed states with their velocities (cubic Hermite), with
+/// headings from motion.
+fn resample(steps: &[Step], xs: &[[f64; 4]], ego: &Track) -> Vec<TrackPoint> {
+    let (t0, t1) = (steps[0].t, steps[steps.len() - 1].t);
+    let n = ((t1 - t0) * OUT_HZ).floor() as usize + 1;
+    let mut raw: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(n + 1);
+    let mut j = 0;
+    for i in 0..=n {
+        let t = (t0 + i as f64 / OUT_HZ).min(t1);
+        if i == n && raw.last().is_some_and(|r| r.0 >= t1 - 1e-6) {
+            break;
+        }
+        while j + 1 < steps.len() && steps[j + 1].t <= t {
+            j += 1;
+        }
+        let k = (j + 1).min(steps.len() - 1);
+        let (a, b) = (&xs[j], &xs[k]);
+        let h = steps[k].t - steps[j].t;
+        let s = if h > 1e-6 {
+            ((t - steps[j].t) / h).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (h00, h10, h01, h11) = (
+            2.0 * s * s * s - 3.0 * s * s + 1.0,
+            s * s * s - 2.0 * s * s + s,
+            -2.0 * s * s * s + 3.0 * s * s,
+            s * s * s - s * s,
+        );
+        let e = h00 * a[0] + h10 * h * a[2] + h01 * b[0] + h11 * h * b[2];
+        let nn = h00 * a[1] + h10 * h * a[3] + h01 * b[1] + h11 * h * b[3];
+        let ve = a[2] + (b[2] - a[2]) * s;
+        let vn = a[3] + (b[3] - a[3]) * s;
+        raw.push((t, e, nn, ve, vn));
+    }
+    // Parked or stopped throughout: one place, no drift.
+    let fastest = raw.iter().map(|r| r.3.hypot(r.4)).fold(0.0, f64::max);
+    let net = {
+        let (a, b) = (raw[0], raw[raw.len() - 1]);
+        (b.1 - a.1).hypot(b.2 - a.2) / (b.0 - a.0).max(0.1)
+    };
+    if fastest < STILL_MAX_MPS && net < STILL_NET_MPS {
+        let mid = |k: usize| {
+            let mut v: Vec<f64> = raw.iter().map(|r| if k == 0 { r.1 } else { r.2 }).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let (e, n) = (mid(0), mid(1));
+        let heading = ego.at(raw[raw.len() / 2].0).heading;
+        return raw
+            .iter()
+            .map(|r| TrackPoint {
+                t_s: r.0,
+                east: e,
+                north: n,
+                heading,
+            })
+            .collect();
+    }
+    // Headings: from motion when moving; held otherwise, and before the
+    // first motion, the first moving heading (or the road's). Turned no
+    // faster than a car can.
+    let first_moving = raw
+        .iter()
+        .find(|r| r.3.hypot(r.4) > MOVING_MPS)
+        .map(|r| along_road(r.3.atan2(r.4), ego.at(r.0).heading));
+    let mut held = first_moving.unwrap_or_else(|| ego.at(raw[0].0).heading);
+    let mut last_t = raw[0].0;
+    raw.iter()
+        .map(|&(t, e, n, ve, vn)| {
+            if ve.hypot(vn) > MOVING_MPS {
+                let want = along_road(ve.atan2(vn), ego.at(t).heading);
+                let turn = (want - held + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                    - std::f64::consts::PI;
+                let max = MAX_YAW_RATE * (t - last_t);
+                held += turn.clamp(-max, max);
+            }
+            last_t = t;
+            TrackPoint {
+                t_s: t,
+                east: e,
+                north: n,
+                heading: held,
+            }
+        })
+        .collect()
+}
+
+/// Drops the shorter of two same-family tracks that follow each other
+/// closely for most of their shared time (one object tracked twice).
+fn dedupe(mut tracks: Vec<ObjectTrack>) -> Vec<ObjectTrack> {
+    tracks.sort_by_key(|t| std::cmp::Reverse(t.points.len()));
+    let mut keep: Vec<ObjectTrack> = Vec::new();
+    for t in tracks {
+        let dup = keep.iter().any(|k| {
+            if k.class.family() != t.class.family() {
+                return false;
+            }
+            let mut d: Vec<f64> = Vec::new();
+            for p in &t.points {
+                let i = k.points.partition_point(|q| q.t_s < p.t_s - 0.051);
+                if let Some(q) = k.points.get(i).filter(|q| (q.t_s - p.t_s).abs() < 0.051) {
+                    d.push((q.east - p.east).hypot(q.north - p.north));
+                }
+            }
+            if d.len() * 2 < t.points.len() {
+                return false;
+            }
+            d.sort_by(f64::total_cmp);
+            d[d.len() / 2] < 2.5
+        });
+        if !dup {
+            keep.push(t);
+        }
+    }
+    keep.sort_by_key(|t| t.id);
+    keep
+}
+
+/// How one camera's measurements sit against the smoothed tracks, in the
+/// ego frame: along the car (forward) and across it (left).
+#[derive(Debug, Clone, Default)]
+pub struct Residuals {
+    pub n: usize,
+    pub fwd: Vec<f64>,
+    pub left: Vec<f64>,
+    /// Measured range over the smoothed path's range, from the camera.
+    pub ratio: Vec<f64>,
+}
+
+impl Residuals {
+    fn add(&mut self, ego: &Track, t: f64, z: [f64; 2], x: &[f64; 4]) {
+        let pose = ego.at(t);
+        let (sh, ch) = pose.heading.sin_cos();
+        let (de, dn) = (z[0] - x[0], z[1] - x[1]);
+        self.n += 1;
+        self.fwd.push(de * sh + dn * ch);
+        self.left.push(-de * ch + dn * sh);
+    }
+
+    /// Median range ratio and how many boxes it is from.
+    pub fn range_ratio(&self) -> (f64, usize) {
+        let mut r = self.ratio.clone();
+        if r.is_empty() {
+            return (1.0, 0);
+        }
+        r.sort_by(f64::total_cmp);
+        (r[r.len() / 2], r.len())
+    }
+
+    /// Median and 90th percentile of the distance, metres.
+    pub fn spread(&self) -> (f64, f64) {
+        let mut d: Vec<f64> = self
+            .fwd
+            .iter()
+            .zip(&self.left)
+            .map(|(a, b)| a.hypot(*b))
+            .collect();
+        if d.is_empty() {
+            return (0.0, 0.0);
+        }
+        d.sort_by(f64::total_cmp);
+        (d[d.len() / 2], d[d.len() * 9 / 10])
+    }
+}
+
+fn update(xp: &[f64; 4], pp: &M4, m: &Meas) -> ([f64; 4], M4) {
+    // S = H P H' + R, K = P H' S^-1, with H picking the position.
+    let s = [
+        [pp[0][0] + m.cov[0][0], pp[0][1] + m.cov[0][1]],
+        [pp[1][0] + m.cov[1][0], pp[1][1] + m.cov[1][1]],
+    ];
+    let det = s[0][0] * s[1][1] - s[0][1] * s[1][0];
+    if det.abs() < 1e-12 {
+        return (*xp, *pp);
+    }
+    let si = [
+        [s[1][1] / det, -s[0][1] / det],
+        [-s[1][0] / det, s[0][0] / det],
+    ];
+    let mut k = [[0.0; 2]; 4];
+    for (i, row) in k.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = pp[i][0] * si[0][j] + pp[i][1] * si[1][j];
+        }
+    }
+    let y = [m.east - xp[0], m.north - xp[1]];
+    let mut x = *xp;
+    for i in 0..4 {
+        x[i] += k[i][0] * y[0] + k[i][1] * y[1];
+    }
+    // P = (I - K H) P
+    let mut p = *pp;
+    for i in 0..4 {
+        for j in 0..4 {
+            p[i][j] -= k[i][0] * pp[0][j] + k[i][1] * pp[1][j];
+        }
+    }
+    // Keep it symmetric.
+    for i in 0..4 {
+        for j in 0..i {
+            let a = 0.5 * (p[i][j] + p[j][i]);
+            p[i][j] = a;
+            p[j][i] = a;
+        }
+    }
+    (x, p)
+}
+
+fn transition(dt: f64) -> M4 {
+    [
+        [1.0, 0.0, dt, 0.0],
+        [0.0, 1.0, 0.0, dt],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// White-acceleration process noise over `dt`.
+fn noise(dt: f64, accel: f64) -> M4 {
+    let q = accel * accel;
+    let (a, b, c) = (dt.powi(4) / 4.0 * q, dt.powi(3) / 2.0 * q, dt * dt * q);
+    [
+        [a, 0.0, b, 0.0],
+        [0.0, a, 0.0, b],
+        [b, 0.0, c, 0.0],
+        [0.0, b, 0.0, c],
+    ]
+}
+
+fn mul(a: &M4, b: &M4) -> M4 {
+    let mut o = [[0.0; 4]; 4];
+    for (i, row) in o.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    o
+}
+
+fn add(a: &M4, b: &M4) -> M4 {
+    let mut o = *a;
+    for i in 0..4 {
+        for j in 0..4 {
+            o[i][j] += b[i][j];
+        }
+    }
+    o
+}
+
+fn transpose(a: &M4) -> M4 {
+    let mut o = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            o[i][j] = a[j][i];
+        }
+    }
+    o
+}
+
+fn mul_v(a: &M4, v: &[f64; 4]) -> [f64; 4] {
+    let mut o = [0.0; 4];
+    for (i, x) in o.iter_mut().enumerate() {
+        *x = (0..4).map(|k| a[i][k] * v[k]).sum();
+    }
+    o
+}
+
+fn add_v(a: &[f64; 4], b: &[f64; 4]) -> [f64; 4] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+
+fn sub_v(a: &[f64; 4], b: &[f64; 4]) -> [f64; 4] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+}
+
+/// Gauss-Jordan inverse with partial pivoting.
+fn invert(a: &M4) -> Option<M4> {
+    let mut m = *a;
+    let mut inv = [[0.0; 4]; 4];
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for c in 0..4 {
+        let piv = (c..4).max_by(|&x, &y| m[x][c].abs().total_cmp(&m[y][c].abs()))?;
+        if m[piv][c].abs() < 1e-12 {
+            return None;
+        }
+        m.swap(c, piv);
+        inv.swap(c, piv);
+        let d = m[c][c];
+        for j in 0..4 {
+            m[c][j] /= d;
+            inv[c][j] /= d;
+        }
+        for r in 0..4 {
+            if r != c {
+                let f = m[r][c];
+                for j in 0..4 {
+                    m[r][j] -= f * m[c][j];
+                    inv[r][j] -= f * inv[c][j];
+                }
+            }
+        }
+    }
+    Some(inv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meas(t: f64, e: f64, n: f64) -> Meas {
+        Meas {
+            t,
+            cam: 0,
+            class: Class::Car,
+            score: 0.9,
+            east: e,
+            north: n,
+            cov: [[0.25, 0.0], [0.0, 4.0]],
+            from: [0.0, 0.0],
+            trusted: true,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn inverse_round_trips() {
+        let a = add(&noise(0.3, 3.0), &transition(0.3));
+        let i = invert(&a).unwrap();
+        let p = mul(&a, &i);
+        for (r, row) in p.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let want = if r == c { 1.0 } else { 0.0 };
+                assert!((v - want).abs() < 1e-9, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn follows_an_oncoming_car_through_noise() {
+        // A car driving south at 15 m/s, noisy along north by about 2 m.
+        let mut tr = Tracker::default();
+        let wobble = [1.5, -2.0, 0.5, 2.2, -1.0, -1.8, 2.0, 0.0];
+        for k in 0..40 {
+            let t = k as f64 * 0.2;
+            let n = 100.0 - 15.0 * t + wobble[k % wobble.len()];
+            tr.frame(t, &[meas(t, 3.0, n)]);
+        }
+        let ego = Track::default();
+        let (tracks, _) = tr.finish(&ego, 1);
+        assert_eq!(tracks.len(), 1);
+        let p = &tracks[0].points;
+        // Smoothed: close to the true line, heading south.
+        let mid = &p[p.len() / 2];
+        assert!(
+            (mid.north - (100.0 - 15.0 * mid.t_s)).abs() < 1.0,
+            "{mid:?}"
+        );
+        assert!((mid.heading.abs() - std::f64::consts::PI).abs() < 0.2);
+    }
+}

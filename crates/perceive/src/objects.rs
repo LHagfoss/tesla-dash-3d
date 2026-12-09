@@ -3,6 +3,7 @@
 //! smoothed (the replay is offline, so smoothing looks both ways).
 
 use crate::detect::Detector;
+use crate::kalman::{Meas, Tracker};
 use crate::rig::{self, Mount};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
@@ -11,9 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 use tdash_core::camera::FrontCalib;
-use tdash_core::objects::{
-    Class, DETECTIONS_FILE, ObjectTrack, Placed, STAGE_DIR, TRACKS_FILE, TrackPoint, Tracks,
-};
+use tdash_core::objects::{Class, DETECTIONS_FILE, Placed, STAGE_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, Track};
 use tdash_core::{Camera, Drive};
 
@@ -27,24 +26,22 @@ pub struct Options {
 }
 
 /// Further than this from the car, flat-road placement is too rough.
-const MAX_RANGE_M: f32 = 70.0;
-/// A track ends after this long unseen.
-const LOST_S: f64 = 1.2;
-/// Tracks seen fewer times than this are dropped as noise.
-const MIN_HITS: usize = 4;
-/// Half-width of the smoothing window, seconds.
-const SMOOTH_S: f64 = 0.6;
-/// Join track pieces separated by at most this gap, seconds.
-const STITCH_S: f64 = 2.5;
-/// Below this speed a track keeps the road's heading (the ego car's).
-const MOVING_MPS: f64 = 2.0;
+const MAX_RANGE_M: f32 = 80.0;
 
+#[derive(Clone, Copy)]
 struct Cam {
     camera: Camera,
     mount: Mount,
     width: f32,
     height: f32,
     focal: f32,
+    /// Range correction found by checking against trusted cameras.
+    scale: f32,
+    /// Below 1, the camera's range counts for less (its uncertainty is
+    /// divided by this); its bearing still counts in full.
+    trust: f32,
+    /// How far off the road-contact cue's tilt is, radians (fitted).
+    tilt_sd: f32,
 }
 
 struct Feed {
@@ -60,31 +57,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     let side = det.side;
     let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
 
-    // Camera geometry from the first file of each camera.
-    let mut cams: Vec<Cam> = Vec::new();
-    let front_size = first_file(drive, Camera::Front)
-        .map(|p| probe_size(&p))
-        .transpose()?
-        .unwrap_or((2896.0, 1876.0));
-    let front = FrontCalib::for_aspect(front_size.0 / front_size.1);
-    if front_size.0 / front_size.1 < 1.45 {
-        bail!("only HW4 rigs are known so far (this front camera looks like HW3)");
-    }
-    for camera in Camera::ALL {
-        let Some(path) = first_file(drive, camera) else {
-            continue;
-        };
-        let (width, height) = probe_size(&path)?;
-        let mount = rig::hw4(camera, &front);
-        let focal = mount.focal(width, camera, &front);
-        cams.push(Cam {
-            camera,
-            mount,
-            width,
-            height,
-            focal,
-        });
-    }
+    let mut cams = cams_of(drive)?;
     eprintln!(
         "objects: {} cameras, {} at {side} px, {} Hz",
         cams.len(),
@@ -165,11 +138,25 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 images += 1;
                 let pose = track.at(t);
                 for d in &dets[0] {
-                    if let Some(p) = place(cam, d, t, &pose) {
-                        serde_json::to_writer(&mut raw, &p)?;
-                        raw.write_all(b"\n")?;
-                        step.push(p);
-                    }
+                    let mut p = Placed {
+                        t_s: t,
+                        camera: cam.camera,
+                        class: d.class,
+                        score: d.score,
+                        bbox: [d.x0, d.y0, d.x1, d.y1],
+                        east: 0.0,
+                        north: 0.0,
+                        range: 0.0,
+                    };
+                    // First placement, before the tilt fit, for checking.
+                    let Some(m) = measure(cam, feed.cam, &p, &pose) else {
+                        continue;
+                    };
+                    (p.east, p.north) = (m.east, m.north);
+                    p.range = (m.east - pose.east).hypot(m.north - pose.north) as f32;
+                    serde_json::to_writer(&mut raw, &p)?;
+                    raw.write_all(b"\n")?;
+                    step.push(p);
                 }
             }
             if alive == 0 {
@@ -195,12 +182,12 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
         started.elapsed().as_secs_f64(),
         model_s * 1e3 / images.max(1) as f64
     );
-    write_tracks(&dir, placed, track, opts)
+    write_tracks(&dir, placed, &mut cams, track, opts)
 }
 
-/// Redoes merging and tracking from the saved detections, without running
-/// the detector again (seconds instead of minutes).
-pub fn retrack(drive_dir: &Path, track: &Track, opts: &Options) -> Result<usize> {
+/// Redoes calibration, placement and tracking from the saved detections,
+/// without running the detector again (seconds instead of minutes).
+pub fn retrack(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Result<usize> {
     let dir = drive_dir.join(STAGE_DIR);
     let text = fs::read_to_string(dir.join(DETECTIONS_FILE))
         .context("no saved detections; run `tdash objects` first")?;
@@ -209,40 +196,107 @@ pub fn retrack(drive_dir: &Path, track: &Track, opts: &Options) -> Result<usize>
         .filter_map(|l| serde_json::from_str(l).ok())
         .filter(|p: &Placed| p.score >= opts.min_score)
         .collect();
-    write_tracks(&dir, placed, track, opts)
+    let mut cams = cams_of(drive)?;
+    write_tracks(&dir, placed, &mut cams, track, opts)
 }
 
-/// Groups detections into steps, tracks them and writes the tracks.
+/// Fits each camera's tilt, places every box again with it, tracks and
+/// writes the tracks.
 fn write_tracks(
     dir: &Path,
     mut placed: Vec<Placed>,
+    cams: &mut [Cam],
     track: &Track,
     opts: &Options,
 ) -> Result<usize> {
-    let rate = f64::from(opts.rate_hz);
-    placed.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
-    let mut tracker = Tracker::default();
-    let mut i = 0;
-    while i < placed.len() {
-        let k = (placed[i].t_s * rate).round();
-        let mut j = i;
-        while j < placed.len() && (placed[j].t_s * rate).round() == k {
-            j += 1;
+    for cam in cams.iter_mut() {
+        let boxes: Vec<&Placed> = placed.iter().filter(|p| p.camera == cam.camera).collect();
+        let (fix, roll, n) = calibrate_tilt(cam, &boxes);
+        cam.mount.pitch += fix;
+        cam.mount.roll += roll;
+        if n >= CALIB_MIN {
+            cam.tilt_sd = tilt_spread(cam, &boxes);
         }
-        let step: Vec<Placed> = placed[i..j].to_vec();
-        tracker.step(k / rate, merge(step), track);
-        i = j;
+        let note = if n < CALIB_MIN {
+            " (too few, kept)"
+        } else {
+            ""
+        };
+        eprintln!(
+            "objects: {:?} tilt {:+.2}°, roll {:+.2}°, ± {:.2}° from {n} cars{note}",
+            cam.camera,
+            fix.to_degrees(),
+            roll.to_degrees(),
+            cam.tilt_sd.to_degrees(),
+        );
     }
-    let tracks = tracker.finish(track);
+
+    let cam_ix = |c: Camera| cams.iter().position(|k| k.camera == c);
+    placed.sort_by(|a, b| {
+        a.t_s
+            .total_cmp(&b.t_s)
+            .then(cam_ix(a.camera).cmp(&cam_ix(b.camera)))
+    });
+
+    // Range from each camera, checked against cameras already trusted:
+    // the front first (its tilt and focal length are checked against lane
+    // widths), then the pillars it overlaps, then the rest.
+    let stages: [&[Camera]; 2] = [
+        &[Camera::LeftPillar, Camera::RightPillar],
+        &[Camera::LeftRepeater, Camera::RightRepeater, Camera::Back],
+    ];
+    let mut trusted = vec![Camera::Front];
+    for stage in stages {
+        for cam in cams.iter_mut() {
+            cam.trust = if trusted.contains(&cam.camera) {
+                1.0
+            } else {
+                0.15
+            };
+        }
+        let (_, res) = run_tracker(&placed, cams, track).finish(track, cams.len());
+        for (cam, r) in cams.iter_mut().zip(&res) {
+            if !stage.contains(&cam.camera) {
+                continue;
+            }
+            let (k, n) = r.range_ratio();
+            if n >= SCALE_MIN {
+                cam.scale = (cam.scale / k as f32).clamp(0.5, 2.5);
+            }
+            eprintln!(
+                "objects: {:?} range x{:.2} from {n} boxes near trusted ones{}",
+                cam.camera,
+                cam.scale,
+                if n < SCALE_MIN {
+                    " (too few, kept)"
+                } else {
+                    ""
+                }
+            );
+        }
+        trusted.extend_from_slice(stage);
+    }
+    for cam in cams.iter_mut() {
+        cam.trust = 1.0;
+    }
+    let tracker = run_tracker(&placed, cams, track);
+    if let Some(path) = std::env::var_os("TDASH_DUMP_TRACKING") {
+        fs::write(path, tracker.dump())?;
+    }
+    let (tracks, res) = tracker.finish(track, cams.len());
+    for (cam, r) in cams.iter().zip(&res) {
+        let (med, p90) = r.spread();
+        eprintln!(
+            "objects: {:?} {} boxes on tracks, {med:.1} m from the smoothed path median, {p90:.1} m p90",
+            cam.camera, r.n
+        );
+    }
     let n = tracks.len();
-    let durations: Vec<f64> = {
-        let mut d: Vec<f64> = tracks
-            .iter()
-            .map(|t| t.points.last().map_or(0.0, |p| p.t_s) - t.points[0].t_s)
-            .collect();
-        d.sort_by(f64::total_cmp);
-        d
-    };
+    let mut durations: Vec<f64> = tracks
+        .iter()
+        .map(|t| t.points.last().map_or(0.0, |p| p.t_s) - t.points[0].t_s)
+        .collect();
+    durations.sort_by(f64::total_cmp);
     let out = Tracks {
         model: opts.model.display().to_string(),
         rate_hz: opts.rate_hz,
@@ -259,300 +313,347 @@ fn write_tracks(
     Ok(n)
 }
 
-/// Puts a box on the road: the middle of its bottom edge is where the
-/// object meets the ground; its centre is half its depth further along the
-/// line of sight (objects assumed lined up with the ego car).
-fn place(cam: &Cam, d: &crate::detect::Det, t: f64, pose: &Pose) -> Option<Placed> {
-    // Boxes cut off by the image bottom have no visible ground contact.
-    if d.y1 > cam.height * 0.985 {
+/// Boxes needed to correct a camera's range.
+const SCALE_MIN: usize = 40;
+
+/// Feeds the boxes (sorted by time) to a fresh tracker, one camera frame at
+/// a time at that frame's own time.
+fn run_tracker(placed: &[Placed], cams: &[Cam], track: &Track) -> Tracker {
+    let mut tracker = Tracker::default();
+    let mut i = 0;
+    while i < placed.len() {
+        let (t, camera) = (placed[i].t_s, placed[i].camera);
+        let mut j = i;
+        while j < placed.len() && placed[j].t_s == t && placed[j].camera == camera {
+            j += 1;
+        }
+        if let Some(ci) = cams.iter().position(|k| k.camera == camera) {
+            let pose = track.at(t);
+            let frame: Vec<Meas> = placed[i..j]
+                .iter()
+                .filter_map(|p| measure(&cams[ci], ci, p, &pose))
+                .collect();
+            tracker.frame(t, &frame);
+        }
+        i = j;
+    }
+    tracker
+}
+
+/// Typical height and how much it varies (fraction), for range from size.
+fn height_of(c: Class) -> (f32, f32) {
+    match c {
+        Class::Car => (1.5, 0.15),
+        Class::Person => (1.7, 0.15),
+        Class::Bicycle | Class::Motorcycle => (1.6, 0.2),
+        Class::Truck => (2.2, 0.4),
+        Class::Bus => (3.2, 0.15),
+    }
+}
+
+/// Horizontal distance at which an object `h` tall, standing on the road,
+/// spans `angle` radians seen from a camera `cam_h` above the road.
+fn range_from_height(angle: f32, h: f32, cam_h: f32) -> f32 {
+    let span = |d: f32| ((h - cam_h) / d).atan() + (cam_h / d).atan();
+    let (mut lo, mut hi) = (0.3f32, 400.0f32);
+    for _ in 0..40 {
+        let mid = (lo * hi).sqrt();
+        if span(mid) > angle {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo * hi).sqrt()
+}
+
+/// Height of an object on the road spanning `angle` radians at horizontal
+/// distance `d`, seen from `cam_h` above the road.
+fn height_at(angle: f32, d: f32, cam_h: f32) -> f32 {
+    cam_h + d * (angle - (cam_h / d).atan()).tan()
+}
+
+/// The two range cues for one box, from the camera: where its bottom meets
+/// the road, and its height. Also the bearing of the bottom middle.
+struct Cues {
+    /// Unit direction across the road plane (forward, left).
+    dir: (f32, f32),
+    ground: Option<f32>,
+    size: Option<f32>,
+    /// Angle the box spans top to bottom, radians, if its top is in view.
+    angle: Option<f32>,
+}
+
+fn cues(cam: &Cam, b: [f32; 4], class: Class) -> Option<Cues> {
+    let [x0, y0, x1, y1] = b;
+    let m = &cam.mount;
+    let u = (x0 + x1) / 2.0;
+    let bottom = m.ray(u, y1, cam.width, cam.height, cam.focal);
+    let flat = bottom.x.hypot(bottom.y);
+    if flat < 1e-4 {
         return None;
     }
-    let u = (d.x0 + d.x1) / 2.0;
-    let g = cam
-        .mount
-        .ground(u, d.y1, cam.width, cam.height, cam.focal)?;
-    let (dx, dy) = (g.x - cam.mount.pos.x, g.y - cam.mount.pos.y);
-    let n = dx.hypot(dy).max(1e-3);
-    let (ux, uy) = (dx / n, dy / n);
-    let (len, wid, _) = d.class.size();
-    let push = ux.abs() * len / 2.0 + uy.abs() * wid / 2.0;
-    let (x, y) = (g.x + ux * push, g.y + uy * push);
-    let range = x.hypot(y);
-    // Our own car, or too far to trust.
-    if (x.abs() < 2.8 && y.abs() < 1.2) || range > MAX_RANGE_M {
-        return None;
-    }
-    let (sh, ch) = pose.heading.sin_cos();
-    let (x, y) = (f64::from(x), f64::from(y));
-    Some(Placed {
-        t_s: t,
-        camera: cam.camera,
-        class: d.class,
-        score: d.score,
-        bbox: [d.x0, d.y0, d.x1, d.y1],
-        // Forward is (sin h, cos h) in (east, north); left is (-cos h, sin h).
-        east: pose.east + x * sh - y * ch,
-        north: pose.north + x * ch + y * sh,
-        range,
+    let dir = (bottom.x / flat, bottom.y / flat);
+    let depression = (-bottom.z).atan2(flat);
+    let ground = (depression > 0.2f32.to_radians()).then(|| m.pos.z / depression.tan());
+    let angle = (y0 > 3.0).then(|| {
+        let top = m.ray(u, y0, cam.width, cam.height, cam.focal);
+        let cos = (top.x * bottom.x + top.y * bottom.y + top.z * bottom.z).clamp(-1.0, 1.0);
+        cos.acos()
+    });
+    let size = angle.map(|a| range_from_height(a, height_of(class).0, m.pos.z));
+    Some(Cues {
+        dir,
+        ground,
+        size,
+        angle,
     })
 }
 
-/// One object in one step, after merging what several cameras saw.
-struct Cluster {
-    class: Class,
-    score: f32,
-    east: f64,
-    north: f64,
-    range: f32,
-    weight: f32,
-}
+/// Cars needed to fit a camera's tilt.
+const CALIB_MIN: usize = 60;
+/// Largest tilt correction allowed, radians.
+const CALIB_MAX: f32 = 6.0 * std::f32::consts::PI / 180.0;
 
-/// Merges boxes of the same object seen by overlapping cameras.
-fn merge(mut step: Vec<Placed>) -> Vec<Cluster> {
-    step.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut out: Vec<Cluster> = Vec::new();
-    for p in step {
-        let gate = f64::from((0.08 * p.range).max(2.0));
-        let w = p.score / (1.0 + p.range / 20.0);
-        if let Some(c) = out.iter_mut().find(|c| {
-            c.class.family() == p.class.family()
-                && (c.east - p.east).hypot(c.north - p.north) < gate
-        }) {
-            let f = f64::from(w / (c.weight + w));
-            c.east += (p.east - c.east) * f;
-            c.north += (p.north - c.north) * f;
-            c.range = c.range.min(p.range);
-            c.weight += w;
-            c.score = c.score.max(p.score);
-        } else {
-            out.push(Cluster {
-                class: p.class,
-                score: p.score,
-                east: p.east,
-                north: p.north,
-                range: p.range,
-                weight: w,
-            });
-        }
+/// Largest roll correction allowed, radians.
+const ROLL_MAX: f32 = 8.0 * std::f32::consts::PI / 180.0;
+
+/// The tilt and roll corrections that make the road-contact range agree
+/// with the range from car height, over all whole, confident car boxes:
+/// the rig comes from another car, and a degree of tilt moves a car 20 m
+/// away by several metres; roll tilts the horizon across the image, so
+/// cars on one side come out too near and on the other too far. Returns
+/// the corrections (radians) and the cars used.
+fn calibrate_tilt(cam: &Cam, boxes: &[&Placed]) -> (f32, f32, usize) {
+    let whole: Vec<[f32; 4]> = boxes
+        .iter()
+        .filter(|p| p.class == Class::Car && p.score >= 0.6)
+        .map(|p| p.bbox)
+        .filter(|b| b[0] > 3.0 && b[1] > 3.0 && b[2] < cam.width - 3.0 && b[3] < cam.height * 0.985)
+        .collect();
+    let n = whole.len();
+    if n < CALIB_MIN {
+        return (0.0, 0.0, n);
     }
-    out
-}
-
-struct Open {
-    id: u32,
-    east: f64,
-    north: f64,
-    ve: f64,
-    vn: f64,
-    last_t: f64,
-    votes: Vec<(Class, f32)>,
-    score_sum: f32,
-    points: Vec<(f64, f64, f64)>,
-}
-
-#[derive(Default)]
-struct Tracker {
-    open: Vec<Open>,
-    done: Vec<Open>,
-    next_id: u32,
-}
-
-impl Tracker {
-    fn step(&mut self, t: f64, clusters: Vec<Cluster>, _track: &Track) {
-        // Close tracks unseen for too long.
-        let (keep, lost): (Vec<Open>, Vec<Open>) =
-            self.open.drain(..).partition(|o| t - o.last_t <= LOST_S);
-        self.open = keep;
-        self.done.extend(lost);
-
-        // Greedy association by distance to each track's prediction.
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for (ti, o) in self.open.iter().enumerate() {
-            let dt = t - o.last_t;
-            let (pe, pn) = (o.east + o.ve * dt, o.north + o.vn * dt);
-            for (ci, c) in clusters.iter().enumerate() {
-                if c.class.family() != o.votes[0].0.family() {
+    // At most about 600 boxes, spread over the drive.
+    let sample: Vec<[f32; 4]> = whole.iter().step_by(n.div_ceil(600)).copied().collect();
+    // Median disagreement |log(ground / size)|.
+    let cost = |pitch: f32, roll: f32| {
+        let mut c = *cam;
+        c.mount.pitch += pitch;
+        c.mount.roll += roll;
+        let mut v: Vec<f32> = sample
+            .iter()
+            .filter_map(|b| {
+                let q = cues(&c, *b, Class::Car)?;
+                let s = q.size?;
+                // A ray at or above the horizon: the road says "far".
+                Some(q.ground.map_or(5.0, |g| (g / s).ln().abs()))
+            })
+            .collect();
+        if v.len() * 2 < sample.len() {
+            return f32::INFINITY;
+        }
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    // Coarse grid, then finer around the best.
+    let deg = std::f32::consts::PI / 180.0;
+    let mut best = (cost(0.0, 0.0), 0.0f32, 0.0f32);
+    for (step_p, step_r, span_p, span_r) in [
+        (0.5 * deg, 1.0 * deg, CALIB_MAX, ROLL_MAX),
+        (0.1 * deg, 0.25 * deg, 0.5 * deg, 1.0 * deg),
+    ] {
+        let (cp, cr) = (best.1, best.2);
+        let np = (span_p / step_p).round() as i32;
+        let nr = (span_r / step_r).round() as i32;
+        for i in -np..=np {
+            for j in -nr..=nr {
+                let (p, r) = (cp + i as f32 * step_p, cr + j as f32 * step_r);
+                if p.abs() > CALIB_MAX || r.abs() > ROLL_MAX {
                     continue;
                 }
-                let d = (c.east - pe).hypot(c.north - pn);
-                // A track seen once has no velocity yet: allow for anything
-                // up to oncoming traffic.
-                let speed_slack = if o.points.len() < 2 { 30.0 } else { 4.0 };
-                let gate = 2.5 + 0.06 * f64::from(c.range) + speed_slack * dt;
-                if d < gate {
-                    pairs.push((d, ti, ci));
+                let c = cost(p, r);
+                if c < best.0 {
+                    best = (c, p, r);
                 }
             }
         }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut used_t = vec![false; self.open.len()];
-        let mut used_c = vec![false; clusters.len()];
-        for (_, ti, ci) in pairs {
-            if used_t[ti] || used_c[ci] {
-                continue;
-            }
-            used_t[ti] = true;
-            used_c[ci] = true;
-            let (o, c) = (&mut self.open[ti], &clusters[ci]);
-            let dt = (t - o.last_t).max(1e-3);
-            if o.points.len() > 1 {
-                let a = 0.35;
-                o.ve += a * ((c.east - o.east) / dt - o.ve);
-                o.vn += a * ((c.north - o.north) / dt - o.vn);
-            } else {
-                o.ve = (c.east - o.east) / dt;
-                o.vn = (c.north - o.north) / dt;
-            }
-            o.east = c.east;
-            o.north = c.north;
-            o.last_t = t;
-            o.score_sum += c.score;
-            o.points.push((t, c.east, c.north));
-            match o.votes.iter_mut().find(|v| v.0 == c.class) {
-                Some(v) => v.1 += c.score,
-                None => o.votes.push((c.class, c.score)),
-            }
-        }
-        for (ci, c) in clusters.into_iter().enumerate() {
-            if used_c[ci] {
-                continue;
-            }
-            self.next_id += 1;
-            self.open.push(Open {
-                id: self.next_id,
-                east: c.east,
-                north: c.north,
-                ve: 0.0,
-                vn: 0.0,
-                last_t: t,
-                votes: vec![(c.class, c.score)],
-                score_sum: c.score,
-                points: vec![(t, c.east, c.north)],
-            });
-        }
     }
-
-    /// Keeps tracks seen often enough, smoothed, with headings.
-    fn finish(mut self, track: &Track) -> Vec<ObjectTrack> {
-        self.done.append(&mut self.open);
-        let done = stitch(std::mem::take(&mut self.done));
-        self.done = done;
-        let mut out = Vec::new();
-        for o in self.done {
-            if o.points.len() < MIN_HITS {
-                continue;
-            }
-            let class = o
-                .votes
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or(Class::Car, |v| v.0);
-            let pts = &o.points;
-            let smooth: Vec<(f64, f64, f64)> = pts
-                .iter()
-                .map(|&(t, _, _)| {
-                    let (mut se, mut sn, mut sw) = (0.0, 0.0, 0.0);
-                    for &(u, e, n) in pts {
-                        let w = 1.0 - (u - t).abs() / SMOOTH_S;
-                        if w > 0.0 {
-                            se += e * w;
-                            sn += n * w;
-                            sw += w;
-                        }
-                    }
-                    (t, se / sw, sn / sw)
-                })
-                .collect();
-            let mut points = Vec::with_capacity(smooth.len());
-            let mut last_heading = None;
-            for (i, &(t, e, n)) in smooth.iter().enumerate() {
-                // Velocity over the smoothing window.
-                let a = smooth[..i]
-                    .iter()
-                    .rev()
-                    .find(|p| t - p.0 >= SMOOTH_S)
-                    .unwrap_or(&smooth[0]);
-                let b = smooth[i + 1..]
-                    .iter()
-                    .find(|p| p.0 - t >= SMOOTH_S)
-                    .unwrap_or(&smooth[smooth.len() - 1]);
-                let dt = b.0 - a.0;
-                let (ve, vn) = if dt > 0.1 {
-                    ((b.1 - a.1) / dt, (b.2 - a.2) / dt)
-                } else {
-                    (0.0, 0.0)
-                };
-                let heading = if ve.hypot(vn) > MOVING_MPS {
-                    ve.atan2(vn)
-                } else {
-                    last_heading.unwrap_or_else(|| track.at(t).heading)
-                };
-                last_heading = Some(heading);
-                points.push(TrackPoint {
-                    t_s: t,
-                    east: e,
-                    north: n,
-                    heading,
-                });
-            }
-            out.push(ObjectTrack {
-                id: o.id,
-                class,
-                score: o.score_sum / pts.len() as f32,
-                points,
-            });
-        }
-        out.sort_by_key(|t| t.id);
-        out
-    }
+    (best.1, best.2, n)
 }
 
-/// Joins a track that ends to one that starts soon after where the first
-/// was heading: the same object lost for a moment (occluded, between
-/// cameras, or missed by the detector).
-fn stitch(mut tracks: Vec<Open>) -> Vec<Open> {
-    tracks.sort_by(|a, b| a.points[0].0.total_cmp(&b.points[0].0));
-    let mut out: Vec<Open> = Vec::new();
-    for b in tracks {
-        let (tb, eb, nb) = b.points[0];
-        let fam = b.votes[0].0.family();
-        let best = out
+/// The rear camera only places objects within this angle of straight back.
+const BACK_CONE: f32 = 30.0 * std::f32::consts::PI / 180.0;
+
+/// Smallest tilt uncertainty assumed, radians.
+const TILT_SD_MIN: f32 = 0.5 * std::f32::consts::PI / 180.0;
+
+/// Uncertainty of a road-contact range `g`, metres: a tilt error moves it
+/// by about g² / height per radian, plus two pixels of box edge.
+fn ground_sd(cam: &Cam, g: f32) -> f32 {
+    let angle = cam.tilt_sd + 2.0 / cam.focal;
+    (g * g / cam.mount.pos.z * angle).max(0.1)
+}
+
+/// How much to trust a camera's road-contact cue: the tilt uncertainty at
+/// which its disagreements with the size cue look like chance. Lens
+/// errors away from the image centre, slopes and bumps all show up here.
+fn tilt_spread(cam: &Cam, boxes: &[&Placed]) -> f32 {
+    let size_rel = height_of(Class::Car).1;
+    let pairs: Vec<(f32, f32)> = boxes
+        .iter()
+        .filter(|p| p.class == Class::Car && p.score >= 0.6)
+        .filter(|p| {
+            let b = p.bbox;
+            b[0] > 3.0 && b[1] > 3.0 && b[2] < cam.width - 3.0 && b[3] < cam.height * 0.985
+        })
+        .filter_map(|p| {
+            let q = cues(cam, p.bbox, Class::Car)?;
+            Some((q.ground?, q.size?))
+        })
+        .collect();
+    if pairs.len() < CALIB_MIN {
+        return TILT_SD_MIN;
+    }
+    // Median normalised disagreement; 0.674 for a unit normal.
+    let median_z = |tilt: f32| {
+        let c = Cam {
+            tilt_sd: tilt,
+            ..*cam
+        };
+        let mut z: Vec<f32> = pairs
             .iter()
-            .enumerate()
-            .filter(|(_, a)| a.votes[0].0.family() == fam)
-            .filter_map(|(i, a)| {
-                let gap = tb - a.last_t;
-                if !(0.0..=STITCH_S).contains(&gap) {
-                    return None;
-                }
-                let (pe, pn) = (a.east + a.ve * gap, a.north + a.vn * gap);
-                let d = (eb - pe).hypot(nb - pn);
-                (d < 3.0 + 3.0 * gap).then_some((d + 2.0 * gap, i))
+            .map(|&(g, s)| {
+                let rel_g = ground_sd(&c, g) / g;
+                ((g / s).ln() / rel_g.hypot(size_rel)).abs()
             })
-            .min_by(|x, y| x.0.total_cmp(&y.0));
-        match best {
-            Some((_, i)) => {
-                let a = &mut out[i];
-                a.points.extend_from_slice(&b.points);
-                a.east = b.east;
-                a.north = b.north;
-                if b.points.len() > 1 {
-                    a.ve = b.ve;
-                    a.vn = b.vn;
-                }
-                a.last_t = b.last_t;
-                a.score_sum += b.score_sum;
-                for (c, w) in b.votes {
-                    match a.votes.iter_mut().find(|v| v.0 == c) {
-                        Some(v) => v.1 += w,
-                        None => a.votes.push((c, w)),
-                    }
-                }
-            }
-            None => out.push(b),
+            .collect();
+        z.sort_by(f32::total_cmp);
+        z[z.len() / 2]
+    };
+    let (mut lo, mut hi) = (TILT_SD_MIN, 8.0f32.to_radians());
+    if median_z(lo) <= 0.674 {
+        return lo;
+    }
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if median_z(mid) > 0.674 {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    out
+    hi
+}
+
+/// Puts a box on the road. Range blends two cues by their uncertainty:
+/// where the box's bottom meets the flat road (sharp close by, poor far
+/// away, where a small tilt error moves it a lot) and the object's typical
+/// height (about as good at any range). The centre is then half the
+/// object's depth further along the line of sight. The covariance is long
+/// along the line of sight and narrow across it.
+fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
+    let b = p.bbox;
+    // Boxes cut off by the image bottom have no ground contact or height.
+    if b[3] > cam.height * 0.985 {
+        return None;
+    }
+    let q = cues(cam, b, p.class)?;
+    let m = &cam.mount;
+    // The rear fisheye is poor away from its axis (near the horizon at
+    // its top corners); the repeaters see those directions better.
+    if cam.camera == Camera::Back && q.dir.0 > -(BACK_CONE.cos()) {
+        return None;
+    }
+    let ground = q.ground.map(|g| (g, ground_sd(cam, g)));
+    let size = q.size.map(|s| (s, s * height_of(p.class).1));
+    let (range, range_sd) = match (ground, size) {
+        (Some((g, gs)), Some((s, ss))) => {
+            let (wg, ws) = (1.0 / (gs * gs), 1.0 / (ss * ss));
+            ((g * wg + s * ws) / (wg + ws), (1.0 / (wg + ws)).sqrt())
+        }
+        (Some(g), None) => g,
+        (None, Some(s)) => s,
+        (None, None) => return None,
+    };
+    let (range, range_sd) = (range * cam.scale, range_sd * cam.scale / cam.trust);
+    // Boxes cut by an image side: the middle is not the object's middle.
+    let cut = b[0] < 3.0 || b[2] > cam.width - 3.0;
+    let (ux, uy) = q.dir;
+    let (len, wid, _) = p.class.size();
+    let push = ux.abs() * len / 2.0 + uy.abs() * wid / 2.0;
+    let d = range + push;
+    let (x, y) = (m.pos.x + ux * d, m.pos.y + uy * d);
+    let from_car = x.hypot(y);
+    if (x.abs() < 2.8 && y.abs() < 1.2) || from_car > MAX_RANGE_M {
+        return None;
+    }
+    let along = range_sd * range_sd + 0.25;
+    let across_sd = d * 1.0f32.to_radians() + if cut { 0.5 * len } else { 0.0 } + 0.3;
+    let across = across_sd * across_sd;
+    let (sh, ch) = pose.heading.sin_cos();
+    let (sh, ch) = (sh as f32, ch as f32);
+    // Forward is (sin h, cos h) in (east, north); left is (-cos h, sin h).
+    let world = |fx: f32, fy: f32| (fx * sh - fy * ch, fx * ch + fy * sh);
+    let (ae, an) = world(ux, uy);
+    let (ce, cn) = world(-uy, ux);
+    let cov = [
+        [
+            f64::from(along * ae * ae + across * ce * ce),
+            f64::from(along * ae * an + across * ce * cn),
+        ],
+        [
+            f64::from(along * ae * an + across * ce * cn),
+            f64::from(along * an * an + across * cn * cn),
+        ],
+    ];
+    let (we, wn) = world(x, y);
+    let (fe, fn_) = world(m.pos.x, m.pos.y);
+    Some(Meas {
+        from: [pose.east + f64::from(fe), pose.north + f64::from(fn_)],
+        trusted: cam.trust >= 1.0,
+        height: q.angle.map(|a| height_at(a, range, m.pos.z)),
+        t: p.t_s,
+        cam: ci,
+        class: p.class,
+        score: p.score,
+        east: pose.east + f64::from(we),
+        north: pose.north + f64::from(wn),
+        cov,
+    })
+}
+
+/// Camera geometry from the first file of each camera (HW4 only so far).
+fn cams_of(drive: &Drive) -> Result<Vec<Cam>> {
+    let front_size = first_file(drive, Camera::Front)
+        .map(|p| probe_size(&p))
+        .transpose()?
+        .unwrap_or((2896.0, 1876.0));
+    if front_size.0 / front_size.1 < 1.45 {
+        bail!("only HW4 rigs are known so far (this front camera looks like HW3)");
+    }
+    let front = FrontCalib::for_aspect(front_size.0 / front_size.1);
+    let mut cams = Vec::new();
+    for camera in Camera::ALL {
+        let Some(path) = first_file(drive, camera) else {
+            continue;
+        };
+        let (width, height) = probe_size(&path)?;
+        let mount = rig::hw4(camera, &front);
+        let focal = mount.focal(width, camera, &front);
+        cams.push(Cam {
+            camera,
+            mount,
+            width,
+            height,
+            focal,
+            scale: 1.0,
+            trust: 1.0,
+            tilt_sd: TILT_SD_MIN,
+        });
+    }
+    Ok(cams)
 }
 
 fn first_file(drive: &Drive, camera: Camera) -> Option<PathBuf> {

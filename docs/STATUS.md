@@ -38,9 +38,13 @@ Updated: 2026-12-09
   `stages/lanes/`. Lanes 3.1 m wide (median) on both public drives.
 - `tdash objects data/drives/<id>`: RF-DETR nano (Apache-2.0) on all six
   cameras at 5 Hz (17 min for the 5 min drive, CPU; CoreML was slower),
-  boxes placed on the road with the HW4 rig from dashsplat's report, merged
-  across cameras, tracked and smoothed, into `stages/objects/`.
-  `--retrack` redoes tracking in seconds. 737 tracks, median 2 s.
+  boxes placed on the road with the HW4 rig from dashsplat's report, into
+  `stages/objects/`. v2 (after "cars jump and spawn behind me"): range
+  from road contact and car height, tilt/roll/range self-calibrated per
+  camera per drive (left repeater was 3.7° off on this car), Kalman
+  tracking across cameras with backward smoothing. Cars born within 15 m
+  of us 190 to 22, jitter 6.5 to 0.6 m/s², heading jumps 273 to 0.
+  `--retrack` redoes calibration and tracking in about a second.
 - Viewer: lane lines and road edges (`L`), stand-ins for cars, trucks and
   people (`O`). Numbers: `crates/perceive/REPORT.md`; models:
   `THIRD_PARTY.md`.
@@ -98,10 +102,11 @@ Updated: 2026-12-09
 
 ## Next step
 
-1. User: try `L` and `O` in the viewer, say what to change.
-2. Agent, next: M4, steadier tracks (Kalman filter, size from box width,
-   fade in and out), car masks so cars stop smearing into the road
-   texture, and asphalt between the model's road edges.
+1. User: try `O` again on the day drive (tracks v2), say what still looks
+   wrong.
+2. Agent, next: fade stand-ins in and out, size per track from the box,
+   car masks so cars stop smearing into the road texture, and asphalt
+   between the model's road edges (and across to the far carriageway).
 3. Agent: merge `feat/ingest-sei-telemetry`, `feat/viewer-replay`,
    `feat/viewer-look` and this branch to `main` when the user agrees.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
