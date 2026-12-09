@@ -120,41 +120,45 @@ Updated: 2026-12-09
 
 ## Graphics pass (2026-12-09), stacked on tracking v3
 
-Direction agreed with the user: photoreal. Layers: photo road atlas +
-splats + terrain fill, then our own 3D objects, then Difix per rendered
-frame (no UI in it; UI drawn on top), output as a rendered video.
+Agreed with the user: make the offline processing plus the viewer look as
+close to the in-car "generative" view as we can (a photoreal street seen
+from a virtual camera above the car, planned path on top); live input is
+later. Heavy jobs wait for the user's go and run at night:
+`scripts/night.sh data/drives/<id>` (objects, ground, plants/terrain,
+splats; resumable, log in `<drive>/night.log`). Paused 2026-12-09 15:45 at
+the user's request; nothing is running.
 
 Branch stack (all pushed, none merged): `feat/ground-atlas` ->
 `feat/splat-whole-drive` -> `feat/perceive-plants` -> `feat/enhance-difix`
 -> `feat/scene-surroundings` (current).
 
-- Road atlas (`tdash ground`, `atlas.rs`, `G`): done, whole drive 58 s.
-- Splats: viewer streams windows by distance. Retrain of 150-180 s at
-  1448 px beats the old 960 px one; 20k steps = 30k; 80 % of trained
-  splats were ground, so prep now masks the road corridor and the script
-  caps 1.5 M splats (`crates/splat/REPORT.md`). Speed test running:
-  `scripts/splat-drive.sh data/drives/cfahlgren1 30 20000 180 210`
-  (old config: 26 min for 20k). If quality holds, run the rest of the
-  drive with the script (announce, hours).
-- Plants and terrain (`tdash plants`, all six cameras, depth model):
-  trees/bushes (`T`) and a coloured height surface (`surround.rs`, `Y`).
-  Reads as clay; next: photo texture on it from the cameras like the
-  atlas. 0.75 s a frame; CoreML (`TDASH_COREML`) and release build no
-  faster while Brush ran, retime idle. Whole drive not run yet (~22 min).
-- Difix (`tdash enhance`, `crates/enhance`, candle Metal): works, 12.5 s
-  a frame (VAE 11 s of it; f16 and bigger strips no help), flicker ratio
-  1.47 (`crates/enhance/REPORT.md`). Viewer `--shot-clean --shots N
-  --shot-step s` makes overlay-free frame sequences.
+- Road atlas (`tdash ground`, `atlas.rs`, `G`): whole drive done (58 s).
+- Splats: 150-180 s retrained at 1448 px (better than 960 px; 20k = 30k
+  steps). Prep now masks the road corridor (80 % of trained splats were
+  ground) and reads across clip boundaries (it gave 2 frames a camera at
+  180 s); script caps 1.5 M splats, 20k steps. Speed of the new settings
+  not measured yet (old: 26 min a window).
+- Plants and terrain (`tdash plants`, all six cameras): trees (`T`) and a
+  coloured height surface (`Y`); 20 s test only. Reads as clay.
+- Difix (`tdash enhance`): works, 12.5 s a frame (VAE 11 s), adds flicker
+  (ratio 1.47). Viewer `--shot-clean --shots N --shot-step s`.
 
-## Next step
+## Next step (look plan, in order)
 
-1. Agent: check the 180-210 s speed test (time, kept splats, chase shot vs
-   150-180); then whole-drive splats.
-2. Agent: photo-texture the terrain; run plants/terrain on the whole drive.
-3. Agent: profile the Difix VAE; temporal smoothing for flicker; a
-   `--record` path in the viewer for the final video.
-4. Agent: merge the stack to `main` when the user agrees.
-5. User, when convenient: own `TeslaCam/RecentClips` into `data/raw/`.
+1. Night run (user starts it, or says go): `scripts/night.sh
+   data/drives/cfahlgren1`; check `night.log`, time per splat window.
+2. Splats that hold up from above: Difix3D+-style update. Render chase and
+   orbit views of each trained window, fix them with Difix, add them as
+   extra training views, train a few thousand more steps. This is what
+   makes the street look right from the virtual camera.
+3. Terrain gets photo texture from the cameras (project frames onto the
+   depth surface like the atlas) where there is no splat.
+4. Objects: a proper car model (glTF) for ours and the others, lights and
+   signs already there; matching materials.
+5. Export: `tdash-viewer --record` writes frames along the drive, Difix
+   them with temporal smoothing, encode a video.
+6. Profile the Difix VAE (pad per strip, not the whole tensor).
+7. Merge the stack to `main` when the user agrees.
 
 ## Blockers
 
