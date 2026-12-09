@@ -156,7 +156,9 @@ Findings, numbers and the commands to run later:
 
 - Tracks: cars beyond the path's end no longer fold back, the lane pull no
   longer steps tracks between lanes (jumps 415 to 5), tracks end after 1 s
-  unseen (none through our own car any more). Apply with
+  unseen (none through our own car any more), and a car followed closely
+  is ranged from its own height (lead car within 0.4-1.4 m of openpilot's
+  at 20-45 m, was 2.1-3.2 m). Apply with
   `tdash objects <drive> --retrack --model <medium>` (seconds).
 - Frame timing: every stage's frames were 0.01 to 0.47 s later than their
   timestamp (up to 13 m at speed, per layer). Fixed in code
@@ -164,8 +166,8 @@ Findings, numbers and the commands to run later:
   until run again, objects first.
 - Difix VAE: 15.6 % less decoder arithmetic, not timed yet.
 
-Open, biggest first: range from each track's own height (per-car range
-bias of 10-20 %); camera calibration and per-frame pitch for the splats
+Open, biggest first: own height for cars never seen within 15 m (per-car
+range bias of 10-20 %); camera calibration and per-frame pitch for the splats
 (poses are tens of pixels off); TeslaCam ingest clocks (clip offsets from
 file names, cameras assumed to start together).
 

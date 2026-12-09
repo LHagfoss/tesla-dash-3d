@@ -211,6 +211,21 @@ nano, and 530 cars against 416, so the day drive now uses medium:
 
 `stages/objects/rig.json` keeps the fitted cameras for later stages (splats).
 
+Review fixes (2026-12-09, `docs/research/03-review-2026-12.md`), all
+measured with `--retrack` on the day drive, vehicles only:
+
+| Change | Before | After |
+|---|---|---|
+| Path frame runs straight on past the drive's ends (`pathframe.rs`) | 3 tracks drove backwards at our speed in the last 4 s | none |
+| Lane pull fades out from 1 to 2.5 m/s of sideways speed and moves a point by the pull alone | 415 steps over 15 m/s² between 10 Hz points (38 tracks), p99 acceleration 20.8 m/s² | 5 steps, 6.5 m/s² |
+| Track ends after 1 s unseen (was 2 s) | 3 tracks through our own car, 5 over 45 m/s, 124 spanning over two lanes; 489 tracks, 3590 track-seconds | 0, 0, 103; 511 tracks, 3360 track-seconds |
+| A track with 4+ boxes within about 15 m is ranged from its own height (`own_height()`), 42 tracks | lead car against openpilot's, median difference 2.1 / 3.2 / 6.2 m at 20-30 / 30-45 / 45-70 m | 0.4 / 1.4 / 4.0 m |
+
+Frames are now sampled at the times they are labelled with
+(`core::video::fps_filter`): they were 0.08 s late at 5 Hz, so boxes saved
+before that fix are 2.3 m behind at 28 m/s; run the detector again to get
+them right.
+
 ## Limits and next
 
 - Range from height assumes typical sizes: a tall SUV reads a little
