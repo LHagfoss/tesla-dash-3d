@@ -363,8 +363,10 @@ impl Feed {
             .arg(&path)
             .arg("-vf")
             .arg(format!(
-                "fps={RATE_HZ},scale={}:{}:flags=bicubic",
-                cam.w, cam.h
+                "{},scale={}:{}:flags=bicubic",
+                tdash_core::video::fps_filter(RATE_HZ),
+                cam.w,
+                cam.h
             ))
             .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
             .stdout(Stdio::piped())

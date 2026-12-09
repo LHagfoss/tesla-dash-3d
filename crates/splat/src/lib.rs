@@ -136,7 +136,10 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
                 .arg("-i")
                 .arg(&seg.file)
                 .args(["-t", &format!("{:.3}", seg.secs)])
-                .args(["-vf", &format!("fps={},scale={w}:{h}", opts.rate)])
+                .args([
+                    "-vf",
+                    &format!("{},scale={w}:{h}", tdash_core::video::fps_filter(opts.rate)),
+                ])
                 .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
                 .stdout(Stdio::piped())
                 .spawn()

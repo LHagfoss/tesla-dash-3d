@@ -11,6 +11,7 @@ pub mod camera;
 pub mod lanes;
 pub mod objects;
 pub mod track;
+pub mod video;
 
 pub const DRIVE_FILE: &str = "drive.json";
 pub const TELEMETRY_FILE: &str = "telemetry.jsonl";

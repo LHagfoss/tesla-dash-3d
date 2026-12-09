@@ -104,8 +104,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 .arg(&path)
                 .arg("-vf")
                 .arg(format!(
-                    "fps={},scale={side}:{side}:flags=bilinear",
-                    opts.rate_hz
+                    "{},scale={side}:{side}:flags=bilinear",
+                    tdash_core::video::fps_filter(f64::from(opts.rate_hz))
                 ))
                 .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
                 .stdout(Stdio::piped())
