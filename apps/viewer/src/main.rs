@@ -158,6 +158,11 @@ fn main() -> Result<()> {
             primary_window: Some(Window {
                 title,
                 resolution: (1600, 900).into(),
+                // macOS: the scene runs under a see-through title bar,
+                // which still drags the window.
+                titlebar_transparent: true,
+                fullsize_content_view: true,
+                titlebar_show_title: false,
                 ..default()
             }),
             ..default()

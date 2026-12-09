@@ -22,6 +22,9 @@ use tdash_core::{Autopilot, Camera as Cam, Gear};
 const MAX_LAG_S: f64 = 1.0;
 /// Gap between the overlay and the window edge.
 const EDGE: f32 = 18.0;
+/// Top of the upper cards: below the see-through title bar, whose area
+/// drags the window and holds the window buttons.
+const TOP: f32 = 40.0;
 
 const TEXT: Color = Color::srgb(0.95, 0.96, 0.97);
 const DIM: Color = Color::srgba(0.82, 0.85, 0.9, 0.72);
@@ -34,13 +37,14 @@ pub struct HudPlugin;
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Scrub>()
+            .init_resource::<PickerOpen>()
             .init_resource::<Resize>()
             .add_systems(Startup, setup.after(crate::scene::setup))
             .add_observer(activate)
             .add_systems(Update, (scrub, resize_panel).before(crate::advance_clock))
             .add_systems(
                 Update,
-                (readout, transport, video, help, hover, cursor).after(crate::advance_clock),
+                (readout, transport, video, help, hover, cursor, pick).after(crate::advance_clock),
             );
     }
 }
@@ -59,10 +63,15 @@ struct Detail;
 struct Brake;
 #[derive(Component)]
 struct Blinker(bool);
+/// The keys box, shown with H.
 #[derive(Component)]
 struct Help;
+/// The small "H  Keys" pill shown while the box is hidden.
 #[derive(Component)]
-struct HelpText;
+struct HelpMini;
+/// Camera picker over the video, opened by clicking the video.
+#[derive(Component)]
+struct Picker;
 #[derive(Component)]
 struct CameraCard;
 #[derive(Component)]
@@ -188,7 +197,7 @@ fn setup(
     // Driving card, top left.
     let (bg, mut node, sh) = card(&glass);
     node.position_type = PositionType::Absolute;
-    node.top = px(EDGE);
+    node.top = px(TOP);
     node.left = px(EDGE);
     node.min_width = px(250);
     commands
@@ -255,7 +264,7 @@ fn setup(
     // bottom-left corner resizes it.
     let (bg, mut node, sh) = card(&glass);
     node.position_type = PositionType::Absolute;
-    node.top = px(EDGE);
+    node.top = px(TOP);
     node.right = px(EDGE);
     node.padding = UiRect::all(px(8));
     node.row_gap = px(8);
@@ -267,25 +276,31 @@ fn setup(
             c.spawn((
                 Panel,
                 ImageNode::new(image),
+                RelativeCursorPosition::default(),
                 Node {
                     width: px(w),
                     height: px(w * 10.0 / 16.0),
                     border_radius: BorderRadius::all(px(11)),
+                    overflow: Overflow::clip(),
                     ..default()
                 },
-            ));
+            ))
+            .with_children(|p| picker(p, &f, &replay.drive.cameras));
             c.spawn(Node {
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::new(px(8), px(0), px(0), px(0)),
+                padding: UiRect::new(px(8), px(0), px(2), px(2)),
                 ..default()
             })
             .with_children(|row| {
                 row.spawn((PanelLabel, label("", f.regular(13.0), DIM)));
-                row.spawn((Button, Hovered::default(), Act::Camera, pill(28.0)))
-                    .with_children(|b| {
-                        b.spawn(label("Switch  ·  C", f.regular(12.0), DIM));
-                    });
+                row.spawn((
+                    label("Click to switch", f.regular(12.0), FAINT),
+                    Node {
+                        margin: UiRect::right(px(8)),
+                        ..default()
+                    },
+                ));
             });
             c.spawn((
                 Grip,
@@ -302,30 +317,79 @@ fn setup(
             ));
         });
 
-    // Key help, centred above the bar.
+    // Keys, bottom left: a box with a key column and what it does, or a
+    // small pill while hidden.
+    let (bg, mut node, sh) = card(&glass);
+    node.position_type = PositionType::Absolute;
+    node.left = px(EDGE);
+    node.bottom = px(EDGE);
+    node.padding = UiRect::new(px(16), px(16), px(14), px(14));
+    node.row_gap = px(7);
+    node.display = if prefs.help {
+        Display::Flex
+    } else {
+        Display::None
+    };
     commands
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            left: px(0),
-            right: px(0),
-            bottom: px(EDGE + BAR_H + 10.0),
-            justify_content: JustifyContent::Center,
-            ..default()
-        })
-        .with_children(|row| {
-            row.spawn((
-                Help,
-                MaterialNode(glass.card.clone()),
-                RelativeCursorPosition::default(),
+        .spawn((Help, bg, node, sh, RelativeCursorPosition::default()))
+        .with_children(|c| {
+            c.spawn((
+                label("Keys", f.bold(13.0), TEXT),
                 Node {
-                    padding: UiRect::axes(px(12), px(7)),
-                    border_radius: BorderRadius::all(px(11)),
+                    margin: UiRect::bottom(px(4)),
                     ..default()
                 },
-            ))
-            .with_children(|h| {
-                h.spawn((HelpText, label("", f.regular(12.0), DIM)));
-            });
+            ));
+            for (key, what) in KEYS {
+                c.spawn(Node {
+                    align_items: AlignItems::Center,
+                    column_gap: px(12),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn(Node {
+                        width: px(84),
+                        column_gap: px(4),
+                        ..default()
+                    })
+                    .with_children(|keys| {
+                        for k in key.split(' ') {
+                            keys.spawn((
+                                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.12)),
+                                Node {
+                                    min_width: px(22),
+                                    height: px(20),
+                                    padding: UiRect::axes(px(6), px(0)),
+                                    justify_content: JustifyContent::Center,
+                                    align_items: AlignItems::Center,
+                                    border_radius: BorderRadius::all(px(5)),
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|k_| {
+                                k_.spawn(label(k.replace('_', " "), f.regular(11.0), TEXT));
+                            });
+                        }
+                    });
+                    row.spawn(label(what, f.regular(12.5), DIM));
+                });
+            }
+        });
+    let (bg, mut node, sh) = card(&glass);
+    node.position_type = PositionType::Absolute;
+    node.left = px(EDGE);
+    node.bottom = px(EDGE);
+    node.padding = UiRect::axes(px(12), px(8));
+    node.border_radius = BorderRadius::all(px(12));
+    node.display = if prefs.help {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    commands
+        .spawn((HelpMini, bg, node, sh, RelativeCursorPosition::default()))
+        .with_children(|c| {
+            c.spawn(label("H  Keys", f.regular(12.0), DIM));
         });
 
     transport_bar(&mut commands, &f, &glass, &replay, &mut images);
@@ -406,23 +470,39 @@ fn readout(
     );
 }
 
+/// Key column (keycaps split on spaces, `_` for a space inside one) and
+/// what it does.
+const KEYS: [(&str, &str); 11] = [
+    ("Space", "Play or pause"),
+    ("← →", "Back or ahead 5 s, Shift 30 s"),
+    ("↑ ↓", "Faster or slower"),
+    ("Drag", "Turn the view"),
+    ("Right_drag", "Pan (or two-finger scroll)"),
+    ("Pinch", "Zoom (or wheel, Cmd + scroll)"),
+    ("R", "Reset the view"),
+    ("V", "Chase, top or free view"),
+    ("C", "Next camera (or click the video)"),
+    ("G", "Video on the road"),
+    ("H", "Hide this"),
+];
+
 fn help(
     keys: Res<ButtonInput<KeyCode>>,
     mut prefs: ResMut<Prefs>,
-    mut text: Single<&mut Text, With<HelpText>>,
+    mut full: Single<&mut Node, (With<Help>, Without<HelpMini>)>,
+    mut mini: Single<&mut Node, (With<HelpMini>, Without<Help>)>,
 ) {
     if keys.just_pressed(KeyCode::KeyH) {
         prefs.help = !prefs.help;
     }
-    let want = if prefs.help {
-        "Space play  ·  ←/→ 5 s (Shift 30 s)  ·  ↑/↓ speed  ·  drag turn  ·  \
-         right drag or two-finger scroll pan  ·  pinch or wheel zoom  ·  R reset  ·  \
-         V view  ·  C camera  ·  G video on road  ·  H hide"
+    let (a, b) = if prefs.help {
+        (Display::Flex, Display::None)
     } else {
-        "H  keys"
+        (Display::None, Display::Flex)
     };
-    if text.0 != want {
-        text.0 = want.into();
+    if full.display != a {
+        full.display = a;
+        mini.display = b;
     }
 }
 
@@ -550,12 +630,12 @@ fn resize_panel(
 }
 
 // Playback bar: play button, times, the timeline and the speed and view
-// buttons, in one compact glass card centred at the bottom.
+// buttons, in one compact glass card at the bottom right.
 
 /// Height of the bar card, logical pixels.
 const BAR_H: f32 = 52.0;
-/// Width of the bar: a compact floating player, centred, not a video
-/// scrubber across the window.
+/// Width of the bar: a compact floating player, not a video scrubber
+/// across the window.
 const BAR_W: f32 = 600.0;
 /// Timeline thickness at rest and under the cursor.
 const RAIL_H: f32 = 8.0;
@@ -572,7 +652,8 @@ enum Act {
     Play,
     Speed,
     View,
-    Camera,
+    /// Show this camera in the video card.
+    Pick(Cam),
 }
 
 #[derive(Component)]
@@ -674,9 +755,8 @@ fn transport_bar(
             RelativeCursorPosition::default(),
             Node {
                 position_type: PositionType::Absolute,
-                left: percent(50),
+                right: px(EDGE),
                 width: px(BAR_W),
-                margin: UiRect::left(px(-BAR_W / 2.0)),
                 bottom: px(EDGE),
                 height: px(BAR_H),
                 padding: UiRect::new(px(10), px(12), px(0), px(0)),
@@ -890,7 +970,13 @@ fn grip_icon(n: u32) -> Image {
     })
 }
 
-fn activate(ev: On<Activate>, acts: Query<&Act>, mut replay: ResMut<Replay>, mut rig: ResMut<Rig>) {
+fn activate(
+    ev: On<Activate>,
+    acts: Query<&Act>,
+    mut replay: ResMut<Replay>,
+    mut rig: ResMut<Rig>,
+    mut picker_open: ResMut<PickerOpen>,
+) {
     let Ok(act) = acts.get(ev.entity) else {
         return;
     };
@@ -898,17 +984,132 @@ fn activate(ev: On<Activate>, acts: Query<&Act>, mut replay: ResMut<Replay>, mut
         Act::Play => replay.toggle_play(),
         Act::Speed => replay.cycle_speed(),
         Act::View => rig.cycle = true,
-        Act::Camera => {
-            let cams = &replay.drive.cameras;
-            let k = cams.iter().position(|&c| c == replay.camera).unwrap_or(0);
-            replay.camera = cams[(k + 1) % cams.len()];
+        Act::Pick(c) => {
+            replay.camera = *c;
+            picker_open.1 = true;
         }
     }
 }
 
-fn hover(mut q: Query<(&Hovered, &mut BackgroundColor), (With<Act>, Changed<Hovered>)>) {
-    for (h, mut bg) in &mut q {
+fn hover(mut q: Query<(&Hovered, &Act, &mut BackgroundColor), Changed<Hovered>>) {
+    for (h, act, mut bg) in &mut q {
+        if matches!(act, Act::Pick(_)) {
+            continue; // coloured by `pick`
+        }
         bg.0 = if h.get() { BUTTON_HOVER } else { BUTTON };
+    }
+}
+
+/// Whether the camera picker is open, and whether a camera was just
+/// picked (which closes it).
+#[derive(Resource, Default)]
+struct PickerOpen(bool, bool);
+
+/// The picker: the six cameras laid out as they sit on the car, over a
+/// dimmed video. Cameras missing from the drive are shown but disabled.
+fn picker(p: &mut ChildSpawnerCommands, f: &Fonts, have: &[Cam]) {
+    use Cam::*;
+    let rows = [
+        [LeftPillar, Front, RightPillar],
+        [LeftRepeater, Back, RightRepeater],
+    ];
+    p.spawn((
+        Picker,
+        Visibility::Hidden,
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.5)),
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            top: px(0),
+            bottom: px(0),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            padding: UiRect::all(px(14)),
+            row_gap: px(10),
+            ..default()
+        },
+    ))
+    .with_children(|g| {
+        for row in rows {
+            g.spawn(Node {
+                column_gap: px(10),
+                flex_grow: 1.0,
+                ..default()
+            })
+            .with_children(|r| {
+                for cam in row {
+                    let on = have.contains(&cam);
+                    let mut e = r.spawn((
+                        BackgroundColor(PICK),
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border_radius: BorderRadius::all(px(10)),
+                            ..default()
+                        },
+                    ));
+                    e.with_children(|b| {
+                        let c = if on { TEXT } else { FAINT };
+                        b.spawn((
+                            label(camera_name(cam), f.regular(13.0), c),
+                            TextLayout::justify(Justify::Center),
+                        ));
+                    });
+                    if on {
+                        e.insert((Button, Hovered::default(), Act::Pick(cam)));
+                    }
+                }
+            });
+        }
+    });
+}
+
+const PICK: Color = Color::srgba(0.12, 0.12, 0.13, 0.55);
+const PICK_HOVER: Color = Color::srgba(0.3, 0.3, 0.32, 0.7);
+
+/// Click the video to open the picker. The current camera's tile is lit
+/// blue.
+fn pick(
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    replay: Res<Replay>,
+    mut open: ResMut<PickerOpen>,
+    panel: Single<&RelativeCursorPosition, With<Panel>>,
+    mut picker: Single<&mut Visibility, With<Picker>>,
+    mut tiles: Query<(&Act, &Hovered, &mut BackgroundColor)>,
+) {
+    // Clicking the video only opens it (a double click must not close it
+    // again); a pick, a click elsewhere or Escape closes it.
+    // A pick closes the picker, sometimes in the same frame as its press
+    // (a quick tap), so that press must not reopen it.
+    if std::mem::take(&mut open.1) {
+        open.0 = false;
+    } else if mouse.just_pressed(MouseButton::Left) {
+        open.0 = panel.cursor_over();
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        open.0 = false;
+    }
+    let v = if open.0 {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    if **picker != v {
+        **picker = v;
+    }
+    for (a, h, mut bg) in &mut tiles {
+        let Act::Pick(c) = *a else { continue };
+        bg.0 = if c == replay.camera {
+            ASSIST_BLUE.with_alpha(0.75)
+        } else if h.get() {
+            PICK_HOVER
+        } else {
+            PICK
+        };
     }
 }
 
@@ -919,13 +1120,18 @@ fn cursor(
     buttons: Query<&Hovered, With<Act>>,
     track: Single<&RelativeCursorPosition, With<Track>>,
     grip: Single<&RelativeCursorPosition, With<Grip>>,
+    panel: Single<&RelativeCursorPosition, With<Panel>>,
     resize: Res<Resize>,
     scrub: Res<Scrub>,
     mut last: Local<Option<SystemCursorIcon>>,
 ) {
     let icon = if grip.cursor_over() || resize.from.is_some() {
         SystemCursorIcon::NeswResize
-    } else if buttons.iter().any(|h| h.get()) || track.cursor_over() || scrub.active {
+    } else if buttons.iter().any(|h| h.get())
+        || track.cursor_over()
+        || panel.cursor_over()
+        || scrub.active
+    {
         SystemCursorIcon::Pointer
     } else {
         SystemCursorIcon::Default

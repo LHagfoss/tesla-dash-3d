@@ -38,9 +38,13 @@ Updated: 2026-12-08
   - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
     a night look picked from the clip time (checked on the night drive).
   - Inter overlay on grey frosted glass (`glass.rs`: a 1/16-size backdrop
-    camera, blurred, mostly desaturated and tinted in `glass.wgsl`). The
-    bottom player is a compact 600 px pill, centred, with the key help
-    centred above it. It has a borderless play/pause glyph, times in tabular figures,
+    camera, blurred, mostly desaturated and tinted a mid-dark grey in `glass.wgsl`). The
+    window's title bar is see-through (macOS; it still drags the window),
+    so the top cards sit 40 px down. The player is a compact 600 px pill at
+    the bottom right; a keys box (keycaps and what they do) sits bottom
+    left, a small "H Keys" pill when hidden. Clicking the video opens a
+    camera picker laid out as the cameras sit on the car. The player has
+    a borderless play/pause glyph, times in tabular figures,
     a thick knobless timeline (8 px, 14 px on hover) with assisted stretches
     in blue and a hover time tip, and borderless speed and view buttons.
     Scrubbing holds playback; `VideoFeed::seek` keeps only the latest seek
