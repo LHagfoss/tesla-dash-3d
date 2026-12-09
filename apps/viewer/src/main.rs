@@ -90,7 +90,9 @@ impl Shot {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("shot");
-        self.path.with_file_name(format!("{stem}-{i:02}.png"))
+        // Wide enough for every frame, so names sort in order.
+        let width = (self.count - 1).max(10).ilog10() as usize + 1;
+        self.path.with_file_name(format!("{stem}-{i:0width$}.png"))
     }
 }
 
@@ -102,6 +104,7 @@ fn shoot(
     mut replay: ResMut<Replay>,
     mut ui: Query<&mut Visibility, (With<Node>, Without<ChildOf>)>,
     mut exit: MessageWriter<AppExit>,
+    splats: Option<Res<splats::SplatsBusy>>,
 ) {
     if shot.clean {
         for mut v in &mut ui {
@@ -115,6 +118,11 @@ fn shoot(
     }
     let t = time.elapsed_secs();
     let k = shot.taken;
+    // Hold every remaining capture back while splats come in.
+    if k < shot.count && splats.is_some_and(|s| s.busy(t)) {
+        shot.wait += time.delta_secs();
+        return;
+    }
     if k < shot.count {
         let due = shot.wait + shot.gap * k as f32;
         // Move the replay on a moment after the last capture, leaving the

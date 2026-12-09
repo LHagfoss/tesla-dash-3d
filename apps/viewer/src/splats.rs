@@ -30,6 +30,26 @@ const STAGE_DIR: &str = "stages/splat";
 const LOAD_M: f32 = 150.0;
 const DROP_M: f32 = 230.0;
 
+/// Whether splats are still coming in: a window is being parsed, or one
+/// was added less than [`SETTLE_S`] ago (the first frames after a big
+/// cloud lands can come out black while it uploads and sorts). Frame
+/// capture (`--shot`) waits on it.
+#[derive(Resource, Default)]
+pub struct SplatsBusy {
+    pub loading: bool,
+    /// App time of the last window added, seconds.
+    pub added_at: Option<f32>,
+}
+
+/// Seconds a newly added window is given before frames are captured.
+pub const SETTLE_S: f32 = 3.0;
+
+impl SplatsBusy {
+    pub fn busy(&self, now: f32) -> bool {
+        self.loading || self.added_at.is_some_and(|t| now < t + SETTLE_S)
+    }
+}
+
 /// One trained window: its splat, origin (east, north) and drive times.
 #[derive(Clone)]
 struct Window {
@@ -75,6 +95,7 @@ impl Plugin for SplatsPlugin {
         info!("splats: {} trained windows", self.windows.len());
         app.add_plugins(GaussianSplattingPlugin)
             .insert_resource(Found(self.windows.clone()))
+            .init_resource::<SplatsBusy>()
             .add_systems(PostStartup, (setup, mark_camera))
             .add_systems(Update, (stream, toggle).after(crate::advance_clock));
     }
@@ -139,8 +160,10 @@ fn setup(mut commands: Commands, found: Res<Found>, replay: Res<crate::Replay>) 
 /// Load the windows near the car on a worker thread, drop far ones.
 fn stream(
     mut commands: Commands,
+    time: Res<Time>,
     replay: Res<crate::Replay>,
     mut w: ResMut<Windows>,
+    mut busy: ResMut<SplatsBusy>,
     mut clouds: ResMut<Assets<PlanarGaussian3d>>,
 ) {
     let w = &mut *w;
@@ -198,7 +221,9 @@ fn stream(
             ))
             .id();
         w.shown[i] = Some(id);
+        busy.added_at = Some(time.elapsed_secs());
     }
+    busy.loading = w.loading.iter().any(|&l| l);
 }
 
 /// The main view draws the splats; the glass backdrop does not.
