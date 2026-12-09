@@ -722,6 +722,7 @@ mod tests {
             id,
             class,
             score: 0.9,
+            size: None,
             points,
         }
     }
