@@ -389,11 +389,17 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     pb.solve(15, false);
     let miss = report(&pb, &names, "final");
 
-    let lift = road(&pb, &world);
+    let (_, up, n) = lean(&pb, &world);
+    road(&pb, &world);
     if !opts.poses_only {
-        // The road under the car is the ground.
-        for c in &mut pb.cams {
-            c.p[5] -= lift;
+        // The road under the car is the ground. Its lean is only printed:
+        // levelling the cameras by it (0.57 deg on the day drive) made car
+        // boxes agree less in range, and turned the front camera to 1.8 deg
+        // of roll, more than the mounts allow.
+        if n >= 100 {
+            for cam in &mut pb.cams {
+                cam.p[5] -= up;
+            }
         }
         let done: Vec<Calibrated> = pb
             .cams
@@ -444,6 +450,11 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             drive_dir.join(tdash_perceive::objects::MEASURED_RIG),
             serde_json::to_vec_pretty(&fitted)?,
         )?;
+    }
+    if !opts.poses_only {
+        eprintln!("calib: now refine the car's motion where splats go (--poses-only)");
+        let _ = fs::remove_file(out.join(POSES_FILE));
+        return Ok(());
     }
     let mut poses: Poses = fs::read(out.join(POSES_FILE))
         .ok()
@@ -746,8 +757,64 @@ fn report(pb: &Problem, names: &[Camera], what: &str) -> Vec<(f64, usize)> {
     all
 }
 
+/// How the road next to the car leans against the car's own frame: height
+/// per metre to the left, by the points up to 5 m to the side.
+fn lean(pb: &Problem, world: &World) -> (f64, f64, usize) {
+    let mut v: Vec<(f64, f64)> = Vec::new();
+    let mut best: HashMap<usize, (f64, f64, f64)> = HashMap::new();
+    for w in &world.windows {
+        for i in 0..(w.1 * 10.0) as usize {
+            let t = w.0 + i as f64 / 10.0;
+            let Some((k, a)) = world.knot(t) else {
+                continue;
+            };
+            let d: [f64; K] =
+                std::array::from_fn(|j| pb.knots[k][j] + (pb.knots[k + 1][j] - pb.knots[k][j]) * a);
+            let base = see::base_at(world.track, t);
+            // The body leans in turns.
+            if base[5].abs() > 0.02 || base[3].hypot(base[4]) < 3.0 {
+                continue;
+            }
+            let (pos, ax) = ba::ego(&base, 0.0, &d);
+            for (pi, x) in pb.points.iter().enumerate() {
+                let e = ba::apply_t(&ax, [x[0] - pos[0], x[1] - pos[1], x[2] - pos[2]]);
+                if e[0].abs() < 1.5 && e[1].abs() < 5.0 && e[2].abs() < 0.5 {
+                    let b = best.entry(pi).or_insert((9.0, 0.0, 0.0));
+                    if e[0].abs() < b.0 {
+                        *b = (e[0].abs(), e[1], e[2]);
+                    }
+                }
+            }
+        }
+    }
+    v.extend(best.values().map(|b| (b.1, b.2)));
+    // The line most points lie near (kerbs and grass stand above it).
+    let mut top = (0.0, 0.0, 0usize);
+    for i in -80..=80 {
+        for j in -60..=60 {
+            let (m, c) = (f64::from(i) * 0.001, f64::from(j) * 0.005);
+            let n = v
+                .iter()
+                .filter(|(y, z)| (z - m * y - c).abs() < 0.03)
+                .count();
+            if n > top.2 {
+                top = (m, c, n);
+            }
+        }
+    }
+    eprintln!(
+        "calib: road leans {:.2}° to the left against the car, {:.3} m up, {} of {} points ({} left)",
+        top.0.atan().to_degrees(),
+        top.1,
+        top.2,
+        v.len(),
+        v.iter().filter(|p| p.0 > 0.0).count()
+    );
+    (top.0.atan(), top.1, top.2)
+}
+
 /// How high the road comes out next to the car, for checking.
-fn road(pb: &Problem, world: &World) -> f64 {
+fn road(pb: &Problem, world: &World) {
     let mut z: Vec<f64> = Vec::new();
     let mut done = std::collections::HashSet::new();
     for o in &pb.obs {
@@ -774,9 +841,7 @@ fn road(pb: &Problem, world: &World) -> f64 {
             z[z.len() * 84 / 100],
             z.len()
         );
-        return z[z.len() / 2];
     }
-    0.0
 }
 
 #[cfg(test)]
