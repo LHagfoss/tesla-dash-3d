@@ -266,9 +266,23 @@ fn load(path: &Path) -> Result<Session> {
         .with_name("tdash")
         .build()
         .context("starting ONNX Runtime")?;
-    Session::builder(&env)?
+    let mut builder = Session::builder(&env)?
         .with_intra_threads(6)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if std::env::var_os("TDASH_COREML").is_some() {
+        // GPU and Neural Engine through CoreML, compiled model cached next
+        // to the weights (see crates/perceive/REPORT.md for the timing).
+        let cache = path.with_extension("coreml-cache");
+        builder = builder
+            .with_execution_providers([ort::ep::CoreML::default()
+                .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
+                .with_compute_units(ort::ep::coreml::ComputeUnits::All)
+                .with_static_input_shapes(true)
+                .with_model_cache_dir(cache.display())
+                .build()])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    builder
         .commit_from_file(path)
         .with_context(|| format!("loading {}", path.display()))
 }
