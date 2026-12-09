@@ -12,3 +12,16 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 bevy = { workspace = true, features = ["3d", "ui"] }
+# Splats of the surroundings (M5); only what the viewer needs: PLY input,
+# GPU and CPU sorting, no viewer UI or web assets.
+bevy_gaussian_splatting = { version = "=9.0.1", default-features = false, features = [
+    "io_flexbuffers",
+    "io_ply",
+    "planar",
+    "buffer_storage",
+    "sh3",
+    "sort_radix",
+    "sort_rayon",
+    "sort_std",
+    "file_asset",
+] }

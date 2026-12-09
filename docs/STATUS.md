@@ -24,8 +24,7 @@ Updated: 2026-12-09
 - Drives on disk (git-ignored):
   - `data/samples/public/cfahlgren1/` (Hugging Face
     `cfahlgren1/tesla-fsd-drive-5min`, CC BY 4.0): day, HW4, 6 cameras,
-    5 min, FSD, no GPS. Telemetry + all five `front.mp4` downloaded (660 MB);
-    the other five cameras (about 1.2 GB) not yet.
+    5 min, FSD, no GPS. Telemetry and all six cameras downloaded (1.7 GB).
   - `data/samples/public/tayzak/` (`TayZak/TeslaClip`, no licence, local
     only): night, HW3, 4 cameras, 30 s, SEI + GPS.
   - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
@@ -36,8 +35,9 @@ Updated: 2026-12-09
 - `tdash lanes data/drives/<id>`: openpilot's driving model (MIT) on the
   front camera, 20 Hz, 10.5 ms a step, 5 min drive in 64 s, into
   `stages/lanes/`. Lanes 3.1 m wide (median) on both public drives.
-- `tdash objects data/drives/<id>`: RF-DETR nano (Apache-2.0) on all six
-  cameras at 5 Hz (17 min for the 5 min drive, CPU; CoreML was slower),
+- `tdash objects data/drives/<id>`: RF-DETR (Apache-2.0; nano by default,
+  medium on the day drive: 38 min, a third more cars) on all six
+  cameras at 5 Hz (CPU; CoreML was slower),
   boxes placed on the road with the HW4 rig from dashsplat's report, into
   `stages/objects/`. v2 (after "cars jump and spawn behind me"): range
   from road contact and car height, tilt/roll/range self-calibrated per
@@ -52,6 +52,15 @@ Updated: 2026-12-09
   `crates/perceive/REPORT.md`, `apps/viewer/REPORT.md`; models:
   `THIRD_PARTY.md`.
 - Only the day drive has objects; the night drive is HW3 (no rig yet).
+
+## M5 start: street furniture and splats (branch `feat/scene-props-splats`, on the above)
+
+- Traffic lights, stop signs and hydrants are kept, placed from their size
+  and height (lights at a median 5.0 m), drawn as lights on poles or mast
+  arms, signs and hydrants. 79 light, 25 sign, 15 hydrant tracks.
+- `tdash splat-prep <drive> --from 150 --secs 30` writes a Brush training
+  set (`crates/splat`, numbers in its `REPORT.md`); Brush is built in
+  `~/code/brush`; the viewer draws trained windows (`S`).
 
 ## Look pass (branch `feat/viewer-look`, 2026-12-09)
 
@@ -101,17 +110,16 @@ Updated: 2026-12-09
     restarted; not reproduced since.
   - The orbit-at-start bug was most likely a missed mouse release; it
     has not shown up again since the guard went in.
-- The dataset drive's other five cameras are downloaded (1.7 GB total).
 
 ## Next step
 
-1. User: try `O` again on the day drive (tracks v2), say what still looks
-   wrong.
-2. Agent, next: fade stand-ins in and out, size per track from the box,
-   car masks so cars stop smearing into the road texture, and asphalt
-   between the model's road edges (and across to the far carriageway).
+1. User: look at the day drive (lights at 60-85 s, splat at 150-180 s,
+   `S`), say what looks wrong.
+2. Agent: more splat windows (or one longer one), read the light colours,
+   a glTF ego car once the user's friend sends models.
 3. Agent: merge `feat/ingest-sei-telemetry`, `feat/viewer-replay`,
-   `feat/viewer-look` and this branch to `main` when the user agrees.
+   `feat/viewer-look`, `feat/perceive-openpilot-lanes` and
+   `feat/scene-props-splats` to `main` when the user agrees.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
    off the USB drive into `data/raw/`, to confirm SEI and the lanes on your
    own car.
@@ -126,5 +134,5 @@ Updated: 2026-12-09
 - The user's car: HW3 (four cameras) or HW4 (six)? `tdash info` tells.
 - Does a dashcam.tesla.com download keep the SEI telemetry? `tdash probe`
   answers it on one decrypted clip.
-- Fetch the dataset's other cameras (1.2 GB) now, or when M3/M4 needs them?
-- Ego car model: CC0 generic saloon, or a CC BY Model 3 with credit?
+- Ego car model: the user's friend may model it (glTF, low poly, the
+  user's own car); until then the procedural saloon.

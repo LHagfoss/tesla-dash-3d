@@ -69,6 +69,33 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
+    /// Write a short window of every camera as a Brush training set
+    /// (nerfstudio format: frames, poses, masks, starting points), into
+    /// `stages/splat/w<from>-<secs>/`
+    SplatPrep {
+        drive: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long)]
+        from: f64,
+        /// Window length, seconds
+        #[arg(long, default_value_t = 30.0)]
+        secs: f64,
+        /// Frames per second per camera
+        #[arg(long, default_value_t = 3.0)]
+        rate: f64,
+        /// Image width written, pixels
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+    },
+    /// Clean a trained splat (faint and huge splats, floaters over our own
+    /// road, anything far off the path) into the window's `splat.ply`
+    SplatClean {
+        drive: PathBuf,
+        /// The window folder, e.g. data/drives/<id>/stages/splat/w150-30
+        window: PathBuf,
+        /// Brush's export, e.g. <window>/export_20000.ply
+        input: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -111,6 +138,40 @@ fn main() -> Result<()> {
             } else {
                 tdash_perceive::objects::run(&drive, &d, &track, &opts)?;
             }
+            Ok(())
+        }
+        Command::SplatPrep {
+            drive,
+            from,
+            secs,
+            rate,
+            width,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_splat::Options {
+                from,
+                secs,
+                rate,
+                width,
+            };
+            tdash_splat::prep(&drive, &d, &track, &opts)?;
+            Ok(())
+        }
+        Command::SplatClean {
+            drive,
+            window,
+            input,
+        } => {
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_splat::CleanOptions::default();
+            let (kept, total) = tdash_splat::clean(&window, &input, &track, &opts)?;
+            eprintln!(
+                "splat: kept {kept} of {total} splats ({:.0} %)",
+                100.0 * kept as f64 / total.max(1) as f64
+            );
             Ok(())
         }
     }

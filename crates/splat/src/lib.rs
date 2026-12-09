@@ -1,0 +1,602 @@
+//! Gaussian splats of the surroundings (M5): turns a short window of a
+//! drive into a training set for Brush (Rust, wgpu; Apache-2.0), and
+//! reads back where it sits in the world.
+//!
+//! The set is a nerfstudio `transforms.json`:
+//! - every camera at `rate` frames per second, scaled to `width` pixels;
+//! - poses from the ego path (flat road) and the rig fitted to the drive
+//!   (`stages/objects/rig.json`, written by `tdash objects`);
+//! - each camera as an equidistant fisheye (`OPENCV_FISHEYE`, k = 0), the
+//!   model the rig was fitted with;
+//! - masks over road users (detection boxes, grown) and over our own car
+//!   (dark pixels that barely change, and the flank in the repeaters);
+//! - a starting point cloud: road points coloured from the images, and
+//!   points 15 m out along rays above the horizon.
+//!
+//! World frame: the viewer's (x east, y up, z south), relative to `origin`
+//! (east, north of the window's first pose), so numbers stay small.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
+use tdash_core::track::{Pose, Track};
+use tdash_core::{Camera, Drive};
+use tdash_perceive::objects::RIG_FILE;
+use tdash_perceive::rig::Fitted;
+
+pub const STAGE_DIR: &str = "stages/splat";
+/// Where a window sits in the world, next to its `transforms.json`.
+pub const ORIGIN_FILE: &str = "origin.json";
+
+pub struct Options {
+    pub from: f64,
+    pub secs: f64,
+    /// Frames per second, per camera.
+    pub rate: f64,
+    /// Image width written, pixels.
+    pub width: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Origin {
+    pub east: f64,
+    pub north: f64,
+    pub from: f64,
+    pub secs: f64,
+}
+
+/// Grow detection boxes by this much on each side (fraction of the box).
+const GROW: f32 = 0.12;
+/// Our own car and the lens border: dark pixels (mean under `STILL_DARK`,
+/// 0-255) changing less than `STILL_STD` through the window. Plain asphalt
+/// also barely changes, so brightness is what tells them apart.
+const STILL_STD: f32 = 6.0;
+const STILL_DARK: f32 = 40.0;
+/// The car's flank fills this much of the repeaters' inner edge.
+const FLANK: f32 = 0.06;
+/// Sky: above the horizon, bright and nearly grey. Left out of training so
+/// the viewer's own sky shows instead of a fog of grey splats.
+const SKY_MIN_RISE: f32 = 0.02;
+const SKY_MIN_LUMA: f32 = 95.0;
+const SKY_MAX_CHROMA: f32 = 28.0;
+/// Starting points: grid step in pixels, road points out to this far,
+/// metres, and the distance used above the horizon.
+const SEED_STEP: u32 = 24;
+const SEED_GROUND_M: f32 = 40.0;
+const SEED_FAR_M: f32 = 15.0;
+
+/// The window's folder name.
+pub fn window_name(from: f64, secs: f64) -> String {
+    format!("w{from:.0}-{secs:.0}")
+}
+
+/// Writes the training set for one window and returns its folder.
+pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Result<PathBuf> {
+    let rig_path = drive_dir.join(OBJECTS_DIR).join(RIG_FILE);
+    let rig: Vec<Fitted> = serde_json::from_slice(
+        &fs::read(&rig_path)
+            .with_context(|| format!("{} (run `tdash objects` first)", rig_path.display()))?,
+    )?;
+    let dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
+    let out = drive_dir
+        .join(STAGE_DIR)
+        .join(window_name(opts.from, opts.secs));
+    fs::create_dir_all(out.join("images"))?;
+    fs::create_dir_all(out.join("masks"))?;
+    let o = track.at(opts.from);
+    let origin = Origin {
+        east: o.east,
+        north: o.north,
+        from: opts.from,
+        secs: opts.secs,
+    };
+    fs::write(out.join(ORIGIN_FILE), serde_json::to_vec_pretty(&origin)?)?;
+
+    let mut frames = Vec::new();
+    let mut seeds: Vec<([f32; 3], [u8; 3])> = Vec::new();
+    for cam in &rig {
+        let Some((file, local)) = file_at(drive, cam.camera, opts.from) else {
+            eprintln!("splat: no {:?} file at {:.1} s", cam.camera, opts.from);
+            continue;
+        };
+        let k = opts.width as f32 / cam.width;
+        let (w, h) = (opts.width, (cam.height * k / 2.0).round() as u32 * 2);
+        let focal = cam.focal * k;
+        let mount = cam.mount();
+        let mut child = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-ss", &format!("{local:.3}")])
+            .arg("-i")
+            .arg(&file)
+            .args(["-t", &format!("{:.3}", opts.secs)])
+            .args(["-vf", &format!("fps={},scale={w}:{h}", opts.rate)])
+            .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("running ffmpeg")?;
+        let mut pipe = BufReader::new(child.stdout.take().expect("piped"));
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        // Small grey copies for the still-pixel test.
+        let (sw, sh) = (w / 8, h / 8);
+        let mut small: Vec<Vec<u8>> = Vec::new();
+        let mut skies: Vec<Vec<bool>> = Vec::new();
+        // How far above the horizon each pixel looks (sine of the angle).
+        let rise: Vec<f32> = (0..h)
+            .flat_map(|v| (0..w).map(move |u| (u, v)))
+            .map(|(u, v)| mount.ray(u as f32, v as f32, w as f32, h as f32, focal).z)
+            .collect();
+        let mut names = Vec::new();
+        let mut n = 0usize;
+        while pipe.read_exact(&mut rgb).is_ok() {
+            let t = opts.from + n as f64 / opts.rate;
+            n += 1;
+            let name = format!("{}_{n:04}", cam_name(cam.camera));
+            write_png(
+                &out.join("images").join(format!("{name}.png")),
+                w,
+                h,
+                png::ColorType::Rgb,
+                &rgb,
+            )?;
+            small.push(shrink(&rgb, w, h, 8));
+            skies.push(sky(&rgb, &rise));
+            let pose = track.at(t);
+            let c2w = cam_to_world(cam, &pose, &origin);
+            if n % 3 == 1 {
+                seed(&mut seeds, &rgb, (w, h), focal, &mount, &pose, &origin);
+            }
+            frames.push(serde_json::json!({
+                "file_path": format!("images/{name}.png"),
+                "transform_matrix": c2w,
+                "w": w, "h": h,
+                "fl_x": focal, "fl_y": focal,
+                "cx": w as f32 / 2.0, "cy": h as f32 / 2.0,
+                "camera_model": "OPENCV_FISHEYE",
+                "k1": 0.0, "k2": 0.0, "k3": 0.0, "k4": 0.0,
+            }));
+            names.push((name, t));
+        }
+        let _ = child.wait();
+        let still = if cam.camera == Camera::Front {
+            vec![false; (sw * sh) as usize]
+        } else {
+            still_pixels(&small, sw, sh, cam.camera)
+        };
+        let mut masked = 0usize;
+        for ((name, t), sky) in names.iter().zip(&skies) {
+            let mut mask = mask_for(&dets, cam, *t, k, (w, h), &still, sw);
+            for (m, &s) in mask.iter_mut().zip(sky) {
+                if s {
+                    *m = 0;
+                }
+            }
+            masked += mask.iter().filter(|&&v| v == 0).count();
+            write_png(
+                &out.join("masks").join(format!("{name}.png")),
+                w,
+                h,
+                png::ColorType::Grayscale,
+                &mask,
+            )?;
+        }
+        eprintln!(
+            "splat: {:?} {} frames at {w}x{h}, {:.0} % masked",
+            cam.camera,
+            names.len(),
+            100.0 * masked as f64 / (names.len().max(1) as f64 * f64::from(w * h))
+        );
+    }
+    if frames.is_empty() {
+        bail!("no frames in the window");
+    }
+    write_points(&out.join("points.ply"), &seeds)?;
+    let doc = serde_json::json!({
+        "ply_file_path": "points.ply",
+        "frames": frames,
+    });
+    fs::write(
+        out.join("transforms.json"),
+        serde_json::to_vec_pretty(&doc)?,
+    )?;
+    eprintln!(
+        "splat: {} frames, {} starting points, into {}",
+        frames.len(),
+        seeds.len(),
+        out.display()
+    );
+    Ok(out)
+}
+
+fn cam_name(c: Camera) -> &'static str {
+    match c {
+        Camera::Front => "front",
+        Camera::Back => "back",
+        Camera::LeftPillar => "left_pillar",
+        Camera::RightPillar => "right_pillar",
+        Camera::LeftRepeater => "left_repeater",
+        Camera::RightRepeater => "right_repeater",
+    }
+}
+
+/// The file showing `camera` at drive time `t`, and the time into it.
+fn file_at(drive: &Drive, camera: Camera, t: f64) -> Option<(PathBuf, f64)> {
+    for (i, set) in drive.clips.iter().enumerate() {
+        let next = drive.clips.get(i + 1).map_or(f64::INFINITY, |s| s.offset_s);
+        if t < set.offset_s || t >= next {
+            continue;
+        }
+        let file = set.files.iter().find(|f| f.camera == camera)?;
+        return Some((PathBuf::from(&file.path), t - set.file_start_s(file)));
+    }
+    None
+}
+
+fn read_detections(path: &Path) -> Result<Vec<Placed>> {
+    let text = fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Placed>(l).ok())
+        .collect())
+}
+
+/// Car frame (forward, left, up) to the window's world (x east, y up,
+/// z south), at `pose`.
+fn to_world(v: [f32; 3], pose: &Pose, origin: &Origin, point: bool) -> [f32; 3] {
+    let (sh, ch) = pose.heading.sin_cos();
+    let (sh, ch) = (sh as f32, ch as f32);
+    let e = v[0] * sh - v[1] * ch;
+    let n = v[0] * ch + v[1] * sh;
+    if point {
+        let pe = (pose.east - origin.east) as f32 + e;
+        let pn = (pose.north - origin.north) as f32 + n;
+        [pe, v[2], -pn]
+    } else {
+        [e, v[2], -n]
+    }
+}
+
+/// Camera-to-world matrix, OpenGL camera axes (x right, y up, z back),
+/// rows of a 4x4.
+fn cam_to_world(cam: &Fitted, pose: &Pose, origin: &Origin) -> [[f32; 4]; 4] {
+    let m = cam.mount();
+    let [r, d, f] = m.axes();
+    let r = to_world([r.x, r.y, r.z], pose, origin, false);
+    let d = to_world([d.x, d.y, d.z], pose, origin, false);
+    let f = to_world([f.x, f.y, f.z], pose, origin, false);
+    let p = to_world(cam.pos, pose, origin, true);
+    let up = [-d[0], -d[1], -d[2]];
+    let back = [-f[0], -f[1], -f[2]];
+    [
+        [r[0], up[0], back[0], p[0]],
+        [r[1], up[1], back[1], p[1]],
+        [r[2], up[2], back[2], p[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Adds starting points seen in one frame: the road where rays meet it,
+/// and points `SEED_FAR_M` out along rays that do not.
+fn seed(
+    seeds: &mut Vec<([f32; 3], [u8; 3])>,
+    rgb: &[u8],
+    (w, h): (u32, u32),
+    focal: f32,
+    mount: &tdash_perceive::rig::Mount,
+    pose: &Pose,
+    origin: &Origin,
+) {
+    let (wf, hf) = (w as f32, h as f32);
+    for v in (SEED_STEP / 2..h).step_by(SEED_STEP as usize) {
+        for u in (SEED_STEP / 2..w).step_by(SEED_STEP as usize) {
+            let i = ((v * w + u) * 3) as usize;
+            let colour = [rgb[i], rgb[i + 1], rgb[i + 2]];
+            let ray = mount.ray(u as f32, v as f32, wf, hf, focal);
+            let p = match mount.ground(u as f32, v as f32, wf, hf, focal) {
+                Some(g) if g.x.hypot(g.y) < SEED_GROUND_M => [g.x, g.y, 0.0],
+                Some(_) => continue,
+                // Above the horizon: low down it is trees and buildings;
+                // higher up mostly sky, which is not trained.
+                None if ray.z < 0.18 => {
+                    let p = mount.pos + ray * SEED_FAR_M;
+                    [p.x, p.y, p.z]
+                }
+                None => continue,
+            };
+            seeds.push((to_world(p, pose, origin, true), colour));
+        }
+    }
+}
+
+/// Mask for one frame: 0 where training should ignore the image.
+fn mask_for(
+    dets: &[Placed],
+    cam: &Fitted,
+    t: f64,
+    k: f32,
+    (w, h): (u32, u32),
+    still: &[bool],
+    sw: u32,
+) -> Vec<u8> {
+    let mut mask = vec![255u8; (w * h) as usize];
+    for v in 0..h {
+        for u in 0..w {
+            let s = ((v / 8).min(still.len() as u32 / sw - 1) * sw + (u / 8).min(sw - 1)) as usize;
+            if still.get(s).copied().unwrap_or(false) {
+                mask[(v * w + u) as usize] = 0;
+            }
+        }
+    }
+    for d in dets {
+        if d.camera != cam.camera || (d.t_s - t).abs() > 0.11 || d.class.is_prop() {
+            continue;
+        }
+        let [x0, y0, x1, y1] = d.bbox.map(|c| c * k);
+        let (gw, gh) = ((x1 - x0) * GROW, (y1 - y0) * GROW);
+        let u0 = (x0 - gw).max(0.0) as u32;
+        let u1 = ((x1 + gw).min(w as f32 - 1.0)) as u32;
+        let v0 = (y0 - gh).max(0.0) as u32;
+        let v1 = ((y1 + gh).min(h as f32 - 1.0)) as u32;
+        for v in v0..=v1 {
+            for u in u0..=u1 {
+                mask[(v * w + u) as usize] = 0;
+            }
+        }
+    }
+    mask
+}
+
+/// Sky pixels: above the horizon, bright and nearly grey (overcast or
+/// clear-day haze; a blue sky would need a hue test too).
+fn sky(rgb: &[u8], rise: &[f32]) -> Vec<bool> {
+    rgb.as_chunks::<3>()
+        .0
+        .iter()
+        .zip(rise)
+        .map(|(p, &r)| {
+            let [r8, g8, b8] = p.map(f32::from);
+            let luma = (r8 + 2.0 * g8 + b8) / 4.0;
+            let chroma = r8.max(g8).max(b8) - r8.min(g8).min(b8);
+            r > SKY_MIN_RISE && luma > SKY_MIN_LUMA && chroma < SKY_MAX_CHROMA
+        })
+        .collect()
+}
+
+/// Grey image shrunk by `f`.
+fn shrink(rgb: &[u8], w: u32, h: u32, f: u32) -> Vec<u8> {
+    let (sw, sh) = (w / f, h / f);
+    let mut out = Vec::with_capacity((sw * sh) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let i = (((y * f + f / 2) * w + x * f + f / 2) * 3) as usize;
+            let g = (u16::from(rgb[i]) + u16::from(rgb[i + 1]) * 2 + u16::from(rgb[i + 2])) / 4;
+            out.push(g as u8);
+        }
+    }
+    out
+}
+
+/// Our own car and the lens border, seen by the side and rear cameras:
+/// dark pixels that barely change through the window, and the strip of
+/// flank at the repeaters' inner edge.
+fn still_pixels(small: &[Vec<u8>], sw: u32, sh: u32, camera: Camera) -> Vec<bool> {
+    let n = small.len().max(1) as f32;
+    let flank = (FLANK * sw as f32).ceil() as u32;
+    (0..(sw * sh) as usize)
+        .map(|i| {
+            let x = i as u32 % sw;
+            match camera {
+                Camera::LeftRepeater if x < flank => return true,
+                Camera::RightRepeater if x >= sw - flank => return true,
+                _ => {}
+            }
+            if small.len() < 5 {
+                return false;
+            }
+            let mean = small.iter().map(|f| f32::from(f[i])).sum::<f32>() / n;
+            if mean > STILL_DARK {
+                return false;
+            }
+            let var = small
+                .iter()
+                .map(|f| (f32::from(f[i]) - mean).powi(2))
+                .sum::<f32>()
+                / n;
+            var.sqrt() < STILL_STD
+        })
+        .collect()
+}
+
+fn write_png(path: &Path, w: u32, h: u32, colour: png::ColorType, data: &[u8]) -> Result<()> {
+    let mut enc = png::Encoder::new(BufWriter::new(File::create(path)?), w, h);
+    enc.set_color(colour);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    enc.write_header()?.write_image_data(data)?;
+    Ok(())
+}
+
+fn write_points(path: &Path, pts: &[([f32; 3], [u8; 3])]) -> Result<()> {
+    let mut f = BufWriter::new(File::create(path)?);
+    write!(
+        f,
+        "ply\nformat binary_little_endian 1.0\nelement vertex {}\n\
+         property float x\nproperty float y\nproperty float z\n\
+         property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n",
+        pts.len()
+    )?;
+    for (p, c) in pts {
+        for v in p {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        f.write_all(c)?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+/// What `clean` keeps of a trained splat.
+pub struct CleanOptions {
+    /// Drop splats fainter than this (0-1).
+    pub min_opacity: f32,
+    /// Drop splats wider than this along any axis, metres (fog).
+    pub max_scale: f32,
+    /// Drop splats closer than this to our path and above `corridor_top`:
+    /// floaters over our own road, where no camera looked from.
+    pub corridor: f32,
+    pub corridor_top: f32,
+    /// Drop splats further than this from our path, metres.
+    pub max_dist: f32,
+}
+
+impl Default for CleanOptions {
+    fn default() -> CleanOptions {
+        CleanOptions {
+            min_opacity: 0.08,
+            max_scale: 3.0,
+            corridor: 6.0,
+            corridor_top: 0.4,
+            max_dist: 60.0,
+        }
+    }
+}
+
+/// Filters a trained splat (Brush's PLY, all-float properties) into the
+/// window's `splat.ply` and returns (kept, total).
+pub fn clean(
+    window: &Path,
+    input: &Path,
+    track: &Track,
+    opts: &CleanOptions,
+) -> Result<(usize, usize)> {
+    let origin: Origin = serde_json::from_slice(&fs::read(window.join(ORIGIN_FILE))?)?;
+    let bytes = fs::read(input).with_context(|| format!("{}", input.display()))?;
+    let end = b"end_header\n";
+    let head_len = bytes
+        .windows(end.len())
+        .position(|w| w == end)
+        .context("no PLY header")?
+        + end.len();
+    let header = std::str::from_utf8(&bytes[..head_len])?;
+    let mut props = Vec::new();
+    let mut count = 0usize;
+    for line in header.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["element", "vertex", n] => count = n.parse()?,
+            ["property", "float", name] => props.push(name.to_string()),
+            ["property", ..] => bail!("only float properties are handled: {line}"),
+            _ => {}
+        }
+    }
+    let ix = |name: &str| {
+        props
+            .iter()
+            .position(|p| p == name)
+            .context(name.to_string())
+    };
+    let (x, y, z, op) = (ix("x")?, ix("y")?, ix("z")?, ix("opacity")?);
+    let scales = [ix("scale_0")?, ix("scale_1")?, ix("scale_2")?];
+    let stride = props.len() * 4;
+    let body = &bytes[head_len..];
+    if body.len() < count * stride {
+        bail!("PLY body is short");
+    }
+    // Our path through the window, every 2 m, in the window's frame.
+    let mut path: Vec<[f32; 2]> = Vec::new();
+    let mut t = origin.from;
+    while t <= origin.from + origin.secs {
+        let p = track.at(t);
+        let q = [
+            (p.east - origin.east) as f32,
+            -((p.north - origin.north) as f32),
+        ];
+        if path
+            .last()
+            .is_none_or(|l| (l[0] - q[0]).hypot(l[1] - q[1]) >= 2.0)
+        {
+            path.push(q);
+        }
+        t += 0.05;
+    }
+    let f =
+        |s: &[u8], k: usize| f32::from_le_bytes(s[k * 4..k * 4 + 4].try_into().expect("4 bytes"));
+    let mut out = Vec::with_capacity(body.len());
+    let mut kept = 0usize;
+    for s in body[..count * stride].chunks_exact(stride) {
+        let opacity = 1.0 / (1.0 + (-f(s, op)).exp());
+        if opacity < opts.min_opacity {
+            continue;
+        }
+        if scales.iter().any(|&k| f(s, k).exp() > opts.max_scale) {
+            continue;
+        }
+        let (px, py, pz) = (f(s, x), f(s, y), f(s, z));
+        if !(-1.0..30.0).contains(&py) {
+            continue;
+        }
+        let d = path
+            .iter()
+            .map(|q| (q[0] - px).hypot(q[1] - pz))
+            .fold(f32::INFINITY, f32::min);
+        if d > opts.max_dist || (d < opts.corridor && py > opts.corridor_top) {
+            continue;
+        }
+        out.extend_from_slice(s);
+        kept += 1;
+    }
+    let header = header.replace(
+        &format!("element vertex {count}\n"),
+        &format!("element vertex {kept}\n"),
+    );
+    let mut file = BufWriter::new(File::create(window.join("splat.ply"))?);
+    file.write_all(header.as_bytes())?;
+    file.write_all(&out)?;
+    file.flush()?;
+    Ok((kept, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdash_perceive::rig::hw4;
+
+    #[test]
+    fn front_camera_looks_along_the_heading() {
+        let front = tdash_core::camera::FrontCalib::for_aspect(2896.0 / 1876.0);
+        let m = hw4(Camera::Front, &front);
+        let cam = Fitted {
+            camera: Camera::Front,
+            pos: [m.pos.x, m.pos.y, m.pos.z],
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            hfov: m.hfov,
+            focal: 1000.0,
+            width: 2896.0,
+            height: 1876.0,
+        };
+        let origin = Origin {
+            east: 0.0,
+            north: 0.0,
+            from: 0.0,
+            secs: 1.0,
+        };
+        // Heading east (90 deg): the camera looks along +x, so its back
+        // axis (third column) points to -x; up is +y.
+        let pose = Pose {
+            t_s: 0.0,
+            east: 0.0,
+            north: 0.0,
+            heading: std::f64::consts::FRAC_PI_2,
+        };
+        let c = cam_to_world(&cam, &pose, &origin);
+        assert!((c[0][2] + 1.0).abs() < 1e-4, "{c:?}");
+        assert!((c[1][1] - 1.0).abs() < 1e-4, "{c:?}");
+        // The camera sits ahead of the car's middle, so east of it.
+        assert!((c[0][3] - m.pos.x).abs() < 1e-4, "{c:?}");
+        assert!((c[1][3] - m.pos.z).abs() < 1e-4, "{c:?}");
+    }
+}

@@ -15,11 +15,13 @@ mod objects;
 mod prefs;
 mod road;
 mod scene;
+mod splats;
 mod video;
 
 use anyhow::{Result, anyhow, bail};
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use clap::Parser;
 use std::path::PathBuf;
 use tdash_core::track::Track;
@@ -39,6 +41,45 @@ struct Args {
     /// Day look
     #[arg(long)]
     day: bool,
+    /// Save one frame to this PNG once the scene has settled, then quit
+    /// (paused at --start; for checks without a screen)
+    #[arg(long)]
+    shot: Option<PathBuf>,
+    /// With --shot: press V this many times first (1 orbit, 2 top)
+    #[arg(long, default_value_t = 0)]
+    shot_view: u32,
+}
+
+/// A frame to save without a screen: after `wait` seconds, then quit.
+#[derive(Resource)]
+struct Shot {
+    path: PathBuf,
+    views: u32,
+    wait: f32,
+    taken: bool,
+}
+
+fn shoot(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut shot: ResMut<Shot>,
+    mut rig: ResMut<camera::Rig>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if shot.views > 0 && time.elapsed_secs() > 1.0 {
+        shot.views -= 1;
+        rig.cycle = true;
+        return;
+    }
+    let t = time.elapsed_secs();
+    if !shot.taken && t > shot.wait {
+        shot.taken = true;
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(shot.path.clone()));
+    } else if shot.taken && t > shot.wait + 2.0 {
+        exit.write(AppExit::Success);
+    }
 }
 
 /// Whether the drive's first clip was recorded at night, from TeslaCam's
@@ -134,7 +175,7 @@ fn main() -> Result<()> {
         t: (start + args.start).clamp(start, end),
         start,
         end,
-        playing: true,
+        playing: args.shot.is_none(),
         speed: 1.0,
         jumped: true,
         camera,
@@ -156,41 +197,51 @@ fn main() -> Result<()> {
             .unwrap_or(false)
     };
 
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title,
-                resolution: (1600, 900).into(),
-                // macOS: the scene runs under a see-through title bar,
-                // which still drags the window.
-                titlebar_transparent: true,
-                fullsize_content_view: true,
-                titlebar_show_title: false,
-                ..default()
-            }),
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title,
+            resolution: (1600, 900).into(),
+            // macOS: the scene runs under a see-through title bar,
+            // which still drags the window.
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+            titlebar_show_title: false,
             ..default()
-        }))
-        .add_plugins(FrameTimeDiagnosticsPlugin::default())
-        .insert_resource(replay)
-        .insert_resource(scene::Look { night })
-        .insert_resource(lanes::ModelLanes::load(&args.drive))
-        .insert_resource(objects::Objects::load(&args.drive))
-        .insert_resource(groundcam::FrontMasks::load(&args.drive))
-        .add_plugins((
-            prefs::PrefsPlugin,
-            scene::ScenePlugin,
-            road::RoadPlugin::new(args.drive.clone()),
-            camera::CameraPlugin,
-            glass::GlassPlugin,
-            groundcam::GroundCamPlugin,
-            lanes::LanesPlugin,
-            objects::ObjectsPlugin,
-            hud::HudPlugin,
-        ))
-        .add_systems(Update, (keys, advance_clock).chain())
-        .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
-        .add_systems(Last, log_frame_time)
-        .run();
+        }),
+        ..default()
+    }))
+    .add_plugins(FrameTimeDiagnosticsPlugin::default())
+    .insert_resource(replay)
+    .insert_resource(scene::Look { night })
+    .insert_resource(lanes::ModelLanes::load(&args.drive))
+    .insert_resource(objects::Objects::load(&args.drive))
+    .insert_resource(groundcam::FrontMasks::load(&args.drive))
+    .add_plugins((
+        prefs::PrefsPlugin,
+        scene::ScenePlugin,
+        road::RoadPlugin::new(args.drive.clone()),
+        camera::CameraPlugin,
+        glass::GlassPlugin,
+        groundcam::GroundCamPlugin,
+        lanes::LanesPlugin,
+        objects::ObjectsPlugin,
+        splats::SplatsPlugin::new(&args.drive),
+        hud::HudPlugin,
+    ))
+    .add_systems(Update, (keys, advance_clock).chain())
+    .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
+    .add_systems(Last, log_frame_time)
+    .add_systems(Update, shoot.run_if(resource_exists::<Shot>));
+    if let Some(path) = args.shot.clone() {
+        app.insert_resource(Shot {
+            path,
+            views: args.shot_view,
+            wait: 6.0,
+            taken: false,
+        });
+    }
+    app.run();
     Ok(())
 }
 
