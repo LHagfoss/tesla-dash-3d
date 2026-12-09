@@ -36,8 +36,12 @@ pub struct Meas {
     pub elev: Option<f32>,
 }
 
-/// A track ends after this long unseen.
-const LOST_S: f64 = 2.0;
+/// A track ends after this long unseen. Coasting longer, its gate grows
+/// past the next lane and it picks up another car's box (2 s gave tracks
+/// crossing the highway sideways and through our own car); pieces of one
+/// car that this splits are joined again by `stitch`, which compares
+/// their paths.
+const LOST_S: f64 = 1.0;
 /// Tracks with fewer measurements are dropped as noise.
 const MIN_HITS: usize = 4;
 /// Road users need more: a car that shows for under a second and a
