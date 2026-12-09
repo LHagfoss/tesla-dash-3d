@@ -149,6 +149,26 @@ waits for splats, `--smooth`, clip script).
   flicker (ratio 1.33-1.47); `--smooth 0.5` brings it to 1.16 with a faint
   ghost on tree tops. Viewer `--shot-clean --shots N --shot-step s`.
 
+## Review (branch `feat/review-tdash-pipeline-fixes`, on `feat/enhance-clip`, 2026-12-09)
+
+Findings, numbers and the commands to run later:
+`docs/research/03-review-2026-12.md`. Fixed there (pushed, not merged):
+
+- Tracks: cars beyond the path's end no longer fold back, the lane pull no
+  longer steps tracks between lanes (jumps 415 to 5), tracks end after 1 s
+  unseen (none through our own car any more). Apply with
+  `tdash objects <drive> --retrack --model <medium>` (seconds).
+- Frame timing: every stage's frames were 0.01 to 0.47 s later than their
+  timestamp (up to 13 m at speed, per layer). Fixed in code
+  (`core::video::fps_filter`); stage outputs on disk keep the old offsets
+  until run again, objects first.
+- Difix VAE: 15.6 % less decoder arithmetic, not timed yet.
+
+Open, biggest first: range from each track's own height (per-car range
+bias of 10-20 %); camera calibration and per-frame pitch for the splats
+(poses are tens of pixels off); TeslaCam ingest clocks (clip offsets from
+file names, cameras assumed to start together).
+
 ## Next step (look plan, in order)
 
 1. Morning after 2026-12-09: check `night.log` (time per splat window,
@@ -163,7 +183,8 @@ waits for splats, `--smooth`, clip script).
    signs already there; matching materials.
 5. Export: done as `scripts/polish-clip.sh`; next is motion-compensated
    smoothing (the verges get none now) and a faster VAE for longer clips.
-6. Profile the Difix VAE (pad per strip, not the whole tensor).
+6. Difix VAE: time the folded upsample convs; the rest of the time is
+   candle's conv arithmetic (a native convolution is the next step).
 7. Merge the stack to `main` when the user agrees.
 
 ## Blockers
