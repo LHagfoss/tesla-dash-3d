@@ -5,7 +5,9 @@
 licence, research and evaluation only, see `THIRD_PARTY.md`) on rendered
 frames with candle 0.11.1 on Metal. Viewer frames without the overlay:
 `tdash-viewer <drive> --start <s> --shot out.png --shot-clean --shots 8
---shot-step 0.1`.
+--shot-step 0.1` (captures wait until the splats are loaded and settled).
+A whole clip, rendered, polished and encoded side by side:
+`scripts/polish-clip.sh <drive> <start> [secs] [fps] [smooth]`.
 
 ## Port
 
@@ -41,6 +43,28 @@ Flicker, 8 frames 0.1 s apart at 165 s: consecutive inputs differ by 7.35
 (mean absolute, 0-255), outputs by 10.78, ratio 1.47. Every frame changes
 by about 10.5 from its input. Difix adds flicker of its own; it will need
 temporal smoothing (or the reference-view model) for video.
+
+### Temporal smoothing (`--smooth`)
+
+Where the input barely moved since the last frame (3x3 mean change under
+12 of 255), keep more of the last output: out = fix + w (prev_out - fix),
+w = smooth (1 - change / 12). CPU only, after the model; `--fixed <dir>`
+reruns it on saved outputs without the GPU. 19 frames 0.1 s apart from
+160.5 s (splat window w150-30, chase view):
+
+| `--smooth` | Step in | Step out | Ratio | Look |
+|---|---|---|---|---|
+| 0 | 9.54 | 12.67 | 1.33 | trees shimmer |
+| 0.5 | 9.54 | 11.02 | 1.16 | faint double outline on tree tops against the sky |
+| 0.7 | 9.54 | 10.36 | 1.09 | visible ghost trees |
+| 0.85 | 9.54 | 9.94 | 1.04 | ghosting |
+
+0.5 is the clip default (`scripts/polish-clip.sh`). Moving content (the
+verges at speed) gets no smoothing this way; that needs motion
+compensation (flow, or the splat render's own depth and pose).
+
+That run took 22 s a frame (encode 7.1, UNet 2.1, decode 12.5 s), twice
+the earlier 11 s, on an idle machine; not yet explained.
 
 Candle's Metal conv2d always unfolds its whole input (im2col): a 3x3 conv
 over 256 channels at 1024x576 needs 5.4 GB. The VAE's full- and

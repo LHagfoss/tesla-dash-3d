@@ -169,7 +169,16 @@ pub struct Options {
     pub width: u32,
     pub height: u32,
     pub half: bool,
+    /// Temporal smoothing strength, 0 (off) to 1; see [`image::smooth`].
+    pub smooth: f32,
+    /// Take the model's outputs from this folder (`<name>-difix.png`, or
+    /// `<name>.png`) instead of running it, to tune smoothing without the
+    /// GPU.
+    pub fixed: Option<std::path::PathBuf>,
 }
+
+/// Input change (mean absolute, 0-255) at which smoothing stops.
+const SMOOTH_TAU: f32 = 12.0;
 
 /// Polishes PNG frames (sorted by name) into `opts.out`: `<name>.png` the
 /// result and `<name>-pair.png` input above output. Prints the time per
@@ -180,13 +189,19 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
         bail!("width and height must be multiples of 64");
     }
     std::fs::create_dir_all(&opts.out)?;
-    let t = std::time::Instant::now();
-    let difix = Difix::load(&opts.model, opts.half)?;
-    println!(
-        "enhance: model loaded in {:.1} s on {:?}",
-        t.elapsed().as_secs_f64(),
-        difix.device()
-    );
+    let difix = match &opts.fixed {
+        Some(_) => None,
+        None => {
+            let t = std::time::Instant::now();
+            let difix = Difix::load(&opts.model, opts.half)?;
+            println!(
+                "enhance: model loaded in {:.1} s on {:?}",
+                t.elapsed().as_secs_f64(),
+                difix.device()
+            );
+            Some(difix)
+        }
+    };
     let mut files = inputs.to_vec();
     files.sort();
     let mut prev: Option<(image::Rgb, image::Rgb)> = None;
@@ -194,9 +209,35 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
     let mut total = Timing::default();
     for (i, path) in files.iter().enumerate() {
         let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
-        let (out, timing) = difix.run(&image::to_tensor(&src, difix.device())?)?;
-        let out = image::from_tensor(&out)?;
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
+        let (fix, timing) = match (&difix, &opts.fixed) {
+            (Some(difix), _) => {
+                let (out, timing) = difix.run(&image::to_tensor(&src, difix.device())?)?;
+                (image::from_tensor(&out)?, timing)
+            }
+            (None, Some(dir)) => {
+                let raw = dir.join(format!("{stem}-difix.png"));
+                let file = if raw.is_file() {
+                    raw
+                } else {
+                    dir.join(format!("{stem}.png"))
+                };
+                let img = image::read_png(&file)?;
+                (image::fit(&img, opts.width, opts.height), Timing::default())
+            }
+            (None, None) => unreachable!("the model is loaded unless --fixed is given"),
+        };
+        let out = match (&prev, opts.smooth > 0.0) {
+            (Some((ps, po)), true) => {
+                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
+                image::smooth(ps, po, &src, &fix, opts.smooth, SMOOTH_TAU)
+            }
+            (None, true) => {
+                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
+                fix
+            }
+            _ => fix,
+        };
         image::write_png(&opts.out.join(format!("{stem}.png")), &out)?;
         let mut pair = src.data.clone();
         pair.extend_from_slice(&out.data);

@@ -144,9 +144,85 @@ pub fn mean_abs_diff(a: &Rgb, b: &Rgb) -> f64 {
         / n as f64
 }
 
+/// Temporal smoothing of a polished frame: where the input barely moved
+/// since the last frame, keep more of the last output, so the model's
+/// frame-to-frame jitter on still content (road, sky, the car) goes; where
+/// it moved, take the new output. Per pixel, with `d` the mean input change
+/// over a 3x3 box (0-255): `w = strength * max(0, 1 - d / tau)`, out =
+/// fix + w (prev_out - fix).
+pub fn smooth(prev_in: &Rgb, prev_out: &Rgb, src: &Rgb, fix: &Rgb, strength: f32, tau: f32) -> Rgb {
+    let (w, h) = (src.width as i64, src.height as i64);
+    let same = [prev_in, prev_out, fix]
+        .iter()
+        .all(|i| i.width == src.width && i.height == src.height);
+    if !same || strength <= 0.0 {
+        return Rgb {
+            width: fix.width,
+            height: fix.height,
+            data: fix.data.clone(),
+        };
+    }
+    // Per-pixel input change, then a 3x3 mean so single noisy pixels do
+    // not decide.
+    let change: Vec<f32> = src
+        .data
+        .chunks_exact(3)
+        .zip(prev_in.data.chunks_exact(3))
+        .map(|(a, b)| {
+            (0..3)
+                .map(|c| (f32::from(a[c]) - f32::from(b[c])).abs())
+                .sum::<f32>()
+                / 3.0
+        })
+        .collect();
+    let mut data = Vec::with_capacity(fix.data.len());
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for yy in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                for xx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                    sum += change[(yy * w + xx) as usize];
+                    n += 1.0;
+                }
+            }
+            let weight = strength * (1.0 - sum / n / tau).max(0.0);
+            let i = ((y * w + x) * 3) as usize;
+            for c in 0..3 {
+                let (f, p) = (f32::from(fix.data[i + c]), f32::from(prev_out.data[i + c]));
+                data.push((f + weight * (p - f)).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+    Rgb {
+        width: fix.width,
+        height: fix.height,
+        data,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flat(v: u8) -> Rgb {
+        Rgb {
+            width: 4,
+            height: 4,
+            data: vec![v; 48],
+        }
+    }
+
+    #[test]
+    fn still_input_keeps_the_last_output() {
+        let out = smooth(&flat(100), &flat(50), &flat(100), &flat(60), 0.8, 10.0);
+        assert!(out.data.iter().all(|&v| v == 52), "{:?}", &out.data[..3]);
+    }
+
+    #[test]
+    fn moving_input_takes_the_new_output() {
+        let out = smooth(&flat(0), &flat(50), &flat(200), &flat(60), 0.8, 10.0);
+        assert!(out.data.iter().all(|&v| v == 60));
+    }
 
     #[test]
     fn fit_crops_to_the_centre() {

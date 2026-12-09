@@ -86,6 +86,13 @@ enum Command {
         /// Run the UNet in f16
         #[arg(long)]
         half: bool,
+        /// Temporal smoothing, 0 (off) to 1: keep more of the last output
+        /// where the input did not move
+        #[arg(long, default_value_t = 0.0)]
+        smooth: f32,
+        /// Reuse the model's outputs from this folder instead of running it
+        #[arg(long)]
+        fixed: Option<PathBuf>,
     },
     /// Find trees and bushes along the road (Depth Anything V2 Small on the
     /// front and pillar cameras), into `stages/plants/`
@@ -189,6 +196,8 @@ fn main() -> Result<()> {
             width,
             height,
             half,
+            smooth,
+            fixed,
         } => tdash_enhance::polish_files(
             &frames,
             &tdash_enhance::Options {
@@ -197,6 +206,8 @@ fn main() -> Result<()> {
                 width,
                 height,
                 half,
+                smooth,
+                fixed,
             },
         ),
         Command::Plants {
