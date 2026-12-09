@@ -4,6 +4,7 @@
 
 use crate::detect::Detector;
 use crate::kalman::{Meas, Tracker};
+use crate::rig::glam_lite::Vec3;
 use crate::rig::{self, Mount};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
@@ -24,6 +25,9 @@ pub struct Options {
     pub rate_hz: f32,
     pub min_score: f32,
 }
+
+/// The cameras as fitted to the drive, for later stages.
+pub const RIG_FILE: &str = "rig.json";
 
 /// Further than this from the car, flat-road placement is too rough.
 const MAX_RANGE_M: f32 = 80.0;
@@ -231,6 +235,22 @@ fn write_tracks(
         );
     }
 
+    let fitted: Vec<rig::Fitted> = cams
+        .iter()
+        .map(|c| rig::Fitted {
+            camera: c.camera,
+            pos: [c.mount.pos.x, c.mount.pos.y, c.mount.pos.z],
+            yaw: c.mount.yaw,
+            pitch: c.mount.pitch,
+            roll: c.mount.roll,
+            hfov: c.mount.hfov,
+            focal: c.focal,
+            width: c.width,
+            height: c.height,
+        })
+        .collect();
+    fs::write(dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
+
     let cam_ix = |c: Camera| cams.iter().position(|k| k.camera == c);
     placed.sort_by(|a, b| {
         a.t_s
@@ -348,6 +368,10 @@ fn height_of(c: Class) -> (f32, f32) {
         Class::Bicycle | Class::Motorcycle => (1.6, 0.2),
         Class::Truck => (2.2, 0.4),
         Class::Bus => (3.2, 0.15),
+        // Housings run 0.75 to 1.3 m (8 or 12 inch lenses, backplates).
+        Class::TrafficLight => (1.0, 0.3),
+        Class::StopSign => (0.8, 0.15),
+        Class::FireHydrant => (0.75, 0.2),
     }
 }
 
@@ -382,9 +406,15 @@ struct Cues {
     size: Option<f32>,
     /// Angle the box spans top to bottom, radians, if its top is in view.
     angle: Option<f32>,
+    /// Height of the box's middle above the road, metres, for objects up
+    /// on poles.
+    elev: Option<f32>,
 }
 
 fn cues(cam: &Cam, b: [f32; 4], class: Class) -> Option<Cues> {
+    if !class.on_ground() {
+        return cues_up(cam, b, class);
+    }
     let [x0, y0, x1, y1] = b;
     let m = &cam.mount;
     let u = (x0 + x1) / 2.0;
@@ -407,6 +437,38 @@ fn cues(cam: &Cam, b: [f32; 4], class: Class) -> Option<Cues> {
         ground,
         size,
         angle,
+        elev: None,
+    })
+}
+
+/// Cues for a light or sign up on a pole: its bottom is not on the road,
+/// so range comes from its size alone (the longer side of the box, which
+/// also covers lights mounted sideways), and its middle gives its height.
+fn cues_up(cam: &Cam, b: [f32; 4], class: Class) -> Option<Cues> {
+    let [x0, y0, x1, y1] = b;
+    // Cut by the image edge: the size is not the object's.
+    if x0 < 3.0 || y0 < 3.0 || x1 > cam.width - 3.0 {
+        return None;
+    }
+    let m = &cam.mount;
+    let ray = |u: f32, v: f32| m.ray(u, v, cam.width, cam.height, cam.focal);
+    let span = |a: Vec3, b: Vec3| (a.x * b.x + a.y * b.y + a.z * b.z).clamp(-1.0, 1.0).acos();
+    let (u, v) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let mid = ray(u, v);
+    let flat = mid.x.hypot(mid.y);
+    if flat < 1e-4 {
+        return None;
+    }
+    let angle = span(ray(u, y0), ray(u, y1)).max(span(ray(x0, v), ray(x1, v)));
+    let slant = height_of(class).0 / (2.0 * (angle / 2.0).tan());
+    let rise = mid.z.atan2(flat);
+    let range = slant * rise.cos();
+    Some(Cues {
+        dir: (mid.x / flat, mid.y / flat),
+        ground: None,
+        size: Some(range),
+        angle: None,
+        elev: Some(m.pos.z + range * rise.tan()),
     })
 }
 
@@ -614,6 +676,7 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
         from: [pose.east + f64::from(fe), pose.north + f64::from(fn_)],
         trusted: cam.trust >= 1.0,
         height: q.angle.map(|a| height_at(a, range, m.pos.z)),
+        elev: q.elev,
         t: p.t_s,
         cam: ci,
         class: p.class,
@@ -677,5 +740,61 @@ fn probe_size(path: &Path) -> Result<(f32, f32)> {
     match (it.next(), it.next()) {
         (Some(Ok(w)), Some(Ok(h))) => Ok((w, h)),
         _ => bail!("ffprobe gave no size for {}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn front_cam() -> Cam {
+        let front = FrontCalib::for_aspect(2896.0 / 1876.0);
+        let mount = rig::hw4(Camera::Front, &front);
+        let (width, height) = (2896.0, 1876.0);
+        Cam {
+            camera: Camera::Front,
+            mount,
+            width,
+            height,
+            focal: mount.focal(width, Camera::Front, &front),
+            scale: 1.0,
+            trust: 1.0,
+            tilt_sd: TILT_SD_MIN,
+        }
+    }
+
+    /// Image row on the middle column whose ray rises to `z` at `x` ahead
+    /// of the camera.
+    fn row_for(cam: &Cam, x: f32, z: f32) -> f32 {
+        let want = (z - cam.mount.pos.z).atan2(x);
+        let (mut lo, mut hi) = (0.0, cam.height);
+        for _ in 0..50 {
+            let mid = (lo + hi) / 2.0;
+            let r = cam
+                .mount
+                .ray(cam.width / 2.0, mid, cam.width, cam.height, cam.focal);
+            if r.z.atan2(r.x.hypot(r.y)) > want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    }
+
+    #[test]
+    fn traffic_light_is_placed_from_its_size_and_lifted() {
+        let cam = front_cam();
+        // A 1 m housing, its middle 5.5 m up, 30 m ahead of the camera.
+        let (x, z) = (30.0, 5.5);
+        let (top, bottom) = (row_for(&cam, x, z + 0.5), row_for(&cam, x, z - 0.5));
+        let half = 0.175 / x * cam.focal;
+        let u = cam.width / 2.0;
+        let q = cues(&cam, [u - half, top, u + half, bottom], Class::TrafficLight).unwrap();
+        assert!(q.ground.is_none());
+        let range = q.size.unwrap();
+        assert!((range - x).abs() < 1.0, "range {range}");
+        let elev = q.elev.unwrap();
+        assert!((elev - z).abs() < 0.3, "elev {elev}");
     }
 }

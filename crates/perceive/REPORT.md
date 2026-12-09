@@ -40,6 +40,27 @@ two road edges with their uncertainty, the lead car, the predicted path) plus
 | Lead car, 40-70 s | found in 588 of 592 steps; 6.4 m ahead at 0 m/s while telemetry shows the car stopped from 47 s, queued at a light |
 | Overlay on the camera ground (viewer) | model lines land on the painted lines, edges on the kerb and the centre line; the lead stand-in sits where the real car meets the road |
 
+Street furniture and the medium model (2026-12-09): COCO's traffic light,
+stop sign and fire hydrant are kept too. Lights and signs stand on poles, so
+their box bottom is not on the road: they are placed from their size alone
+(the longer box side as 1.0 m for a light housing, 0.8 m for a stop sign,
+which also covers lights hung sideways) and get their height from the ray
+through the box middle. They are tracked as still objects (tiny process
+noise) and left out of the range checks. A probe on 120 sampled frames
+(`examples/probe_classes.rs`) found 146 lights with medium against 120 with
+nano, and 530 cars against 416, so the day drive now uses medium:
+
+| Check | Result |
+|---|---|
+| Whole drive, medium 576 px, 5 Hz, 6 cameras | 8965 images in 38 min (252 ms each), 25 354 placed boxes (nano: 13 733) |
+| Boxes by class | car 15 961, truck 4788, traffic light 3704, hydrant 509, stop sign 255, person 128, bus 9, motorcycle 4 |
+| Tracks | 752 (626 cars, 79 traffic lights, 25 stop signs, 15 hydrants, 4 trucks, 3 people); median life 3.4 s |
+| Height of the middle above the road | lights median 5.0 m (3.2 to 9.1), stop signs 2.3 m |
+| Refitted with medium | left repeater tilt +4.0°, roll -3.25°; right pillar -2.2°, +1.25°; range scales 0.78 (back) to 0.96 |
+| Viewer check, waiting at the light (66 s) | mast arms with signal heads over the road where the front camera shows them, a hydrant on the verge, cross traffic in the junction |
+
+`stages/objects/rig.json` keeps the fitted cameras for later stages (splats).
+
 ## Limits and next
 
 - Camera height and pitch differ from comma's (about 1.22 m); lane widths
@@ -123,6 +144,27 @@ p10 2.31 m, p90 3.16 m, max 3.29 m; median footprint 6.09 × 2.31 m), and
 scale to their track size and ease in/out over 0.4 s at track ends and across
 gaps.
 
+Street furniture and the medium model (2026-12-09): COCO's traffic light,
+stop sign and fire hydrant are kept too. Lights and signs stand on poles, so
+their box bottom is not on the road: they are placed from their size alone
+(the longer box side as 1.0 m for a light housing, 0.8 m for a stop sign,
+which also covers lights hung sideways) and get their height from the ray
+through the box middle. They are tracked as still objects (tiny process
+noise) and left out of the range checks. A probe on 120 sampled frames
+(`examples/probe_classes.rs`) found 146 lights with medium against 120 with
+nano, and 530 cars against 416, so the day drive now uses medium:
+
+| Check | Result |
+|---|---|
+| Whole drive, medium 576 px, 5 Hz, 6 cameras | 8965 images in 38 min (252 ms each), 25 354 placed boxes (nano: 13 733) |
+| Boxes by class | car 15 961, truck 4788, traffic light 3704, hydrant 509, stop sign 255, person 128, bus 9, motorcycle 4 |
+| Tracks | 752 (626 cars, 79 traffic lights, 25 stop signs, 15 hydrants, 4 trucks, 3 people); median life 3.4 s |
+| Height of the middle above the road | lights median 5.0 m (3.2 to 9.1), stop signs 2.3 m |
+| Refitted with medium | left repeater tilt +4.0°, roll -3.25°; right pillar -2.2°, +1.25°; range scales 0.78 (back) to 0.96 |
+| Viewer check, waiting at the light (66 s) | mast arms with signal heads over the road where the front camera shows them, a hydrant on the verge, cross traffic in the junction |
+
+`stages/objects/rig.json` keeps the fitted cameras for later stages (splats).
+
 ## Limits and next
 
 - Range from height assumes typical sizes: a tall SUV reads a little
@@ -131,7 +173,9 @@ gaps.
   tilt are fitted, focal length only indirectly (range scale).
 - Flat road: slopes and the far carriageway being higher or lower show
   up as range error.
-- Nano at 384 px still misses distant cars in some frames; medium finds
-  about a third more boxes at 2.5x the time.
+- Nano at 384 px still misses distant cars in some frames; medium (now
+  used on the day drive) finds about a third more boxes at 2.2x the time.
+- Lights are placed from a typical housing size: a light with a backplate
+  reads a little near. Several heads at one junction are separate tracks.
+  Their colour (red, amber, green) is not read yet.
 - HW3 rigs are not covered (the stage refuses them).
-- Next: masks to keep cars out of the road texture.

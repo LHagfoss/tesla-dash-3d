@@ -12,6 +12,7 @@
 //! rig. HW3 cameras are not covered yet.
 
 use glam_lite::Vec3;
+use serde::{Deserialize, Serialize};
 use tdash_core::Camera;
 use tdash_core::camera::FrontCalib;
 
@@ -75,8 +76,23 @@ impl Mount {
         let theta = dx.hypot(dy);
         let (s, c) = theta.sin_cos();
         let k = if theta > 1e-6 { s / theta } else { 1.0 };
-        // Camera frame: right, down, forward; then the roll.
-        let (right, down, fwd) = (dx * k, dy * k, c);
+        self.car_dir(dx * k, dy * k, c)
+    }
+
+    /// The camera's own axes (right, down, forward, as an image sees them)
+    /// in the car frame (forward, left, up).
+    pub fn axes(&self) -> [Vec3; 3] {
+        [
+            self.car_dir(1.0, 0.0, 0.0),
+            self.car_dir(0.0, 1.0, 0.0),
+            self.car_dir(0.0, 0.0, 1.0),
+        ]
+    }
+
+    /// A direction in the camera frame (right, down, forward) in the car
+    /// frame (forward, left, up).
+    fn car_dir(&self, right: f32, down: f32, fwd: f32) -> Vec3 {
+        // The roll turns the image about the optical axis.
         let (sr, cr) = self.roll.sin_cos();
         let (right, down) = (right * cr - down * sr, right * sr + down * cr);
         // Level camera looking along +x: forward, left = -right, up = -down.
@@ -105,6 +121,35 @@ impl Mount {
         }
         let s = -self.pos.z / r.z;
         Some(self.pos + r * s)
+    }
+}
+
+/// A camera as fitted to one drive (`stages/objects/rig.json`), for later
+/// stages that need the cameras' poses (splats).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fitted {
+    pub camera: Camera,
+    /// From the car's middle on the ground: forward, left, up, metres.
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub hfov: f32,
+    /// Equidistant fisheye focal length at `width`, pixels.
+    pub focal: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Fitted {
+    pub fn mount(&self) -> Mount {
+        Mount {
+            pos: Vec3::new(self.pos[0], self.pos[1], self.pos[2]),
+            yaw: self.yaw,
+            pitch: self.pitch,
+            roll: self.roll,
+            hfov: self.hfov,
+        }
     }
 }
 

@@ -12,7 +12,8 @@ pub const TRACKS_FILE: &str = "tracks.json";
 /// Every placed detection, one JSON object per line, for checking.
 pub const DETECTIONS_FILE: &str = "detections.jsonl";
 
-/// Road users we keep from the detector.
+/// Road users, and the street furniture next to them, we keep from the
+/// detector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
@@ -22,6 +23,9 @@ pub enum Class {
     Motorcycle,
     Bus,
     Truck,
+    TrafficLight,
+    StopSign,
+    FireHydrant,
 }
 
 impl Class {
@@ -33,7 +37,24 @@ impl Class {
             Class::Car => (4.7, 1.85, 1.45),
             Class::Truck => (7.0, 2.4, 3.0),
             Class::Bus => (12.0, 2.55, 3.2),
+            Class::TrafficLight => (0.35, 0.35, 1.0),
+            Class::StopSign => (0.05, 0.8, 0.8),
+            Class::FireHydrant => (0.4, 0.4, 0.75),
         }
+    }
+
+    /// Street furniture: it never moves.
+    pub fn is_prop(self) -> bool {
+        matches!(
+            self,
+            Class::TrafficLight | Class::StopSign | Class::FireHydrant
+        )
+    }
+
+    /// Whether the box's bottom stands on the road (not a light or a sign
+    /// up on a pole).
+    pub fn on_ground(self) -> bool {
+        !matches!(self, Class::TrafficLight | Class::StopSign)
     }
 
     /// Classes a single object may flicker between, merged when tracking.
@@ -42,6 +63,9 @@ impl Class {
             Class::Person => 0,
             Class::Bicycle | Class::Motorcycle => 1,
             Class::Car | Class::Truck | Class::Bus => 2,
+            Class::TrafficLight => 3,
+            Class::StopSign => 4,
+            Class::FireHydrant => 5,
         }
     }
 }
@@ -80,6 +104,10 @@ pub struct ObjectTrack {
     /// Estimated `(length, width, height)` in metres, when measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[f32; 3]>,
+    /// Height of the middle of the object above the road, metres, for
+    /// lights and signs up on poles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elev: Option<f32>,
     /// Time ordered, at the detection rate.
     pub points: Vec<TrackPoint>,
 }

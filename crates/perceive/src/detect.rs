@@ -27,7 +27,7 @@ pub fn side_of(path: &Path) -> usize {
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// COCO category id to the road users we keep.
+/// COCO category id to the road users and street furniture we keep.
 fn class_of(id: usize) -> Option<Class> {
     Some(match id {
         1 => Class::Person,
@@ -36,6 +36,9 @@ fn class_of(id: usize) -> Option<Class> {
         4 => Class::Motorcycle,
         6 => Class::Bus,
         8 => Class::Truck,
+        10 => Class::TrafficLight,
+        11 => Class::FireHydrant,
+        13 => Class::StopSign,
         _ => return None,
     })
 }

@@ -1,6 +1,8 @@
 //! Road users from the `objects` stage (`tdash objects`: RF-DETR on every
 //! camera, tracked), drawn as clean stand-ins: saloons for cars, blocks for
-//! trucks and buses, capsules for people and cyclists. `O` toggles.
+//! trucks and buses, capsules for people and cyclists, and simple street
+//! furniture (traffic lights on poles or mast arms, stop signs, hydrants).
+//! `O` toggles.
 //!
 //! Stand-ins come from fixed pools spawned at start, so playback never
 //! spawns or despawns meshes.
@@ -10,6 +12,7 @@ use crate::car;
 use crate::scene::{world, yaw_of};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
+use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 use tdash_core::objects::{Class, ObjectTrack, STAGE_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, angle_diff_deg};
@@ -27,6 +30,15 @@ const CAPSULE_HEIGHT: f32 = 1.7;
 const CARS: usize = 48;
 const BIGS: usize = 12;
 const SMALLS: usize = 16;
+const LIGHTS: usize = 24;
+const SIGNS: usize = 8;
+const HYDRANTS: usize = 8;
+/// Furniture stays on screen this long after it was last seen (it is
+/// usually passed, or overhead and out of view, not gone).
+const PROP_LINGER_S: f64 = 8.0;
+/// A light closer than this to our path hangs over the road, from a mast
+/// arm reaching out from a pole beside it, metres.
+const OVER_ROAD_M: f32 = 6.5;
 
 pub struct ObjectsPlugin;
 
@@ -74,6 +86,9 @@ enum Kind {
     Car,
     Big,
     Small,
+    Light,
+    Sign,
+    Hydrant,
 }
 
 fn kind_of(c: Class) -> Kind {
@@ -81,11 +96,32 @@ fn kind_of(c: Class) -> Kind {
         Class::Car => Kind::Car,
         Class::Truck | Class::Bus => Kind::Big,
         Class::Person | Class::Bicycle | Class::Motorcycle => Kind::Small,
+        Class::TrafficLight => Kind::Light,
+        Class::StopSign => Kind::Sign,
+        Class::FireHydrant => Kind::Hydrant,
     }
 }
 
 #[derive(Component)]
 struct Pooled(Kind);
+
+/// The parts of a pooled light or sign moved per object: the pole, the arm
+/// out to the light, and the light or plate itself.
+#[derive(Component)]
+struct Parts {
+    pole: Entity,
+    arm: Entity,
+    head: Entity,
+}
+
+/// Where a light or sign's parts go, in the pooled entity's frame (origin
+/// at the foot of the pole, -Z along the road, +X to the right).
+struct Layout {
+    pole_h: f32,
+    /// From the pole to the head, sideways, metres.
+    reach: f32,
+    head_h: f32,
+}
 
 const STAND_IN: car::Paint = car::Paint {
     color: Color::srgb(0.07, 0.075, 0.085),
@@ -139,6 +175,119 @@ fn setup(
                 Transform::from_xyz(0.0, 0.85, 0.0),
             ));
     }
+
+    // Street furniture: unit parts, placed and stretched per object.
+    let metal = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.22, 0.225, 0.23),
+        perceptual_roughness: 0.45,
+        metallic: 0.6,
+        ..default()
+    });
+    let housing = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.05, 0.05, 0.055),
+        perceptual_roughness: 0.6,
+        ..default()
+    });
+    let lamp = |m: &mut Assets<StandardMaterial>, c: Color| {
+        m.add(StandardMaterial {
+            base_color: c,
+            emissive: LinearRgba::from(c) * 0.6,
+            ..default()
+        })
+    };
+    let lamps = [
+        lamp(&mut materials, Color::srgb(0.55, 0.08, 0.06)),
+        lamp(&mut materials, Color::srgb(0.55, 0.38, 0.05)),
+        lamp(&mut materials, Color::srgb(0.06, 0.45, 0.2)),
+    ];
+    let red = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.62, 0.06, 0.06),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    let rod = meshes.add(Cylinder::new(0.08, 1.0));
+    let beam = meshes.add(Cuboid::new(1.0, 0.12, 0.12));
+    let box_ = meshes.add(Cuboid::new(0.36, 1.0, 0.28));
+    let lens = meshes.add(Sphere::new(0.1));
+    let plate = meshes.add(Cylinder::new(0.4, 0.04).mesh().resolution(8));
+    let hydrant = meshes.add(Capsule3d::new(0.16, 0.45));
+    for kind in [Kind::Light, Kind::Sign] {
+        let n = if kind == Kind::Light { LIGHTS } else { SIGNS };
+        for _ in 0..n {
+            let pole = commands
+                .spawn((Mesh3d(rod.clone()), MeshMaterial3d(metal.clone())))
+                .id();
+            let arm = commands
+                .spawn((Mesh3d(beam.clone()), MeshMaterial3d(metal.clone())))
+                .id();
+            let head = if kind == Kind::Light {
+                commands
+                    .spawn((Mesh3d(box_.clone()), MeshMaterial3d(housing.clone())))
+                    .with_children(|h| {
+                        for (k, m) in lamps.iter().enumerate() {
+                            h.spawn((
+                                Mesh3d(lens.clone()),
+                                MeshMaterial3d(m.clone()),
+                                Transform::from_xyz(0.0, 0.3 - 0.3 * k as f32, 0.12),
+                            ));
+                        }
+                    })
+                    .id()
+            } else {
+                // The octagon faces back down the road, at oncoming traffic.
+                commands
+                    .spawn((
+                        Mesh3d(plate.clone()),
+                        MeshMaterial3d(red.clone()),
+                        Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)),
+                    ))
+                    .id()
+            };
+            commands
+                .spawn((
+                    Pooled(kind),
+                    Parts { pole, arm, head },
+                    Transform::default(),
+                    Visibility::Hidden,
+                ))
+                .add_children(&[pole, arm, head]);
+        }
+    }
+    for _ in 0..HYDRANTS {
+        commands
+            .spawn((
+                Pooled(Kind::Hydrant),
+                Transform::default(),
+                Visibility::Hidden,
+            ))
+            .with_child((
+                Mesh3d(hydrant.clone()),
+                MeshMaterial3d(red.clone()),
+                Transform::from_xyz(0.0, 0.38, 0.0),
+            ));
+    }
+}
+
+/// Where the parts of a light or sign go. `right` is how far right of our
+/// path the head was seen, metres.
+fn layout(class: Class, elev: f32, right: f32) -> Layout {
+    let (_, _, h) = class.size();
+    if class == Class::TrafficLight && right.abs() < OVER_ROAD_M {
+        // Over the road: a mast arm from a pole at the roadside.
+        let side = if right >= 0.0 { 1.0 } else { -1.0 };
+        let pole_x = side * OVER_ROAD_M.max(right.abs() + 1.0);
+        Layout {
+            pole_h: elev + h / 2.0 + 0.3,
+            reach: right - pole_x,
+            head_h: elev,
+        }
+    } else {
+        Layout {
+            pole_h: (elev - h / 2.0).max(0.5),
+            reach: 0.0,
+            head_h: elev,
+        }
+    }
 }
 
 fn toggle(keys: Res<ButtonInput<KeyCode>>, mut objects: ResMut<Objects>) {
@@ -153,6 +302,22 @@ fn toggle(keys: Res<ButtonInput<KeyCode>>, mut objects: ResMut<Objects>) {
 fn sample(track: &ObjectTrack, t: f64) -> Option<(Pose, f32)> {
     let p = &track.points;
     let (first, last) = (p.first()?, p.last()?);
+    if track.class.is_prop() {
+        // Fixed in place: seen once, kept until well past.
+        let (t0, t1) = (first.t_s - EDGE_S, last.t_s + PROP_LINGER_S);
+        let u = ((t - t0).min(t1 - t) / FADE_S).clamp(0.0, 1.0) as f32;
+        if u <= 1e-4 {
+            return None;
+        }
+        let q = &p[p.len() / 2];
+        let pose = Pose {
+            t_s: t,
+            east: q.east,
+            north: q.north,
+            heading: q.heading,
+        };
+        return Some((pose, u * u * (3.0 - 2.0 * u)));
+    }
     if t < first.t_s - EDGE_S || t > last.t_s + EDGE_S {
         return None;
     }
@@ -219,6 +384,7 @@ fn stand_in_scale(class: Class, size: (f32, f32, f32), ease: f32) -> Vec3 {
         Class::Car => Vec3::new(w / SALOON_SIZE.1, h / SALOON_SIZE.2, l / SALOON_SIZE.0),
         Class::Truck | Class::Bus => Vec3::new(w, h, l),
         Class::Person | Class::Bicycle | Class::Motorcycle => Vec3::splat(h / CAPSULE_HEIGHT),
+        Class::TrafficLight | Class::StopSign | Class::FireHydrant => Vec3::ONE,
     };
     base * ease
 }
@@ -227,12 +393,15 @@ fn draw(
     replay: Res<Replay>,
     mut objects: ResMut<Objects>,
     mut pool: Query<(Entity, &Pooled, &mut Transform, &mut Visibility)>,
+    props: Query<&Parts>,
+    mut part_tf: Query<&mut Transform, Without<Pooled>>,
 ) {
     if objects.tracks.is_empty() {
         return;
     }
     let t = replay.t;
-    let visible: Vec<(u32, Kind, Class, (f32, f32, f32), Pose, f32)> = if objects.on {
+    type Shown = (u32, Kind, Class, (f32, f32, f32), Pose, f32, Option<f32>);
+    let visible: Vec<Shown> = if objects.on {
         objects
             .tracks
             .iter()
@@ -245,6 +414,7 @@ fn draw(
                         tr.size_or_default(),
                         p,
                         ease,
+                        tr.elev,
                     )
                 })
             })
@@ -275,7 +445,7 @@ fn draw(
     for (_, _, _, mut vis) in &mut pool {
         *vis = Visibility::Hidden;
     }
-    for (id, _, class, size, pose, ease) in &visible {
+    for (id, _, class, size, pose, ease, elev) in &visible {
         let Some(&e) = objects.shown.get(id) else {
             continue;
         };
@@ -286,7 +456,58 @@ fn draw(
         tf.rotation = yaw_of(pose);
         tf.scale = stand_in_scale(*class, *size, *ease);
         *vis = Visibility::Inherited;
+        let Ok(parts) = props.get(e) else {
+            continue;
+        };
+        // Sideways offset from our path where it passes the object.
+        let ego = replay.track.at(pose.t_s.min(replay.end));
+        let near = replay.track.at(closest_time(&replay.track, pose, ego.t_s));
+        let (sh, ch) = near.heading.sin_cos();
+        let right = ((pose.east - near.east) * ch - (pose.north - near.north) * sh) as f32;
+        let elev = elev.unwrap_or(class.size().2 / 2.0 + 2.0).max(1.0);
+        let l = layout(*class, elev, right);
+        // The root sits at the pole's foot, turned along the road.
+        tf.translation = world(&Pose {
+            east: pose.east - f64::from(l.reach) * ch,
+            north: pose.north + f64::from(l.reach) * sh,
+            ..*pose
+        });
+        tf.rotation = yaw_of(&near);
+        if let Ok(mut p) = part_tf.get_mut(parts.pole) {
+            *p = Transform::from_xyz(0.0, l.pole_h / 2.0, 0.0)
+                .with_scale(Vec3::new(1.0, l.pole_h, 1.0));
+        }
+        if let Ok(mut a) = part_tf.get_mut(parts.arm) {
+            *a = Transform::from_xyz(l.reach / 2.0, l.pole_h - 0.15, 0.0).with_scale(Vec3::new(
+                l.reach.abs().max(0.01),
+                1.0,
+                1.0,
+            ));
+        }
+        if let Ok(mut h) = part_tf.get_mut(parts.head) {
+            h.translation = Vec3::new(l.reach, l.head_h, 0.0);
+        }
     }
+}
+
+/// Time near `guess` at which our path passes closest to `p`.
+fn closest_time(track: &tdash_core::track::Track, p: &Pose, guess: f64) -> f64 {
+    let d = |t: f64| {
+        let q = track.at(t);
+        (q.east - p.east).hypot(q.north - p.north)
+    };
+    let (mut best, mut best_d) = (guess, d(guess));
+    let mut step = 8.0;
+    while step > 0.05 {
+        for c in [best - step, best + step] {
+            let dc = d(c);
+            if dc < best_d {
+                (best, best_d) = (c, dc);
+            }
+        }
+        step /= 2.0;
+    }
+    best
 }
 
 #[cfg(test)]
@@ -310,6 +531,7 @@ mod tests {
             class: Class::Car,
             score: 0.9,
             size: None,
+            elev: None,
             points: vec![pt(10.0), pt(11.0), pt(12.0), pt(15.0), pt(16.0)],
         };
         // Before start edge: hidden.

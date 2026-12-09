@@ -31,6 +31,8 @@ pub struct Meas {
     pub trusted: bool,
     /// Height of the object from its box and range, metres, if whole.
     pub height: Option<f32>,
+    /// Height of a light's or sign's middle above the road, metres.
+    pub elev: Option<f32>,
 }
 
 /// A track ends after this long unseen.
@@ -62,6 +64,7 @@ fn accel_sd(c: Class) -> f64 {
     match c {
         Class::Person => 1.5,
         Class::Bicycle => 2.0,
+        c if c.is_prop() => 0.05,
         _ => 3.0,
     }
 }
@@ -89,6 +92,7 @@ struct Open {
     votes: Vec<(Class, f32)>,
     score_sum: f32,
     heights: Vec<f32>,
+    elevs: Vec<f32>,
     steps: Vec<Step>,
 }
 
@@ -174,6 +178,7 @@ impl Tracker {
             o.score_sum += m.score;
             o.heights
                 .extend(m.height.filter(|h| h.is_finite() && *h > 0.2));
+            o.elevs.extend(m.elev.filter(|h| h.is_finite()));
             match o.votes.iter_mut().find(|v| v.0 == m.class) {
                 Some(v) => v.1 += m.score,
                 None => o.votes.push((m.class, m.score)),
@@ -195,7 +200,12 @@ impl Tracker {
                 continue;
             }
             self.next_id += 1;
-            let v = INIT_SPEED_SD * INIT_SPEED_SD;
+            // Street furniture stands still from the first sighting.
+            let v = if m.class.is_prop() {
+                0.25
+            } else {
+                INIT_SPEED_SD * INIT_SPEED_SD
+            };
             let x = [m.east, m.north, 0.0, 0.0];
             let mut p = [[0.0; 4]; 4];
             p[0][0] = m.cov[0][0];
@@ -217,6 +227,7 @@ impl Tracker {
                     .filter(|h| h.is_finite() && *h > 0.2)
                     .into_iter()
                     .collect(),
+                elevs: m.elev.filter(|h| h.is_finite()).into_iter().collect(),
                 steps: vec![Step {
                     t,
                     xp: x,
@@ -263,7 +274,10 @@ impl Tracker {
                 continue;
             }
             let smooth = rts(&o.steps);
-            for (s, x) in o.steps.iter().zip(&smooth) {
+            // Range checks use road users only: furniture is placed from
+            // its size alone, with looser priors.
+            let prop = o.votes[0].0.is_prop();
+            for (s, x) in o.steps.iter().zip(&smooth).filter(|_| !prop) {
                 res[s.cam].add(ego, s.t, s.z, x);
                 // Range against the path where trusted cameras pin it down.
                 let near = o
@@ -288,12 +302,17 @@ impl Tracker {
             if class == Class::Truck && h_med.is_some_and(|h| h < PICKUP_MAX_M) {
                 class = Class::Car;
             }
-            let size = h_med.map(|h| size_from_height(class, h));
+            let size = if class.is_prop() {
+                None
+            } else {
+                h_med.map(|h| size_from_height(class, h))
+            };
             out.push(ObjectTrack {
                 id: o.id,
                 class,
                 score: o.score_sum / o.steps.len() as f32,
                 size,
+                elev: median(&o.elevs).filter(|_| !class.on_ground()),
                 points: resample(&o.steps, &smooth, ego),
             });
         }
@@ -320,6 +339,7 @@ fn size_from_height(class: Class, raw_h: f32) -> [f32; 3] {
         Class::Bus => (2.6, 4.0, 0.3, 0.1),
         Class::Person => (1.2, 2.0, 0.2, 0.2),
         Class::Bicycle | Class::Motorcycle => (1.1, 1.9, 0.25, 0.25),
+        _ => return [l0, w0, h0],
     };
     let h = raw_h.clamp(h_min, h_max);
     let r = h / h0;
@@ -687,6 +707,7 @@ mod tests {
             from: [0.0, 0.0],
             trusted: true,
             height: None,
+            elev: None,
         }
     }
 

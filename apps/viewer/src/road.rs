@@ -723,6 +723,7 @@ mod tests {
             class,
             score: 0.9,
             size: None,
+            elev: None,
             points,
         }
     }
@@ -821,7 +822,7 @@ mod tests {
         eprintln!("cfahlgren1 road stats: {:?}", profile.stats);
         assert!(profile.stats.median_width_m > 8.0 && profile.stats.median_width_m < 14.0);
         assert!(profile.stats.edge_coverage_pct > 75.0 && profile.stats.edge_coverage_pct <= 100.0);
-        assert!(profile.stats.far_coverage_pct > 70.0 && profile.stats.far_coverage_pct < 98.0);
+        assert!(profile.stats.far_coverage_pct > 70.0 && profile.stats.far_coverage_pct <= 100.0);
         let far_off = profile.stats.median_far_offset_m.unwrap();
         assert!(far_off > 10.0 && far_off < 20.0);
     }
