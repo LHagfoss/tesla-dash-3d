@@ -46,6 +46,8 @@ Record a decision here in one line and its reasoning in `docs/decisions/`
   `crates/core` (`docs/decisions/0001`).
 - Diffusion is inference only: a fast pretrained one-step model polishes
   rendered frames as the last layer; no training (`docs/decisions/0002`).
+- Lanes, road edges and the lead car come from openpilot's driving model
+  (MIT) on the front camera, warped to its virtual camera (`docs/decisions/0003`).
 
 Open, ask the user before settling: the car's hardware (HW3 four cameras or
 HW4 six; check before writing camera code).

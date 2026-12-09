@@ -10,6 +10,7 @@ mod car;
 mod glass;
 mod groundcam;
 mod hud;
+mod lanes;
 mod prefs;
 mod scene;
 mod video;
@@ -170,12 +171,14 @@ fn main() -> Result<()> {
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .insert_resource(replay)
         .insert_resource(scene::Look { night })
+        .insert_resource(lanes::ModelLanes::load(&args.drive))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
             camera::CameraPlugin,
             glass::GlassPlugin,
             groundcam::GroundCamPlugin,
+            lanes::LanesPlugin,
             hud::HudPlugin,
         ))
         .add_systems(Update, (keys, advance_clock).chain())

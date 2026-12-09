@@ -3,7 +3,7 @@
 Read this first. Update it at the end of every session: keep it under a page,
 replace what is stale instead of appending a log.
 
-Updated: 2026-12-08
+Updated: 2026-12-09
 
 ## Where we are
 
@@ -31,7 +31,22 @@ Updated: 2026-12-08
   - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
 - First Bevy build takes about 7.5 min (deps at opt-level 2), then seconds.
 
-## In progress (branch `feat/viewer-look`, 2026-12-09)
+## M3a lanes (branch `feat/perceive-openpilot-lanes`, on `feat/viewer-look`)
+
+- `tdash lanes data/drives/<id>`: openpilot's driving model (MIT, 70 MB,
+  `data/models/openpilot/`, see `THIRD_PARTY.md`) on the front camera at
+  20 Hz through `ort` (CPU, 10.5 ms a step; 5 min drive in 64 s) into
+  `stages/lanes/lanes.jsonl`. Code in `crates/perceive`, record types in
+  `crates/core/src/lanes.rs`, front calibration shared in
+  `crates/core/src/camera.rs`. Numbers in `crates/perceive/REPORT.md`.
+- Both public drives processed: lanes 3.1 m wide (median), ego lines found
+  84 % (day) and 92 % (night) of steps; the lead car matches a queue at a
+  light.
+- Viewer (`apps/viewer/src/lanes.rs`): model lane lines (white), road edges
+  (red), and a dark stand-in car for the lead, averaged over ±0.15 s; the
+  fixed paint hides when they are on. `L` toggles.
+
+## Look pass (branch `feat/viewer-look`, 2026-12-09)
 
 - Look pass and camera on the road work:
   - Procedural saloon (`apps/viewer/src/car.rs`).
@@ -68,7 +83,9 @@ Updated: 2026-12-08
   - The ego car is still the procedural one; a glTF car waits on the
     user's choice of model.
 - Known issues:
-  - Verges and cars ahead smear into the road texture (needs M3 masks).
+  - Verges and cars ahead smear into the road texture (needs M3b masks).
+  - The fake asphalt (three lanes around the path) does not follow the
+    model's road edges yet.
   - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,
     1.42 m).
   - Grid tiles take 1 to 3 s to show their first frame (six decoders
@@ -81,15 +98,17 @@ Updated: 2026-12-08
 
 ## Next step
 
-1. User: try the viewer, say what to change in look or controls.
-2. Agent: merge both branches to `main` when the user agrees.
-3. Agent: make the scene look real, in the order set out in
-   `docs/research/02-scene-layers.md`. First the look pass (renderer, glTF
-   car, paint, overlay), then the front camera projected onto the road, then
-   the openpilot model for lanes and lead cars (M3a), then RF-DETR for all
-   cars (M3b). The user picks the car model and approves model downloads.
+1. User: try `L` in the viewer (lanes come with the drive folders), say
+   what to change.
+2. Agent, next: M3b, RF-DETR (Apache-2.0) on all six cameras for every car
+   around, placed on the ground plane, then tracked (M4). Needs the user's
+   OK for the RF-DETR weights download. Also: asphalt between the model's
+   road edges.
+3. Agent: merge `feat/ingest-sei-telemetry`, `feat/viewer-replay`,
+   `feat/viewer-look` and this branch to `main` when the user agrees.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
-   off the USB drive into `data/raw/`, to confirm SEI on your own car.
+   off the USB drive into `data/raw/`, to confirm SEI and the lanes on your
+   own car.
 
 ## Blockers
 

@@ -521,9 +521,15 @@ fn path_ahead(
     }
 }
 
-fn lane_paint(show: Res<ShowPaint>, mut paint: Single<&mut Visibility, With<LanePaint>>) {
-    if show.is_changed() {
-        **paint = if show.0 {
+/// Drawn paint shows only when neither the camera ground nor the model's
+/// lanes are on.
+fn lane_paint(
+    show: Res<ShowPaint>,
+    lanes: Res<crate::lanes::ModelLanes>,
+    mut paint: Single<&mut Visibility, With<LanePaint>>,
+) {
+    if show.is_changed() || lanes.is_changed() {
+        **paint = if show.0 && !lanes.on {
             Visibility::Inherited
         } else {
             Visibility::Hidden

@@ -8,5 +8,6 @@ publish.workspace = true
 [dependencies]
 tdash-core.workspace = true
 tdash-ingest.workspace = true
+tdash-perceive.workspace = true
 anyhow.workspace = true
 clap.workspace = true

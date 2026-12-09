@@ -47,8 +47,9 @@ time diagnostics when it matters).
   every second and looks jumpy. 3D and overlay are unaffected.
 - The default font lacks arrows, middots and the degree sign; the overlay
   uses plain ASCII.
-- Lanes are drawn at a fixed 3.7 m around the path, not detected. Real lanes,
-  other cars and the road shape come with M3.
+- Without a `lanes` stage, lanes are drawn at a fixed 3.7 m around the path.
+  With one (`tdash lanes`), the model's lane lines, road edges and the car
+  ahead are drawn instead (`L` toggles; `crates/perceive/REPORT.md`).
 - Only cameras on disk play; for the dataset drive only `front` is
   downloaded (`videos/clip_NN/front.mp4`), other cameras say "video not on
   disk".

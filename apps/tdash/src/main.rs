@@ -34,6 +34,19 @@ enum Command {
     },
     /// Check one MP4: frame count and whether it carries SEI telemetry
     Probe { clip: PathBuf },
+    /// Find lane lines, road edges and the car ahead in the front camera
+    /// (openpilot's driving model), into `stages/lanes/`
+    Lanes {
+        drive: PathBuf,
+        #[arg(long, default_value = "data/models/openpilot/driving_supercombo.onnx")]
+        model: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// How many seconds to process (default: to the end)
+        #[arg(long)]
+        secs: Option<f64>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -41,6 +54,17 @@ fn main() -> Result<()> {
         Command::Ingest { folder, out } => run_ingest(&folder, &out),
         Command::Info { drive, track } => run_info(&drive, track),
         Command::Probe { clip } => run_probe(&clip),
+        Command::Lanes {
+            drive,
+            model,
+            from,
+            secs,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let opts = tdash_perceive::lanes::Options { model, from, secs };
+            tdash_perceive::lanes::run(&drive, &d, &opts)?;
+            Ok(())
+        }
     }
 }
 

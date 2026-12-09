@@ -18,7 +18,7 @@ crates/
              Telemetry, Track, Scene. Everything else depends on this.
   ingest/    scan a TeslaCam folder, group clips by timestamp, parse the SEI
              telemetry from the H.264 stream, decode frames (ffmpeg subprocess)
-  perceive/  (M3) detection, lanes, depth through ONNX Runtime (`ort`, CoreML)
+  perceive/  (M3) detection, lanes, depth through ONNX Runtime (`ort`)
   scene/     (M3-M4) ego trajectory, object tracks, road and lanes in world space
   splat/     (M5) Gaussian splats trained with Brush (Rust, wgpu)
   enhance/   (M6) one-step image-to-image polish of rendered frames
@@ -84,8 +84,10 @@ The viewer composes layers; each milestone adds one.
 - [x] **M2 Replay**: Bevy viewer moves an ego car model along the real path
       on a flat ground, with synced camera views and a speed and steering
       overlay.
-- [ ] **M3 Perceive**: cars and lanes detected per camera (ONNX), placed in
-      3D on a ground-plane assumption with approximate calibration.
+- [~] **M3 Perceive**: cars and lanes detected per camera (ONNX), placed in
+      3D on a ground-plane assumption with approximate calibration. M3a done:
+      lanes, edges and lead car from openpilot (`tdash lanes`); M3b (RF-DETR,
+      all cars) next.
 - [ ] **M4 Track**: stable object tracks and smooth stand-in models.
 - [ ] **M5 World**: road texture and/or Brush splats of the surroundings.
 - [ ] **M6 Enhance**: one-step diffusion polish of rendered frames.
