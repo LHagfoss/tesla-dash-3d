@@ -90,3 +90,26 @@ Also scanned (2026-12-08), about 230 dashcam repos for clips named with
 2025/2026 timestamps: only stub fixtures of 2 to 4 KB
 (`aditano/tesla-dashcam-splat-mac`, `kandotrun/teslacam-viewer`).
 
+## Better footage? (searched 2026-12-09)
+
+No second public Tesla drive with six cameras and telemetry turned up
+(Hugging Face, web, `open-tesla-reality-view`, `teslavisionfake`,
+`Cammetry`). Any Tesla drive lacks camera calibration, so ours has to be
+solved from the images whichever one we use.
+
+- `cfahlgren1/tesla-fsd-street-splat` (CC BY 4.0): the author's Brush splat
+  of seconds 1-15 of the drive we already use. Cameras calibrated from
+  static image features plus telemetry, 385 views from five cameras,
+  2.67 M splats. Sharp from the windshield; from above, doubled paint and
+  soft foliage (their own words). So the footage is good enough to the
+  driver's eye, and our calibration is the first thing to fix. The base
+  scene `tesla-fsd-intersection-splat` is private.
+- PandaSet (`georghess/pandaset` mirror, CC BY 4.0): not a Tesla. Six
+  cameras at 10 Hz with intrinsics and per-frame poses, GPS, LiDAR, 3D
+  boxes; 103 scenes of 8 s, 432 MB each (cameras 101 MB). The 44.5 GB zip
+  answers range requests, so one scene can be fetched alone. Use: a
+  reference with known poses, to tell pose errors from pipeline errors,
+  and labelled cars to score tracking against.
+- NVIDIA PhysicalAI-Autonomous-Vehicles: seven cameras, LiDAR, 20 s clips,
+  day and night; but gated, internal AV development only, no derivative
+  works, 12 months. Skipped.
