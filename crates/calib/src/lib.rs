@@ -291,7 +291,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             windows.push((a, from + secs - a));
         }
     }
-    let world = World::new(track, &windows);
+    // The car's motion runs on over the gap between clips.
+    let world = World::new(track, &opts.windows);
 
     // Follow points, one thread per camera.
     let mut trails: Vec<Trail> = Vec::new();
