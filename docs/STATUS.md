@@ -45,9 +45,12 @@ Updated: 2026-12-09
   tracking across cameras with backward smoothing. Cars born within 15 m
   of us 190 to 22, jitter 6.5 to 0.6 m/s², heading jumps 273 to 0.
   `--retrack` redoes calibration and tracking in about a second.
-- Viewer: lane lines and road edges (`L`), per-track sized stand-ins for cars,
-  trucks and people (`O`) that ease in/out over 0.4 s at track ends and gaps.
-  Numbers: `crates/perceive/REPORT.md`; models: `THIRD_PARTY.md`.
+- Viewer: lane lines and road edges (`L`), per-track sized stand-ins for
+  cars, trucks and people (`O`) that ease in/out over 0.4 s, and road
+  surface built from the model's edges plus the opposite carriageway from
+  oncoming tracks (`apps/viewer/src/road.rs`). Numbers:
+  `crates/perceive/REPORT.md`, `apps/viewer/REPORT.md`; models:
+  `THIRD_PARTY.md`.
 - Only the day drive has objects; the night drive is HW3 (no rig yet).
 
 ## Look pass (branch `feat/viewer-look`, 2026-12-09)
@@ -88,8 +91,6 @@ Updated: 2026-12-09
     user's choice of model.
 - Known issues:
   - Verges and cars ahead smear into the road texture (needs M3b masks).
-  - The fake asphalt (three lanes around the path) does not follow the
-    model's road edges yet.
   - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,
     1.42 m).
   - Grid tiles take 1 to 3 s to show their first frame (six decoders

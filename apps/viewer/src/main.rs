@@ -13,6 +13,7 @@ mod hud;
 mod lanes;
 mod objects;
 mod prefs;
+mod road;
 mod scene;
 mod video;
 
@@ -177,6 +178,7 @@ fn main() -> Result<()> {
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
+            road::RoadPlugin::new(args.drive.clone()),
             camera::CameraPlugin,
             glass::GlassPlugin,
             groundcam::GroundCamPlugin,

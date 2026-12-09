@@ -53,6 +53,16 @@ time diagnostics when it matters).
 - With an `objects` stage, tracked cars, trucks, buses and people are drawn
   as dark stand-ins from fixed pools (48 saloons, 12 blocks, 16 capsules;
   `O` toggles); the openpilot lead stand-in then hides.
+- Road surface (`apps/viewer/src/road.rs`): built once at startup instead of
+  the fixed 11.1 m ribbon. Our carriageway follows the smoothed openpilot road
+  edges (falling back to the default three-lane width where the model is
+  missing or uncertain), and the opposite carriageway (7.4 m wide, with a
+  darker median strip between carriageways) is estimated from oncoming vehicle
+  tracks (heading within 25 deg of reversed, speed > 3 m/s, per-stretch median
+  smoothed along the path, leaving gaps > 250 m empty). On `cfahlgren1`:
+  median road width 10.08 m (94% of the path backed by confident model edges),
+  far carriageway present on 91% of the drive at a 15.3 m median lateral
+  offset, with a 6.8 m median strip between carriageways.
 - Only cameras on disk play; for the dataset drive only `front` is
   downloaded (`videos/clip_NN/front.mp4`), other cameras say "video not on
   disk".

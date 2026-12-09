@@ -66,8 +66,14 @@ impl ModelLanes {
         !self.frames.is_empty()
     }
 
+    #[cfg(test)]
+    pub fn from_frames(frames: Vec<LaneFrame>) -> ModelLanes {
+        let on = !frames.is_empty();
+        ModelLanes { frames, on }
+    }
+
     /// Steps within the window around `t`, with triangular weights.
-    fn around(&self, t: f64) -> Vec<(&LaneFrame, f32)> {
+    pub fn around(&self, t: f64) -> Vec<(&LaneFrame, f32)> {
         let lo = self.frames.partition_point(|f| f.t_s < t - SMOOTH_S);
         let hi = self.frames.partition_point(|f| f.t_s <= t + SMOOTH_S);
         let mut out: Vec<_> = self.frames[lo..hi]
@@ -84,6 +90,26 @@ impl ModelLanes {
             }
         }
         out
+    }
+
+    /// Smoothed near-car road edges at `t`: `([left_y, right_y], [left_std, right_std])`
+    /// in the model's camera frame (y positive to the right).
+    pub fn road_edges_at(&self, t: f64) -> Option<([f32; 2], [f32; 2])> {
+        let win = self.around(t);
+        if win.is_empty() {
+            return None;
+        }
+        let edge = |e: usize| {
+            mean(&win, |f| {
+                f.edges
+                    .get(e)
+                    .and_then(|v| v.first())
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+        };
+        let std = |e: usize| mean(&win, |f| f.edge_stds.get(e).copied().unwrap_or(10.0));
+        Some(([edge(0), edge(1)], [std(0), std(1)]))
     }
 }
 
