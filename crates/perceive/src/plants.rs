@@ -1,0 +1,503 @@
+//! The `plants` stage: trees and bushes along the road, placed in the world
+//! so the viewer can stand a tree or a bush where each one grows.
+//!
+//! - The pillar cameras (they look sideways, at the verges) and the front
+//!   camera, once a second, through Depth Anything V2 Small (Apache-2.0,
+//!   ONNX): relative inverse depth per pixel.
+//! - Each frame's depth is put in metres by the road: pixels whose ray meets
+//!   the flat road 3-20 m away give their true distance, and a line through
+//!   (model output, 1 / distance) fitted to them scales the rest.
+//! - Green pixels that then stand more than 0.6 m above the road, 3-40 m
+//!   from the car and outside every road user's box, vote into a 1 m world
+//!   grid: how often seen, how tall, what colour.
+//! - Cells seen often enough become plants, tallest first, each taking the
+//!   cells within its crown: over 3 m a tree, under it a bush.
+//!
+//! Output: `stages/plants/plants.json`, world metres as `track::Pose`.
+
+use crate::objects::RIG_FILE;
+use crate::rig::Fitted;
+use anyhow::{Context, Result, bail};
+use ort::session::Session;
+use ort::value::TensorRef;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
+use tdash_core::track::Track;
+use tdash_core::{Camera, Drive};
+
+pub const STAGE_DIR: &str = "stages/plants";
+pub const PLANTS_FILE: &str = "plants.json";
+
+/// Model input: the image scaled to this, both multiples of 14.
+const IN_W: usize = 518;
+const IN_H: usize = 336;
+const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const STD: [f32; 3] = [0.229, 0.224, 0.225];
+/// Frames a second per camera.
+const RATE_HZ: f64 = 1.0;
+/// Road pixels used to scale the depth, metres from the camera.
+const SCALE_NEAR_M: f32 = 3.0;
+const SCALE_FAR_M: f32 = 20.0;
+const SCALE_MIN_PIXELS: usize = 300;
+/// A plant pixel: this far from the car, metres, and standing this high.
+const NEAR_M: f32 = 3.0;
+const FAR_M: f32 = 40.0;
+const MIN_HEIGHT_M: f32 = 0.6;
+/// Pixels sampled every this many pixels of the model's grid.
+const STEP: usize = 2;
+/// World grid cell, metres, and the votes a cell needs (from at least two
+/// frames, as one frame's votes are capped).
+const CELL_M: f64 = 1.0;
+const MIN_VOTES: f32 = 6.0;
+const MAX_VOTES_PER_FRAME: f32 = 4.0;
+/// Trees are taller than this; crowns are this share of the height wide,
+/// within limits, metres.
+const TREE_M: f32 = 3.0;
+const CROWN_SHARE: f32 = 0.35;
+const CROWN_MIN_M: f32 = 0.8;
+const CROWN_MAX_M: f32 = 4.5;
+/// Heights are capped here, metres (far depth is least sure).
+const MAX_HEIGHT_M: f32 = 25.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Tree,
+    Bush,
+}
+
+/// One tree or bush.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Plant {
+    pub kind: Kind,
+    pub east: f64,
+    pub north: f64,
+    /// Top above the road, metres.
+    pub height: f32,
+    /// Crown radius, metres.
+    pub radius: f32,
+    /// Mean colour of its pixels, sRGB.
+    pub colour: [u8; 3],
+}
+
+pub struct Options {
+    pub model: PathBuf,
+    pub from: f64,
+    pub secs: Option<f64>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Cell {
+    votes: f32,
+    /// Heights seen, for a high quantile: kept as the sum of the top few.
+    top: [f32; 4],
+    colour: [f32; 3],
+    n: f32,
+}
+
+impl Cell {
+    fn add(&mut self, h: f32, c: [f32; 3], w: f32) {
+        self.votes += w;
+        // Keep the four tallest; the plant's height is their median, so
+        // one wild depth does not make a 25 m tree.
+        if let Some(min) = self
+            .top
+            .iter_mut()
+            .min_by(|a, b| a.total_cmp(b))
+            .filter(|m| h > **m)
+        {
+            *min = h;
+        }
+        for k in 0..3 {
+            self.colour[k] += c[k];
+        }
+        self.n += 1.0;
+    }
+
+    fn height(&self) -> f32 {
+        let mut t = self.top;
+        t.sort_by(f32::total_cmp);
+        (t[1] + t[2]) / 2.0
+    }
+}
+
+/// Finds the plants and writes them; returns how many.
+pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Result<usize> {
+    let rig_path = drive_dir.join(OBJECTS_DIR).join(RIG_FILE);
+    let rig: Vec<Fitted> = serde_json::from_slice(
+        &fs::read(&rig_path)
+            .with_context(|| format!("{} (run `tdash objects` first)", rig_path.display()))?,
+    )?;
+    let mut dets: Vec<Placed> =
+        fs::read_to_string(drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+    dets.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
+    let cams: Vec<&Fitted> = rig
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.camera,
+                Camera::Front | Camera::LeftPillar | Camera::RightPillar
+            )
+        })
+        .collect();
+    if cams.is_empty() {
+        bail!("no front or pillar camera in the rig");
+    }
+    let mut session = load(&opts.model)?;
+    let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
+    let started = Instant::now();
+    let mut grid: HashMap<(i64, i64), Cell> = HashMap::new();
+    let (mut frames, mut scaled) = (0usize, 0usize);
+    let mut rgb = vec![0u8; IN_W * IN_H * 3];
+    let mut input = vec![0f32; 3 * IN_W * IN_H];
+
+    for (si, set) in drive.clips.iter().enumerate() {
+        let next = drive
+            .clips
+            .get(si + 1)
+            .map_or(f64::INFINITY, |s| s.offset_s);
+        if next <= opts.from || set.offset_s >= end {
+            continue;
+        }
+        for cam in &cams {
+            let Some(file) = set.files.iter().find(|f| f.camera == cam.camera) else {
+                continue;
+            };
+            let start = set.file_start_s(file);
+            let local = (opts.from - start).max(0.0);
+            let mut child = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-hwaccel", "videotoolbox", "-ss"])
+                .arg(format!("{local:.3}"))
+                .arg("-i")
+                .arg(&file.path)
+                .arg("-vf")
+                .arg(format!("fps={RATE_HZ},scale={IN_W}:{IN_H}:flags=bicubic"))
+                .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("running ffmpeg")?;
+            let mut out = BufReader::new(child.stdout.take().expect("piped"));
+            let mut k = 0usize;
+            while out.read_exact(&mut rgb).is_ok() {
+                let t = start + local + k as f64 / RATE_HZ;
+                k += 1;
+                if t >= end || t >= next {
+                    break;
+                }
+                for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                    for c in 0..3 {
+                        input[c * IN_W * IN_H + i] = (f32::from(px[c]) / 255.0 - MEAN[c]) / STD[c];
+                    }
+                }
+                let outputs = session.run(ort::inputs![
+                    "pixel_values" => TensorRef::from_array_view(([1usize, 3, IN_H, IN_W], &input[..]))?,
+                ])?;
+                let (shape, depth) = outputs[0].try_extract_tensor::<f32>()?;
+                let (dh, dw) = (
+                    shape[shape.len() - 2] as usize,
+                    shape[shape.len() - 1] as usize,
+                );
+                frames += 1;
+                let boxes = boxes_at(&dets, cam, t);
+                if vote(cam, &rgb, depth, (dw, dh), &boxes, &track.at(t), &mut grid) {
+                    scaled += 1;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        eprintln!(
+            "plants: to {:.0} s, {frames} frames ({scaled} scaled by the road), {} cells, {:.0} s",
+            next.min(end),
+            grid.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    let plants = pick(&grid);
+    let dir = drive_dir.join(STAGE_DIR);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(PLANTS_FILE), serde_json::to_vec_pretty(&plants)?)?;
+    let trees = plants.iter().filter(|p| p.kind == Kind::Tree).count();
+    eprintln!(
+        "plants: {trees} trees and {} bushes from {frames} frames in {:.0} s, into {}",
+        plants.len() - trees,
+        started.elapsed().as_secs_f64(),
+        dir.display()
+    );
+    Ok(plants.len())
+}
+
+fn load(path: &Path) -> Result<Session> {
+    let env = ort::init()
+        .with_name("tdash")
+        .build()
+        .context("starting ONNX Runtime")?;
+    Session::builder(&env)?
+        .with_intra_threads(6)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .commit_from_file(path)
+        .with_context(|| format!("loading {}", path.display()))
+}
+
+/// Road-user boxes in this camera at `t`, in model-grid fractions.
+fn boxes_at(dets: &[Placed], cam: &Fitted, t: f64) -> Vec<[f32; 4]> {
+    let lo = dets.partition_point(|d| d.t_s < t - 0.11);
+    dets[lo..]
+        .iter()
+        .take_while(|d| d.t_s <= t + 0.11)
+        .filter(|d| d.camera == cam.camera && !d.class.is_prop())
+        .map(|d| {
+            let [x0, y0, x1, y1] = d.bbox;
+            let (gw, gh) = ((x1 - x0) * 0.1, (y1 - y0) * 0.1);
+            [
+                (x0 - gw) / cam.width,
+                (y0 - gh) / cam.height,
+                (x1 + gw) / cam.width,
+                (y1 + gh) / cam.height,
+            ]
+        })
+        .collect()
+}
+
+/// Whether a pixel looks like leaves or grass: green over red and blue.
+fn green(c: [f32; 3]) -> bool {
+    let [r, g, b] = c;
+    g > r * 1.03 && g > b * 1.08 && g - b > 8.0
+}
+
+/// Scales one frame's depth by the road and votes its plant pixels into
+/// the grid. False when too little road was seen to scale it.
+fn vote(
+    cam: &Fitted,
+    rgb: &[u8],
+    depth: &[f32],
+    (dw, dh): (usize, usize),
+    boxes: &[[f32; 4]],
+    pose: &tdash_core::track::Pose,
+    grid: &mut HashMap<(i64, i64), Cell>,
+) -> bool {
+    let mount = cam.mount();
+    let (w, h) = (dw as f32, dh as f32);
+    let focal = cam.focal * w / cam.width;
+    let colour = |u: usize, v: usize| {
+        // The depth grid and the image share their size here (both are the
+        // model input); map defensively all the same.
+        let x = (u * IN_W / dw).min(IN_W - 1);
+        let y = (v * IN_H / dh).min(IN_H - 1);
+        let i = (y * IN_W + x) * 3;
+        [
+            f32::from(rgb[i]),
+            f32::from(rgb[i + 1]),
+            f32::from(rgb[i + 2]),
+        ]
+    };
+    let boxed = |u: usize, v: usize| {
+        let (x, y) = (u as f32 / w, v as f32 / h);
+        boxes
+            .iter()
+            .any(|b| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3])
+    };
+    let hood = if cam.camera == Camera::Front {
+        0.9
+    } else {
+        1.0
+    };
+
+    // Road pixels: (model output, 1 / true distance).
+    let mut fit = [0.0f64; 5];
+    let mut n = 0usize;
+    for v in (0..dh).step_by(STEP) {
+        if (v as f32) > hood * h {
+            break;
+        }
+        for u in (0..dw).step_by(STEP) {
+            let Some(g) = mount.ground(u as f32, v as f32, w, h, focal) else {
+                continue;
+            };
+            let d =
+                ((g.x - mount.pos.x).powi(2) + (g.y - mount.pos.y).powi(2) + mount.pos.z.powi(2))
+                    .sqrt();
+            if !(SCALE_NEAR_M..=SCALE_FAR_M).contains(&d) || boxed(u, v) {
+                continue;
+            }
+            let c = colour(u, v);
+            // Grass and asphalt alike; skip only what is plainly not road
+            // (bright sky-like greys come from kerbs and cars).
+            if c.iter().sum::<f32>() > 660.0 {
+                continue;
+            }
+            let (x, y) = (f64::from(depth[v * dw + u]), 1.0 / f64::from(d));
+            fit[0] += x;
+            fit[1] += y;
+            fit[2] += x * x;
+            fit[3] += x * y;
+            fit[4] += 1.0;
+            n += 1;
+        }
+    }
+    if n < SCALE_MIN_PIXELS {
+        return false;
+    }
+    let (mx, my) = (fit[0] / fit[4], fit[1] / fit[4]);
+    let var = fit[2] / fit[4] - mx * mx;
+    if var <= 1e-9 {
+        return false;
+    }
+    let s = (fit[3] / fit[4] - mx * my) / var;
+    let t0 = my - s * mx;
+    if s <= 0.0 {
+        return false;
+    }
+
+    let (sh, ch) = pose.heading.sin_cos();
+    let mut frame_votes: HashMap<(i64, i64), f32> = HashMap::new();
+    for v in (0..dh).step_by(STEP) {
+        if (v as f32) > hood * h {
+            break;
+        }
+        for u in (0..dw).step_by(STEP) {
+            let c = colour(u, v);
+            if !green(c) || boxed(u, v) {
+                continue;
+            }
+            let inv = s * f64::from(depth[v * dw + u]) + t0;
+            if inv <= 1.0 / f64::from(FAR_M) * 0.5 {
+                continue;
+            }
+            let dist = (1.0 / inv) as f32;
+            let ray = mount.ray(u as f32, v as f32, w, h, focal);
+            let p = mount.pos + ray * dist;
+            let flat = p.x.hypot(p.y);
+            if p.z < MIN_HEIGHT_M || !(NEAR_M..=FAR_M).contains(&flat) {
+                continue;
+            }
+            let (x, y) = (f64::from(p.x), f64::from(p.y));
+            let east = pose.east + x * sh - y * ch;
+            let north = pose.north + x * ch + y * sh;
+            let key = (
+                (east / CELL_M).floor() as i64,
+                (north / CELL_M).floor() as i64,
+            );
+            // Each frame gives a cell at most a few votes, so one close
+            // bush filling the view is not "seen often".
+            let fv = frame_votes.entry(key).or_insert(0.0);
+            if *fv >= MAX_VOTES_PER_FRAME {
+                continue;
+            }
+            *fv += 1.0;
+            grid.entry(key)
+                .or_default()
+                .add(p.z.min(MAX_HEIGHT_M), c, 1.0);
+        }
+    }
+    true
+}
+
+/// Plants from the grid: tallest well-seen cell first, each claiming the
+/// cells under its crown.
+fn pick(grid: &HashMap<(i64, i64), Cell>) -> Vec<Plant> {
+    let mut cells: Vec<((i64, i64), Cell)> = grid
+        .iter()
+        .filter(|(_, c)| c.votes >= MIN_VOTES)
+        .map(|(k, c)| (*k, *c))
+        .collect();
+    cells.sort_by(|a, b| b.1.height().total_cmp(&a.1.height()).then(a.0.cmp(&b.0)));
+    let mut taken: HashMap<(i64, i64), ()> = HashMap::new();
+    let mut out = Vec::new();
+    for (key, cell) in &cells {
+        if taken.contains_key(key) {
+            continue;
+        }
+        let height = cell.height();
+        let radius = (height * CROWN_SHARE).clamp(CROWN_MIN_M, CROWN_MAX_M);
+        let r = (radius / CELL_M as f32).ceil() as i64;
+        // Colour and position from the cells under the crown.
+        let (mut e, mut n, mut wsum) = (0.0f64, 0.0f64, 0.0f64);
+        let mut col = [0.0f32; 3];
+        let mut cn = 0.0f32;
+        for di in -r..=r {
+            for dj in -r..=r {
+                let k = (key.0 + di, key.1 + dj);
+                if (di * di + dj * dj) as f32 > (radius / CELL_M as f32).powi(2) + 0.5 {
+                    continue;
+                }
+                let Some(c) = grid.get(&k) else { continue };
+                if c.votes < MIN_VOTES || taken.contains_key(&k) {
+                    continue;
+                }
+                taken.insert(k, ());
+                let wgt = f64::from(c.votes);
+                e += (k.0 as f64 + 0.5) * CELL_M * wgt;
+                n += (k.1 as f64 + 0.5) * CELL_M * wgt;
+                wsum += wgt;
+                for ch in 0..3 {
+                    col[ch] += c.colour[ch];
+                }
+                cn += c.n;
+            }
+        }
+        if wsum <= 0.0 {
+            continue;
+        }
+        out.push(Plant {
+            kind: if height > TREE_M {
+                Kind::Tree
+            } else {
+                Kind::Bush
+            },
+            east: e / wsum,
+            north: n / wsum,
+            height,
+            radius,
+            colour: col.map(|v| (v / cn.max(1.0)).round().clamp(0.0, 255.0) as u8),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tall_cell_claims_its_crown() {
+        let mut grid = HashMap::new();
+        for i in 0..5 {
+            let mut c = Cell::default();
+            for _ in 0..8 {
+                c.add(if i == 2 { 8.0 } else { 5.0 }, [40.0, 90.0, 30.0], 1.0);
+            }
+            grid.insert((i, 0), c);
+        }
+        // A lone low bush far off.
+        let mut b = Cell::default();
+        for _ in 0..8 {
+            b.add(1.2, [60.0, 100.0, 40.0], 1.0);
+        }
+        grid.insert((30, 0), b);
+        let plants = pick(&grid);
+        assert_eq!(plants.len(), 2, "{plants:?}");
+        assert_eq!(plants[0].kind, Kind::Tree);
+        assert!((plants[0].east - 2.5).abs() < 0.6, "{plants:?}");
+        assert_eq!(plants[1].kind, Kind::Bush);
+    }
+
+    #[test]
+    fn green_is_leaves_not_asphalt() {
+        assert!(green([40.0, 90.0, 30.0]));
+        assert!(!green([100.0, 100.0, 100.0]));
+        assert!(!green([120.0, 110.0, 90.0]));
+    }
+}

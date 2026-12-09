@@ -69,6 +69,19 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
+    /// Find trees and bushes along the road (Depth Anything V2 Small on the
+    /// front and pillar cameras), into `stages/plants/`
+    Plants {
+        drive: PathBuf,
+        #[arg(long, default_value = "data/models/depth/depth_anything_v2_small.onnx")]
+        model: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// How many seconds to process (default: to the end)
+        #[arg(long)]
+        secs: Option<f64>,
+    },
     /// Write a short window of every camera as a Brush training set
     /// (nerfstudio format: frames, poses, masks, starting points), into
     /// `stages/splat/w<from>-<secs>/`
@@ -149,6 +162,19 @@ fn main() -> Result<()> {
             } else {
                 tdash_perceive::objects::run(&drive, &d, &track, &opts)?;
             }
+            Ok(())
+        }
+        Command::Plants {
+            drive,
+            model,
+            from,
+            secs,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_perceive::plants::Options { model, from, secs };
+            tdash_perceive::plants::run(&drive, &d, &track, &opts)?;
             Ok(())
         }
         Command::SplatPrep {

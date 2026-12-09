@@ -113,27 +113,62 @@ Updated: 2026-12-09
 
 ## Tracking v3 (branch `fix/perceive-tracking-v3`, on `feat/scene-props-splats`)
 
-- After "cars fly through, spawn and vanish": per-camera yaw fit,
-  road-aligned motion model, stitching of split tracks, diagonal
-  sweepers dropped, cars pulled into 3.7 m lanes, stand-ins drive in and
-  out. Sideways speed p90 6.0 to 2.4 m/s, tracks 630 to 489. Numbers in
-  `crates/perceive/REPORT.md`; `tdash objects <drive> --retrack` applies
-  it (seconds).
-- The road texture is still the front camera only; the splat (all six
-  cameras) covers 150-180 s and leaves the ground out.
+- Per-camera yaw fit, road-aligned motion model, stitching of split
+  tracks, diagonal sweepers dropped, cars pulled into 3.7 m lanes.
+  Sideways speed p90 6.0 to 2.4 m/s, tracks 630 to 489
+  (`crates/perceive/REPORT.md`; `tdash objects <drive> --retrack`).
+
+## Graphics pass (2026-12-09), stacked on tracking v3
+
+User asked for: all cameras on the road, better splats, trees and bushes
+as objects, and a diffusion polish (GO given for all, Difix download
+included).
+
+- `feat/ground-atlas` (108fa22, pushed): `tdash ground <drive>` lays all
+  six cameras onto a 5 cm photo atlas (whole drive 58 s, 580 tiles,
+  111 MB, `stages/ground/`); viewer streams it (`atlas.rs`), `G` cycles
+  atlas / live front video / painted road. Numbers in
+  `crates/splat/REPORT.md`.
+- `feat/splat-whole-drive` (on the atlas branch, pushed): viewer loads
+  splat windows within 150 m of the car on a worker thread and drops them
+  past 230 m (`splats.rs`); `scripts/splat-drive.sh <drive>` trains every
+  30 s window (prep 5 fps 1448 px, Brush 20k steps mip, clean, delete
+  frames). Experiment running: `w150-30` at 1448 px, 5 fps, 30k steps
+  (10k took 9 min); the old 960 px splat is kept in
+  `stages/splat-old/w150-30-v1` for comparison. Next: clean
+  `export_30000.ply` (`tdash splat-clean`), compare shots, then start
+  `scripts/splat-drive.sh` for the whole drive (about 10 windows, hours;
+  announce it).
+- `feat/perceive-plants` (on the splat branch): `tdash plants <drive>`:
+  Depth Anything V2 Small (Apache-2.0, `data/models/depth/`) on front and
+  pillar cameras at 1 Hz, depth scaled by the flat road, green pixels
+  standing over 0.6 m vote into a 1 m grid, tallest cells become trees
+  (over 3 m) or bushes. 20 s test: 197 trees, 64 bushes, placed on the
+  tree lines 10-25 m out, heights 4-14 m. Viewer draws a trunk and crown
+  or a mound per plant (`plants.rs`), `T` toggles. 1.3 s a frame on the
+  CPU (while Brush trained): try CoreML, then run the whole drive.
+- Diffusion (M6), not started in code: Difix (`nvidia/difix`, SD-Turbo
+  UNet + VAE with skip convs and LoRA; NVIDIA licence, research and
+  evaluation only) downloading to `data/models/difix/` (5.2 GB). Plan: new
+  crate `crates/enhance` (scaffolded, untracked, workspace member added
+  locally) on candle 0.11.1 with Metal: CLIP v2_1 text for the prompt
+  "remove degradation", VAE encode (mean) keeping the four down-block
+  inputs, UNet at t = 199, x0 = (z - sqrt(1 - a) e) / sqrt(a) (scaled
+  linear betas 0.00085-0.012), VAE decode adding skip_conv_1..4 of the
+  reversed skips, LoRA merged as W + B A * (8 / 4). Input 576x1024 in
+  [-1, 1]. Then `tdash enhance` on viewer frames, side by side, timing
+  and flicker measured. Its own branch `feat/enhance-difix`.
 
 ## Next step
 
-1. User: look at the day drive again (traffic at 150-180 s and 280-300 s,
-   lights at 60-85 s, splat at 150-180 s, `S`), say what still looks
-   wrong; pick the next graphics step (all cameras on the road, whole-drive
-   splats, diffusion).
-2. Agent: more splat windows (or one longer one), read the light colours,
-   a glTF ego car once the user's friend sends models.
-3. Agent: merge `feat/ingest-sei-telemetry`, `feat/viewer-replay`,
-   `feat/viewer-look`, `feat/perceive-openpilot-lanes`,
-   `feat/scene-props-splats` and `fix/perceive-tracking-v3` to `main` when
-   the user agrees.
+1. Agent: finish the three items above in order (splat compare and
+   whole-drive run, plants whole drive and commit numbers, Difix port).
+2. Agent: add Depth Anything V2 Small and Difix to `THIRD_PARTY.md`.
+3. Agent: merge the stack to `main` when the user agrees:
+   `feat/ingest-sei-telemetry`, `feat/viewer-replay`, `feat/viewer-look`,
+   `feat/perceive-openpilot-lanes`, `feat/scene-props-splats`,
+   `fix/perceive-tracking-v3`, `feat/ground-atlas`,
+   `feat/splat-whole-drive`, `feat/perceive-plants`.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
    off the USB drive into `data/raw/`, to confirm SEI and the lanes on your
    own car.

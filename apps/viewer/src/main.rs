@@ -13,6 +13,7 @@ mod groundcam;
 mod hud;
 mod lanes;
 mod objects;
+mod plants;
 mod prefs;
 mod road;
 mod scene;
@@ -229,6 +230,7 @@ fn main() -> Result<()> {
         lanes::LanesPlugin,
         objects::ObjectsPlugin,
         splats::SplatsPlugin::new(&args.drive),
+        plants::PlantsPlugin::new(&args.drive),
         hud::HudPlugin,
     ))
     .add_systems(Update, (keys, advance_clock).chain())
