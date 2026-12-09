@@ -146,28 +146,6 @@ pub fn setup(
         Transform::from_xyz(center.x, -0.03, center.z),
     ));
 
-    // Asphalt: three lanes wide, plus a lighter shoulder band.
-    let asphalt = |m: &mut Assets<StandardMaterial>, c: Color| {
-        m.add(StandardMaterial {
-            base_color: c,
-            perceptual_roughness: 0.92,
-            reflectance: 0.3,
-            ..default()
-        })
-    };
-    let mut road = Strips::default();
-    road.add(&path.points, 0.0, LANE_W * 3.0 + 1.6, -0.012, None);
-    commands.spawn((
-        Mesh3d(meshes.add(road.mesh())),
-        MeshMaterial3d(asphalt(&mut materials, Color::srgb(0.42, 0.42, 0.41))),
-    ));
-    let mut road = Strips::default();
-    road.add(&path.points, 0.0, LANE_W * 3.0, -0.008, None);
-    commands.spawn((
-        Mesh3d(meshes.add(road.mesh())),
-        MeshMaterial3d(asphalt(&mut materials, Color::srgb(0.27, 0.275, 0.28))),
-    ));
-
     // Lane paint: dashed lines between the lanes, solid edge lines.
     let mut paint = Strips::default();
     for side in [-1.0, 1.0] {
