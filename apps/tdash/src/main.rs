@@ -106,6 +106,9 @@ enum Command {
         /// How many seconds to process (default: to the end)
         #[arg(long)]
         secs: Option<f64>,
+        /// Only take plants and terrain off the road in an earlier run
+        #[arg(long)]
+        tidy: bool,
     },
     /// Write a short window of every camera as a Brush training set
     /// (nerfstudio format: frames, poses, masks, starting points), into
@@ -252,10 +255,14 @@ fn main() -> Result<()> {
             model,
             from,
             secs,
+            tidy,
         } => {
             let d = ingest::read_drive(&drive)?;
             let samples = ingest::read_telemetry(&drive)?;
             let track = tdash_core::track::Track::from_samples(&samples);
+            if tidy {
+                return tdash_perceive::plants::tidy(&drive, &track);
+            }
             let opts = tdash_perceive::plants::Options { model, from, secs };
             tdash_perceive::plants::run(&drive, &d, &track, &opts)?;
             Ok(())

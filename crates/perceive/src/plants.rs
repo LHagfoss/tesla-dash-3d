@@ -34,7 +34,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
-use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
+use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::Track;
 use tdash_core::{Camera, Drive};
 
@@ -238,7 +238,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             started.elapsed().as_secs_f64()
         );
     }
-    let surround = surround_cells(&around);
+    let road = Road::new(drive_dir, track);
+    let surround = road.clear_cells(surround_cells(&around));
     let sdir = drive_dir.join(SURROUND_DIR);
     fs::create_dir_all(&sdir)?;
     fs::write(
@@ -250,7 +251,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
         surround.len(),
         sdir.display()
     );
-    let plants = pick(&grid);
+    let plants = road.clear_plants(pick(&grid));
     let dir = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&dir)?;
     fs::write(dir.join(PLANTS_FILE), serde_json::to_vec_pretty(&plants)?)?;
@@ -331,6 +332,120 @@ fn surround_cells(around: &HashMap<(i64, i64), Cell>) -> Vec<[i64; 6]> {
         .collect();
     out.sort_unstable();
     out
+}
+
+/// Our own path is kept clear this far to each side, metres.
+const CLEAR_M: f64 = 4.5;
+/// Other cars' paths: this far around each point, seen within this range
+/// of us, and driven by at least two cars (one may be misplaced).
+const CLEAR_CAR_M: f64 = 1.5;
+const CLEAR_CAR_RANGE_M: f64 = 35.0;
+
+/// Where cars drive: nothing grows there.
+struct Road(std::collections::HashSet<(i64, i64)>);
+
+impl Road {
+    fn new(drive_dir: &Path, track: &Track) -> Road {
+        let mut set = std::collections::HashSet::new();
+        let mark = |e: f64, n: f64, r: f64| {
+            let k = (r / CELL_M).ceil() as i64;
+            let (i, j) = ((e / CELL_M).floor() as i64, (n / CELL_M).floor() as i64);
+            let mut out = Vec::new();
+            for di in -k..=k {
+                for dj in -k..=k {
+                    let (ce, cn) = (
+                        ((i + di) as f64 + 0.5) * CELL_M,
+                        ((j + dj) as f64 + 0.5) * CELL_M,
+                    );
+                    if (ce - e).hypot(cn - n) <= r {
+                        out.push((i + di, j + dj));
+                    }
+                }
+            }
+            out
+        };
+        for p in track.poses.iter().step_by(4) {
+            set.extend(mark(p.east, p.north, CLEAR_M));
+        }
+        let tracks: Tracks = fs::read(drive_dir.join(OBJECTS_DIR).join(TRACKS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut by: HashMap<(i64, i64), u32> = HashMap::new();
+        for t in tracks.tracks.iter().filter(|t| t.class.family() == 2) {
+            let mut mine = std::collections::HashSet::new();
+            for p in &t.points {
+                let us = track.at(p.t_s);
+                if (p.east - us.east).hypot(p.north - us.north) < CLEAR_CAR_RANGE_M {
+                    mine.extend(mark(p.east, p.north, CLEAR_CAR_M));
+                }
+            }
+            for c in mine {
+                *by.entry(c).or_default() += 1;
+            }
+        }
+        set.extend(by.into_iter().filter(|(_, n)| *n >= 2).map(|(c, _)| c));
+        Road(set)
+    }
+
+    fn on(&self, e: f64, n: f64) -> bool {
+        self.0
+            .contains(&((e / CELL_M).floor() as i64, (n / CELL_M).floor() as i64))
+    }
+
+    /// Plants off the road, their crowns not over it.
+    fn clear_plants(&self, plants: Vec<Plant>) -> Vec<Plant> {
+        plants
+            .into_iter()
+            .filter_map(|mut p| {
+                if self.on(p.east, p.north) {
+                    return None;
+                }
+                let over = |r: f64| {
+                    (0..16).any(|k| {
+                        let (s, c) = (f64::from(k) * std::f64::consts::PI / 8.0).sin_cos();
+                        self.on(p.east + r * c, p.north + r * s)
+                    })
+                };
+                let mut r = f64::from(p.radius);
+                while r > f64::from(CROWN_MIN_M) && over(r) {
+                    r -= 0.3;
+                }
+                p.radius = r.max(f64::from(CROWN_MIN_M)) as f32;
+                Some(p)
+            })
+            .collect()
+    }
+
+    fn clear_cells(&self, cells: Vec<[i64; 6]>) -> Vec<[i64; 6]> {
+        cells
+            .into_iter()
+            .filter(|c| !self.0.contains(&(c[0], c[1])))
+            .collect()
+    }
+}
+
+/// Takes plants and terrain off the road in what an earlier run wrote.
+pub fn tidy(drive_dir: &Path, track: &Track) -> Result<()> {
+    let road = Road::new(drive_dir, track);
+    let path = drive_dir.join(STAGE_DIR).join(PLANTS_FILE);
+    let plants: Vec<Plant> = serde_json::from_slice(&fs::read(&path)?)?;
+    let before = plants.len();
+    let plants = road.clear_plants(plants);
+    fs::write(&path, serde_json::to_vec_pretty(&plants)?)?;
+    let path = drive_dir.join(SURROUND_DIR).join(SURROUND_FILE);
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let cells: Vec<[i64; 6]> = serde_json::from_value(doc["cells"].take())?;
+    let cells_before = cells.len();
+    let cells = road.clear_cells(cells);
+    eprintln!(
+        "plants: took {} of {before} plants and {} of {cells_before} terrain cells off the road",
+        before - plants.len(),
+        cells_before - cells.len()
+    );
+    doc["cells"] = serde_json::to_value(cells)?;
+    fs::write(&path, serde_json::to_vec(&doc)?)?;
+    Ok(())
 }
 
 /// Whether a pixel looks like leaves or grass: green over red and blue.
@@ -574,6 +689,34 @@ mod tests {
         assert_eq!(plants[0].kind, Kind::Tree);
         assert!((plants[0].east - 2.5).abs() < 0.6, "{plants:?}");
         assert_eq!(plants[1].kind, Kind::Bush);
+    }
+
+    #[test]
+    fn nothing_grows_on_our_path() {
+        let track = Track {
+            poses: (0..100)
+                .map(|i| tdash_core::track::Pose {
+                    t_s: f64::from(i),
+                    east: 0.0,
+                    north: f64::from(i) * 0.5,
+                    heading: 0.0,
+                })
+                .collect(),
+            gps: false,
+        };
+        let road = Road::new(Path::new("/nonexistent"), &track);
+        let plant = |east: f64| Plant {
+            kind: Kind::Tree,
+            east,
+            north: 20.0,
+            height: 8.0,
+            radius: 2.8,
+            colour: [0; 3],
+        };
+        let left = road.clear_plants(vec![plant(1.0), plant(6.0), plant(15.0)]);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left[0].radius < 2.0, "crown pulled in: {left:?}");
+        assert_eq!(left[1].radius, 2.8);
     }
 
     #[test]

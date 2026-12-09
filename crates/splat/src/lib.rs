@@ -165,6 +165,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
             .map(|(u, v)| mount.ray(u as f32, v as f32, w as f32, h as f32, focal).z)
             .collect();
         let mut names = Vec::new();
+        let mut white: Option<[f32; 3]> = None;
         let mut n = 0usize;
         // A window can span clips: read each clip's part in turn.
         for seg in &segs {
@@ -194,6 +195,25 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
                 k += 1;
                 n += 1;
                 let name = format!("{}_{n:04}", cam_name(cam.camera));
+                if opts.whole {
+                    let sky = open_sky(&rgb, &rise, w as usize);
+                    if let Some(m) = mean_of(&rgb, &sky) {
+                        // The overcast sky is grey, so what it is tinted
+                        // with is the camera's own.
+                        white = Some(white.unwrap_or_else(|| {
+                            let luma = (m[0] + 2.0 * m[1] + m[2]) / 4.0;
+                            m.map(|c| (luma / c).clamp(0.7, 1.4))
+                        }));
+                    }
+                    let gain = white.unwrap_or([1.0; 3]);
+                    for (p, &s) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(&sky) {
+                        *p = if s {
+                            SKY_PAINT
+                        } else {
+                            std::array::from_fn(|i| (f32::from(p[i]) * gain[i]).min(255.0) as u8)
+                        };
+                    }
+                }
                 let window = exact.and_then(|(_, p)| p.window(t));
                 guessed += usize::from(exact.is_some() && window.is_none());
                 for s in 0..strips {
@@ -456,8 +476,13 @@ fn cam_to_world(cam: &Fitted, pose: &Pose, origin: &Origin) -> [[f32; 4]; 4] {
 
 /// Front image rows below this share of the height show the bonnet.
 const BONNET: f64 = 0.91;
-/// How far out the sky's starting points sit, metres.
-const SKY_M: f32 = 180.0;
+/// How far out starting points high above the horizon sit (tree tops,
+/// lights), metres.
+const HIGH_M: f32 = 20.0;
+/// What the sky is painted before training. Brush is given the same colour
+/// as its background, so the sky needs no splats at all; left in, it trains
+/// into grey mist close by (nothing in it says how far away it is).
+pub const SKY_PAINT: [u8; 3] = [166, 171, 174];
 
 /// A followed point and the colours it was seen in.
 struct Dot {
@@ -525,8 +550,9 @@ fn seed(
                     let p = mount.pos + ray * SEED_FAR_M;
                     [p.x, p.y, p.z]
                 }
+                None if whole && colour == SKY_PAINT => continue,
                 None if whole => {
-                    let p = mount.pos + ray * SKY_M;
+                    let p = mount.pos + ray * HIGH_M;
                     [p.x, p.y, p.z]
                 }
                 None => continue,
@@ -599,6 +625,88 @@ fn mask_for(
         }
     }
     mask
+}
+
+/// The open sky: everything smooth and fairly bright that can be reached
+/// from the image's top or sides above the horizon. Edges stop it, so a
+/// grey pole or a white wall against a grey sky stays.
+fn open_sky(rgb: &[u8], rise: &[f32], w: usize) -> Vec<bool> {
+    let luma: Vec<f32> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| (f32::from(p[0]) + 2.0 * f32::from(p[1]) + f32::from(p[2])) / 4.0)
+        .collect();
+    let h = luma.len() / w;
+    let may = |i: usize| -> bool {
+        if rise[i] < SKY_MIN_RISE || luma[i] < 85.0 {
+            return false;
+        }
+        let p = &rgb[i * 3..i * 3 + 3];
+        // Leaves and signs are coloured; the tint makes the sky greenish.
+        let (lo, hi) = (p.iter().min().copied(), p.iter().max().copied());
+        if hi.unwrap_or(0) - lo.unwrap_or(0) > 60 {
+            return false;
+        }
+        let (x, y) = (i % w, i / w);
+        let (l, r) = (x.saturating_sub(2), (x + 2).min(w - 1));
+        let (t, b) = (y.saturating_sub(2), (y + 2).min(h - 1));
+        (luma[y * w + l] - luma[y * w + r]).abs() < 11.0
+            && (luma[t * w + x] - luma[b * w + x]).abs() < 11.0
+    };
+    let mut sky = vec![false; luma.len()];
+    let mut todo: Vec<usize> = (0..w)
+        .chain((0..h).flat_map(|y| [y * w, y * w + w - 1]))
+        .collect();
+    while let Some(i) = todo.pop() {
+        if sky[i] || !may(i) {
+            continue;
+        }
+        sky[i] = true;
+        let (x, y) = (i % w, i / w);
+        if x > 0 {
+            todo.push(i - 1);
+        }
+        if x + 1 < w {
+            todo.push(i + 1);
+        }
+        if y > 0 {
+            todo.push(i - w);
+        }
+        if y + 1 < h {
+            todo.push(i + w);
+        }
+    }
+    // The edge test stops two pixels short of everything: take those back
+    // where they are as bright as the sky beside them.
+    for _ in 0..3 {
+        let was = sky.clone();
+        for i in w..luma.len() - w {
+            if was[i] || rise[i] < SKY_MIN_RISE {
+                continue;
+            }
+            let near = [i - 1, i + 1, i - w, i + w];
+            if let Some(&j) = near.iter().find(|&&j| was[j])
+                && (luma[i] - luma[j]).abs() < 9.0
+                && luma[i] > 85.0
+            {
+                sky[i] = true;
+            }
+        }
+    }
+    sky
+}
+
+/// Mean colour of the marked pixels, if there are enough of them.
+fn mean_of(rgb: &[u8], on: &[bool]) -> Option<[f32; 3]> {
+    let (mut sum, mut n) = ([0.0f64; 3], 0usize);
+    for (p, _) in rgb.as_chunks::<3>().0.iter().zip(on).filter(|(_, o)| **o) {
+        for k in 0..3 {
+            sum[k] += f64::from(p[k]);
+        }
+        n += 1;
+    }
+    (n * 50 > on.len()).then(|| sum.map(|s| (s / n as f64) as f32))
 }
 
 /// Sky pixels: above the horizon, bright and nearly grey (overcast or
