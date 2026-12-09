@@ -3,7 +3,7 @@
 Read this first. Update it at the end of every session: keep it under a page,
 replace what is stale instead of appending a log.
 
-Updated: 2026-12-09
+Updated: 2026-12-10
 
 ## Where we are
 
@@ -118,76 +118,39 @@ Updated: 2026-12-09
   Sideways speed p90 6.0 to 2.4 m/s, tracks 630 to 489
   (`crates/perceive/REPORT.md`; `tdash objects <drive> --retrack`).
 
-## Graphics pass (2026-12-09), stacked on tracking v3
+## Calibration and whole-street splats (branch `feat/splat-calibration`, 2026-12-10)
 
-Agreed with the user: make the offline processing plus the viewer look as
-close to the in-car "generative" view as we can (a photoreal street seen
-from a virtual camera above the car, planned path on top); live input is
-later. Heavy jobs wait for the user's go and run at night:
-`scripts/night.sh data/drives/<id>` (objects, ground, plants/terrain,
-splats; resumable, log in `<drive>/night.log`). First full night run
-started 2026-12-09 17:53 on `cfahlgren1` (plants, then 9 splat windows,
-about 4-4.5 h), detached with nohup; a 20 s polished clip from 150 s
-(`scripts/polish-clip.sh`) is queued to start when it ends (output in
-`<drive>/clips/150-20/`, log `clip.out`). The clip's render step needs
-the screen awake and unlocked.
+Goal agreed with the user: offline processing plus the viewer as close to the
+in-car "generative" view as we can; live input later. This branch holds the
+whole stack (`feat/enhance-clip` plus `feat/review-tdash-pipeline-fixes`);
+nothing is merged to `main`. Runs must be quiet at night: `scripts/quiet.sh`
+(slow cores; `QUIET_DUTY=55` for GPU jobs), one heavy job at a time.
 
-Branch stack (all pushed, none merged): `feat/ground-atlas` ->
-`feat/splat-whole-drive` -> `feat/perceive-plants` -> `feat/enhance-difix`
--> `feat/scene-surroundings` -> `feat/enhance-clip` (current: capture
-waits for splats, `--smooth`, clip script).
+- `tdash calibrate` (`crates/calib/REPORT.md`): cameras, lenses and the
+  car's motion from the footage, 4-7 px down to 0.5 px. Found: the rear
+  camera is labelled 0.53 s late (fixed in ingest and in the drive's
+  `drive.json`), the car is a Model Y, side lenses bend.
+- Cars: first seen within 15 m 18 to 6, lost within 15 m 14 to 5, driven
+  through us 3 to 0.
+- Splats train on the whole street with the sky painted out
+  (`splat-prep --whole --strips 2`), from the calibration's own points.
+  Held-out views 19.0 to 22.1 dB at 4k steps. `splat-score` measures it.
+- Plants and terrain are kept off the road (`tdash plants --tidy` for old
+  runs).
+- The road atlas, plants and the ten old splat windows on disk still come
+  from the old cameras.
 
-- Road atlas (`tdash ground`, `atlas.rs`, `G`): whole drive done (58 s).
-- Splats: 150-180 s retrained at 1448 px (better than 960 px; 20k = 30k
-  steps). Prep now masks the road corridor (80 % of trained splats were
-  ground) and reads across clip boundaries (it gave 2 frames a camera at
-  180 s); script caps 1.5 M splats, 20k steps. Speed of the new settings
-  not measured yet (old: 26 min a window).
-- Plants and terrain (`tdash plants`, all six cameras): trees (`T`) and a
-  coloured height surface (`Y`); 20 s test only. Reads as clay.
-- Difix (`tdash enhance`): works, 12-22 s a frame (VAE most of it), adds
-  flicker (ratio 1.33-1.47); `--smooth 0.5` brings it to 1.16 with a faint
-  ghost on tree tops. Viewer `--shot-clean --shots N --shot-step s`.
+## Next step
 
-## Review (branch `feat/review-tdash-pipeline-fixes`, on `feat/enhance-clip`, 2026-12-09)
-
-Findings, numbers and the commands to run later:
-`docs/research/03-review-2026-12.md`. Fixed there (pushed, not merged):
-
-- Tracks: cars beyond the path's end no longer fold back, the lane pull no
-  longer steps tracks between lanes (jumps 415 to 5), tracks end after 1 s
-  unseen (none through our own car any more), and a car followed closely
-  is ranged from its own height (lead car within 0.4-1.4 m of openpilot's
-  at 20-45 m, was 2.1-3.2 m). Apply with
-  `tdash objects <drive> --retrack --model <medium>` (seconds).
-- Frame timing: every stage's frames were 0.01 to 0.47 s later than their
-  timestamp (up to 13 m at speed, per layer). Fixed in code
-  (`core::video::fps_filter`); stage outputs on disk keep the old offsets
-  until run again, objects first.
-- Difix VAE: 15.6 % less decoder arithmetic, not timed yet.
-
-Open, biggest first: own height for cars never seen within 15 m (per-car
-range bias of 10-20 %); camera calibration and per-frame pitch for the splats
-(poses are tens of pixels off); TeslaCam ingest clocks (clip offsets from
-file names, cameras assumed to start together).
-
-## Next step (look plan, in order)
-
-1. Morning after 2026-12-09: check `night.log` (time per splat window,
-   any failures), `clip.out` and `clips/150-20/side-by-side.mp4`.
-2. Splats that hold up from above: Difix3D+-style update. Render chase and
-   orbit views of each trained window, fix them with Difix, add them as
-   extra training views, train a few thousand more steps. This is what
-   makes the street look right from the virtual camera.
-3. Terrain gets photo texture from the cameras (project frames onto the
-   depth surface like the atlas) where there is no splat.
-4. Objects: a proper car model (glTF) for ours and the others, lights and
-   signs already there; matching materials.
-5. Export: done as `scripts/polish-clip.sh`; next is motion-compensated
-   smoothing (the verges get none now) and a faster VAE for longer clips.
-6. Difix VAE: time the folded upsample convs; the rest of the time is
-   candle's conv arithmetic (a native convolution is the next step).
-7. Merge the stack to `main` when the user agrees.
+1. Splats for the whole drive with the new recipe: `scripts/splat-drive.sh
+   data/drives/cfahlgren1` (quiet: about 35-40 min a window, ten windows).
+2. `tdash objects --model data/models/rfdetr/rfdetr_medium.onnx` again
+   (frames now at their labelled time), then `tdash ground`, `tdash plants`.
+   A run started with the old labels needs its rear boxes moved 19/36 s
+   earlier, then `--retrack`.
+3. Views from above: Difix3D+-style update of each window.
+4. A glTF car model; a drawn night scene; motion-compensated smoothing.
+5. Merge the stack to `main` when the user agrees.
 
 ## Blockers
 
