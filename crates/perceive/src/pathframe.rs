@@ -61,7 +61,10 @@ impl PathFrame {
     }
 
     /// `(east, north)` in the path's frame, looked up near where the ego
-    /// car was at `t`. None off either end of the path.
+    /// car was at `t`. Past either end the path runs straight on, so cars
+    /// ahead of us in the drive's last seconds (and behind us in its
+    /// first) keep their place; `s` is then below zero or beyond the
+    /// path's length. None only when the path has no length.
     pub fn locate(&self, t: f64, east: f64, north: f64) -> Option<Located> {
         if self.pts.len() < 2 {
             return None;
@@ -81,11 +84,14 @@ impl PathFrame {
                 continue;
             }
             let u = ((east - a.1) * dx + (north - a.2) * dy) / (len * len);
-            // Past either end of the whole path: not on it.
-            if (j == 0 && u < 0.0) || (j + 2 == self.pts.len() && u > 1.0) {
-                continue;
-            }
-            let u = u.clamp(0.0, 1.0);
+            // The first and last segments run on past the path's ends.
+            let lo_u = if j == 0 { f64::NEG_INFINITY } else { 0.0 };
+            let hi_u = if j + 2 == self.pts.len() {
+                f64::INFINITY
+            } else {
+                1.0
+            };
+            let u = u.clamp(lo_u, hi_u);
             let (px, py) = (a.1 + u * dx, a.2 + u * dy);
             let d = (east - px).hypot(north - py);
             if best.is_none_or(|b| d < b.0) {
@@ -103,12 +109,16 @@ impl PathFrame {
         best.map(|b| b.1)
     }
 
-    /// The world point `left` metres left of the path at arc length `s`.
+    /// The world point `left` metres left of the path at arc length `s`
+    /// (straight on past either end, like `locate`).
     pub fn place(&self, s: f64, left: f64) -> Option<(f64, f64)> {
-        let j = self.pts.partition_point(|p| p.0 <= s);
-        if j == 0 || j >= self.pts.len() {
+        if self.pts.len() < 2 {
             return None;
         }
+        let j = self
+            .pts
+            .partition_point(|p| p.0 <= s)
+            .clamp(1, self.pts.len() - 1);
         let (a, b) = (self.pts[j - 1], self.pts[j]);
         let (dx, dy) = (b.1 - a.1, b.2 - a.2);
         let len = dx.hypot(dy).max(1e-9);
@@ -146,5 +156,32 @@ mod tests {
         // Left of a right-hand bend is its outside: further from the
         // bend's centre (100, 0).
         assert!((e - 100.0).hypot(n) > 103.0);
+    }
+
+    #[test]
+    fn runs_straight_on_past_both_ends() {
+        // Due north for 100 m at 10 m/s.
+        let poses: Vec<Pose> = (0..=100)
+            .map(|k| Pose {
+                t_s: k as f64 * 0.1,
+                east: 0.0,
+                north: k as f64,
+                heading: 0.0,
+            })
+            .collect();
+        let pf = PathFrame::new(&Track { poses, gps: false });
+        // A car 40 m beyond the end, one lane to the left (west), and one
+        // 30 m behind the start to the right: they used to fold back onto
+        // the path's last and first metre.
+        let ahead = pf.locate(10.0, -3.7, 140.0).unwrap();
+        assert!((ahead.s - 140.0).abs() < 1e-6, "{ahead:?}");
+        assert!((ahead.left - 3.7).abs() < 1e-6, "{ahead:?}");
+        let behind = pf.locate(0.0, 3.7, -30.0).unwrap();
+        assert!((behind.s + 30.0).abs() < 1e-6, "{behind:?}");
+        assert!((behind.left + 3.7).abs() < 1e-6, "{behind:?}");
+        for (s, left) in [(140.0, 3.7), (-30.0, -3.7), (50.0, 1.0)] {
+            let (e, n) = pf.place(s, left).unwrap();
+            assert!((e + left).abs() < 1e-6 && (n - s).abs() < 1e-6, "{e} {n}");
+        }
     }
 }
