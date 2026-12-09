@@ -449,6 +449,12 @@ pub struct CleanOptions {
     pub corridor_top: f32,
     /// Drop splats further than this from our path, metres.
     pub max_dist: f32,
+    /// Drop splats lower than this: the ground, which the camera road
+    /// texture shows better than splats seen only at grazing angles.
+    pub min_height: f32,
+    /// Drop streaks: longest axis over this many times the middle one
+    /// (motion blur in the side cameras) and longer than 0.5 m.
+    pub max_stretch: f32,
 }
 
 impl Default for CleanOptions {
@@ -459,6 +465,8 @@ impl Default for CleanOptions {
             corridor: 6.0,
             corridor_top: 0.4,
             max_dist: 60.0,
+            min_height: 0.5,
+            max_stretch: 8.0,
         }
     }
 }
@@ -530,11 +538,16 @@ pub fn clean(
         if opacity < opts.min_opacity {
             continue;
         }
-        if scales.iter().any(|&k| f(s, k).exp() > opts.max_scale) {
+        let mut sc = scales.map(|k| f(s, k).exp());
+        if sc.iter().any(|&v| v > opts.max_scale) {
+            continue;
+        }
+        sc.sort_by(f32::total_cmp);
+        if sc[2] > 0.5 && sc[2] > opts.max_stretch * sc[1] {
             continue;
         }
         let (px, py, pz) = (f(s, x), f(s, y), f(s, z));
-        if !(-1.0..30.0).contains(&py) {
+        if !(opts.min_height..30.0).contains(&py) {
             continue;
         }
         let d = path

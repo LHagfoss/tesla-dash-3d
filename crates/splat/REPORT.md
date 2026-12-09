@@ -26,11 +26,14 @@ poles) shows as it really looked instead of bare ground.
      along rays just above the horizon (up to about 10°).
 3. Brush (`~/code/brush`, Apache-2.0, built with
    `cargo build --release -p brush-cli`) trains it:
-   `brush-cli <window> --total-train-iters 20000 --export-path "./{dataset}/"`.
+   `brush-cli <window> --total-train-iters 15000 --max-splats 1500000
+   --export-path "./{dataset}/"`.
 4. `tdash splat-clean <drive> <window> <export.ply>` writes
    `<window>/splat.ply` without faint (opacity under 0.08) or huge (over
-   3 m) splats, floaters over our own road (within 6 m of the path and
-   above 0.4 m) and anything over 60 m from the path. The viewer loads
+   3 m) splats, streaks (longest axis over 8x the middle one, from motion
+   blur), the ground (below 0.5 m: the camera road texture shows it
+   better), floaters over our own road (within 6 m of the path) and
+   anything over 60 m from the path. The viewer loads
    every window that has one (`apps/viewer/src/splats.rs`,
    `bevy_gaussian_splatting` 9.0.1) and `S` toggles them.
 
@@ -47,12 +50,14 @@ fixed flank strip fixed it (back 22 %, the rest 1-8 %).
 
 | Check | Result |
 |---|---|
-| Training set | 540 frames (6 cameras x 90), 180 450 starting points, 273 MB |
-| Masked share | front 1 %, back 22 %, pillars 1 %, repeaters 7-8 % |
+| Training set | 540 frames (6 cameras x 90), 140 610 starting points, 273 MB |
+| Masked share (with sky) | front 30 %, back 36 %, pillars 22-23 %, repeaters 37 % |
 | Brush build | 3.5 min, release |
 | Smoke run, 300 steps | 20 s including loading |
 | Run 1 (no sky mask), 5k steps | 2 min, 1.19 M splats (267 MB); viewer 48 fps, dev build |
 | Run 1, 10k steps | 8 min, 2.69 M splats (606 MB); cleaning keeps 60 % |
+| Run 2 (sky masked, capped at 1.5 M), 15k steps | 10.5 min, 1.5 M splats (354 MB); cleaning keeps 395 k (26 %, 93 MB) |
+| Run 2 look | treelines and bushes along both verges with no sky fog; road, verges and the far carriageway from the procedural road and camera texture; trees still soft and smeared up close |
 | Run 1 look | treelines with trunks on both sides, grass verges, the road corridor clear after cleaning; grey "smoke" above the trees (the sky trained as splats) and blotchy ground close to the car |
 
 ## Limits and next
