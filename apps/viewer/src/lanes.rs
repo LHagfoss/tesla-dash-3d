@@ -94,8 +94,9 @@ struct LaneMesh;
 struct LeadCar;
 
 const LEAD_PAINT: car::Paint = car::Paint {
-    color: Color::srgb(0.1, 0.105, 0.115),
-    metallic: 0.5,
+    color: Color::srgb(0.07, 0.075, 0.085),
+    metallic: 0.0,
+    clearcoat: 0.15,
 };
 
 fn setup(
@@ -160,6 +161,7 @@ fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
     mesh: Option<Single<&Mesh3d, With<LaneMesh>>>,
     lead: Option<Single<(&mut Transform, &mut Visibility), With<LeadCar>>>,
+    objects: Res<crate::objects::Objects>,
 ) {
     let (Some(mesh), Some(lead)) = (mesh, lead) else {
         return;
@@ -234,7 +236,8 @@ fn draw(
         .collect();
     let wsum: f32 = leads.iter().map(|(_, w)| w).sum();
     let prob = leads.iter().map(|(l, w)| l.prob * w).sum::<f32>() / wsum.max(1e-6);
-    if wsum > 0.0 && prob > LEAD_MIN {
+    // The objects layer already shows the car ahead.
+    if wsum > 0.0 && prob > LEAD_MIN && !objects.active() {
         let x = leads.iter().map(|(l, w)| l.x * w).sum::<f32>() / wsum;
         let y = leads.iter().map(|(l, w)| l.y * w).sum::<f32>() / wsum;
         lead_tf.translation = at(x + car::SALOON.length / 2.0, y);

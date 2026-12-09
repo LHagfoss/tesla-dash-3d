@@ -1,4 +1,4 @@
-# perceive: lanes stage (M3a)
+# perceive: lanes (M3a) and objects (M3b)
 
 `tdash lanes data/drives/<id> [--from s] [--secs n]` runs openpilot's driving
 model (`driving_supercombo.onnx`, MIT, 70 MB) over the front camera at 20 Hz
@@ -49,3 +49,56 @@ two road edges with their uncertainty, the lead car, the predicted path) plus
 - Only one lead car (now); leads 2 and 4 s ahead and cars in other lanes
   need RF-DETR (M3b).
 - CoreML was not tried; the CPU is already about 5x faster than real time.
+
+# Objects stage (M3b)
+
+`tdash objects data/drives/<id> [--model …] [--rate 5] [--from s --secs n]`
+runs RF-DETR (Apache-2.0, COCO) on all six cameras, places each box on the
+road, merges what overlapping cameras saw, tracks in world coordinates and
+writes `stages/objects/{detections.jsonl,tracks.json}`. `--retrack` redoes
+only merging and tracking from the saved detections (seconds). The viewer
+draws the tracks as stand-ins (`O` toggles).
+
+## How
+
+- Model: `onnx-community/rfdetr_{nano,small,medium}-ONNX`, inputs stretched
+  to the model's square (384, 512, 576 px) by ffmpeg, ImageNet
+  normalisation, sigmoid scores, kept classes person, bicycle, car,
+  motorcycle, bus, truck, score at least 0.45.
+- Placement (`rig.rs`): HW4 mounts and fields of view from dashsplat's
+  fitted rig, equidistant fisheye, front camera from our `FrontCalib`, all
+  cameras lifted with it. The middle of a box's bottom edge meets the flat
+  road; the object's centre is half its depth further along the line of
+  sight (assumed lined up with the ego car). Boxes cut by the image bottom,
+  on our own footprint, or beyond 70 m are dropped.
+- Merge: same class family within max(2 m, 8 % of range), score and
+  nearness weighted. Tracking: greedy nearest to each track's prediction,
+  gate 2.5 m + 6 % of range + speed slack (30 m/s for new tracks, 4 m/s
+  after); lost after 1.2 s; pieces joined across gaps up to 2.5 s; tracks
+  with fewer than 4 hits dropped; positions smoothed over ±0.6 s; heading
+  from motion above 2 m/s, else the road's (ego) heading.
+
+## Results (2026-12-09, M5 Pro, CPU, day drive `cfahlgren1`)
+
+| Check | Result |
+|---|---|
+| Speed per 384 px image, CPU (steady) | nano 92 ms, small about 200 ms, medium 230 ms; medium int8 slower (300 ms) |
+| CoreML (MLProgram, all units) | slower than CPU: nano 143 ms, medium 334 ms; batching 6 images slower still. Opt-in with `TDASH_COREML=1` |
+| Whole drive, nano, 5 Hz, 6 cameras | 8965 images in 17 min (113 ms each incl. decode), 13 733 placed boxes |
+| Detections by range | 0-10 m 1214, 10-30 m 6078, 30-50 m 3952, 50-70 m 2491 |
+| Tracks | 737; median life 2.0 s, p90 7.0 s (was 936 / 1.6 s before stitching and the new-track gate) |
+| Stability, car ahead while stopped (50-65 s) | the same box every step, placed 9.9 m from our centre (openpilot: 6.4 m bumper to camera, so about 1 m apart) |
+| Viewer check | queue at the light: lead, SUV in the next lane and the truck and pickup behind all where the cameras show them; at speed, the box truck ahead in the left lane and traffic across the median |
+
+## Limits and next
+
+- Tracks are still short at range and for oncoming traffic: nano at
+  384 px misses distant cars in some frames. Medium finds about a third
+  more boxes at 2.5x the time.
+- Flat road and objects lined up with us: turning cars and crossing
+  traffic get the wrong heading until they move.
+- Mounts come from another car (Model 3 HW4). Checking on the user's car
+  needs their footage.
+- HW3 rigs are not covered (the stage refuses them).
+- Next: fade stand-ins in and out, M4 proper (Kalman filter, per-track
+  size from box width), and masks to keep cars out of the road texture.

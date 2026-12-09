@@ -86,8 +86,8 @@ The viewer composes layers; each milestone adds one.
       overlay.
 - [~] **M3 Perceive**: cars and lanes detected per camera (ONNX), placed in
       3D on a ground-plane assumption with approximate calibration. M3a done:
-      lanes, edges and lead car from openpilot (`tdash lanes`); M3b (RF-DETR,
-      all cars) next.
+      lanes, edges and lead car from openpilot (`tdash lanes`). M3b done:
+      RF-DETR on six cameras, placed and tracked (`tdash objects`).
 - [ ] **M4 Track**: stable object tracks and smooth stand-in models.
 - [ ] **M5 World**: road texture and/or Brush splats of the surroundings.
 - [ ] **M6 Enhance**: one-step diffusion polish of rendered frames.

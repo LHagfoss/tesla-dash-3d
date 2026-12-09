@@ -47,6 +47,28 @@ enum Command {
         #[arg(long)]
         secs: Option<f64>,
     },
+    /// Detect cars, trucks, cyclists and people on every camera (RF-DETR),
+    /// place them on the road and track them, into `stages/objects/`
+    Objects {
+        drive: PathBuf,
+        #[arg(long, default_value = "data/models/rfdetr/rfdetr_nano.onnx")]
+        model: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// How many seconds to process (default: to the end)
+        #[arg(long)]
+        secs: Option<f64>,
+        /// Detection steps per second on each camera
+        #[arg(long, default_value_t = 5.0)]
+        rate: f32,
+        /// Keep boxes scoring at least this
+        #[arg(long, default_value_t = 0.45)]
+        min_score: f32,
+        /// Only redo tracking from the saved detections
+        #[arg(long)]
+        retrack: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -63,6 +85,32 @@ fn main() -> Result<()> {
             let d = ingest::read_drive(&drive)?;
             let opts = tdash_perceive::lanes::Options { model, from, secs };
             tdash_perceive::lanes::run(&drive, &d, &opts)?;
+            Ok(())
+        }
+        Command::Objects {
+            drive,
+            model,
+            from,
+            secs,
+            rate,
+            min_score,
+            retrack,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_perceive::objects::Options {
+                model,
+                from,
+                secs,
+                rate_hz: rate,
+                min_score,
+            };
+            if retrack {
+                tdash_perceive::objects::retrack(&drive, &track, &opts)?;
+            } else {
+                tdash_perceive::objects::run(&drive, &d, &track, &opts)?;
+            }
             Ok(())
         }
     }

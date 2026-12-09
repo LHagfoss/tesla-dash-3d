@@ -50,6 +50,9 @@ time diagnostics when it matters).
 - Without a `lanes` stage, lanes are drawn at a fixed 3.7 m around the path.
   With one (`tdash lanes`), the model's lane lines, road edges and the car
   ahead are drawn instead (`L` toggles; `crates/perceive/REPORT.md`).
+- With an `objects` stage, tracked cars, trucks, buses and people are drawn
+  as dark stand-ins from fixed pools (48 saloons, 12 blocks, 16 capsules;
+  `O` toggles); the openpilot lead stand-in then hides.
 - Only cameras on disk play; for the dataset drive only `front` is
   downloaded (`videos/clip_NN/front.mp4`), other cameras say "video not on
   disk".

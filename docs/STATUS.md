@@ -31,20 +31,20 @@ Updated: 2026-12-09
   - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
 - First Bevy build takes about 7.5 min (deps at opt-level 2), then seconds.
 
-## M3a lanes (branch `feat/perceive-openpilot-lanes`, on `feat/viewer-look`)
+## M3a lanes and M3b objects (branch `feat/perceive-openpilot-lanes`, on `feat/viewer-look`)
 
-- `tdash lanes data/drives/<id>`: openpilot's driving model (MIT, 70 MB,
-  `data/models/openpilot/`, see `THIRD_PARTY.md`) on the front camera at
-  20 Hz through `ort` (CPU, 10.5 ms a step; 5 min drive in 64 s) into
-  `stages/lanes/lanes.jsonl`. Code in `crates/perceive`, record types in
-  `crates/core/src/lanes.rs`, front calibration shared in
-  `crates/core/src/camera.rs`. Numbers in `crates/perceive/REPORT.md`.
-- Both public drives processed: lanes 3.1 m wide (median), ego lines found
-  84 % (day) and 92 % (night) of steps; the lead car matches a queue at a
-  light.
-- Viewer (`apps/viewer/src/lanes.rs`): model lane lines (white), road edges
-  (red), and a dark stand-in car for the lead, averaged over ±0.15 s; the
-  fixed paint hides when they are on. `L` toggles.
+- `tdash lanes data/drives/<id>`: openpilot's driving model (MIT) on the
+  front camera, 20 Hz, 10.5 ms a step, 5 min drive in 64 s, into
+  `stages/lanes/`. Lanes 3.1 m wide (median) on both public drives.
+- `tdash objects data/drives/<id>`: RF-DETR nano (Apache-2.0) on all six
+  cameras at 5 Hz (17 min for the 5 min drive, CPU; CoreML was slower),
+  boxes placed on the road with the HW4 rig from dashsplat's report, merged
+  across cameras, tracked and smoothed, into `stages/objects/`.
+  `--retrack` redoes tracking in seconds. 737 tracks, median 2 s.
+- Viewer: lane lines and road edges (`L`), stand-ins for cars, trucks and
+  people (`O`). Numbers: `crates/perceive/REPORT.md`; models:
+  `THIRD_PARTY.md`.
+- Only the day drive has objects; the night drive is HW3 (no rig yet).
 
 ## Look pass (branch `feat/viewer-look`, 2026-12-09)
 
@@ -98,12 +98,10 @@ Updated: 2026-12-09
 
 ## Next step
 
-1. User: try `L` in the viewer (lanes come with the drive folders), say
-   what to change.
-2. Agent, next: M3b, RF-DETR (Apache-2.0) on all six cameras for every car
-   around, placed on the ground plane, then tracked (M4). Needs the user's
-   OK for the RF-DETR weights download. Also: asphalt between the model's
-   road edges.
+1. User: try `L` and `O` in the viewer, say what to change.
+2. Agent, next: M4, steadier tracks (Kalman filter, size from box width,
+   fade in and out), car masks so cars stop smearing into the road
+   texture, and asphalt between the model's road edges.
 3. Agent: merge `feat/ingest-sei-telemetry`, `feat/viewer-replay`,
    `feat/viewer-look` and this branch to `main` when the user agrees.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod camera;
 pub mod lanes;
+pub mod objects;
 pub mod track;
 
 pub const DRIVE_FILE: &str = "drive.json";

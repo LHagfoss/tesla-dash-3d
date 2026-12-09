@@ -11,6 +11,7 @@ mod glass;
 mod groundcam;
 mod hud;
 mod lanes;
+mod objects;
 mod prefs;
 mod scene;
 mod video;
@@ -172,6 +173,7 @@ fn main() -> Result<()> {
         .insert_resource(replay)
         .insert_resource(scene::Look { night })
         .insert_resource(lanes::ModelLanes::load(&args.drive))
+        .insert_resource(objects::Objects::load(&args.drive))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
@@ -179,6 +181,7 @@ fn main() -> Result<()> {
             glass::GlassPlugin,
             groundcam::GroundCamPlugin,
             lanes::LanesPlugin,
+            objects::ObjectsPlugin,
             hud::HudPlugin,
         ))
         .add_systems(Update, (keys, advance_clock).chain())

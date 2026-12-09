@@ -569,7 +569,7 @@ fn readout(
 
 /// Key column (keycaps split on spaces, `_` for a space inside one) and
 /// what it does.
-const KEYS: [(&str, &str); 12] = [
+const KEYS: [(&str, &str); 13] = [
     ("Space", "Play or pause"),
     ("← →", "Back or ahead 5 s, Shift 30 s"),
     ("↑ ↓", "Faster or slower"),
@@ -581,6 +581,7 @@ const KEYS: [(&str, &str); 12] = [
     ("C", "Next camera (or click the video)"),
     ("G", "Video on the road"),
     ("L", "Lanes and car ahead (model)"),
+    ("O", "Cars and people around (model)"),
     ("H", "Hide this"),
 ];
 

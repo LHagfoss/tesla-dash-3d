@@ -166,11 +166,14 @@ pub struct Spin;
 pub struct Paint {
     pub color: Color,
     pub metallic: f32,
+    /// Lacquer strength; high values mirror the sky and read as light paint.
+    pub clearcoat: f32,
 }
 
 pub const PEARL: Paint = Paint {
     color: Color::srgb(0.86, 0.87, 0.89),
     metallic: 0.35,
+    clearcoat: 1.0,
 };
 
 /// Spawn a car with `shape` as a child of `parent`; returns its lamps.
@@ -186,7 +189,7 @@ pub fn spawn(
         base_color: paint.color,
         metallic: paint.metallic,
         perceptual_roughness: 0.32,
-        clearcoat: 1.0,
+        clearcoat: paint.clearcoat,
         clearcoat_perceptual_roughness: 0.08,
         ..default()
     });

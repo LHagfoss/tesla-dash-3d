@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-ort = "=2.0.0-rc.15"
+ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
 tdash-core.workspace = true
 serde_json.workspace = true
+serde.workspace = true

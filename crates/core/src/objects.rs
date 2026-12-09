@@ -1,0 +1,89 @@
+//! The `objects` stage: road users around the car, detected on every camera,
+//! placed on the ground and tracked.
+//!
+//! Positions are world metres on the drive's plane (east, north from the
+//! drive start, as `track::Pose`), so the viewer needs no camera geometry.
+
+use serde::{Deserialize, Serialize};
+
+pub const STAGE_DIR: &str = "stages/objects";
+/// All tracks, one JSON document.
+pub const TRACKS_FILE: &str = "tracks.json";
+/// Every placed detection, one JSON object per line, for checking.
+pub const DETECTIONS_FILE: &str = "detections.jsonl";
+
+/// Road users we keep from the detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    Person,
+    Bicycle,
+    Car,
+    Motorcycle,
+    Bus,
+    Truck,
+}
+
+impl Class {
+    /// Typical footprint (length, width) and height, metres.
+    pub fn size(self) -> (f32, f32, f32) {
+        match self {
+            Class::Person => (0.5, 0.5, 1.7),
+            Class::Bicycle | Class::Motorcycle => (1.8, 0.7, 1.5),
+            Class::Car => (4.7, 1.85, 1.45),
+            Class::Truck => (7.0, 2.4, 3.0),
+            Class::Bus => (12.0, 2.55, 3.2),
+        }
+    }
+
+    /// Classes a single object may flicker between, merged when tracking.
+    pub fn family(self) -> u8 {
+        match self {
+            Class::Person => 0,
+            Class::Bicycle | Class::Motorcycle => 1,
+            Class::Car | Class::Truck | Class::Bus => 2,
+        }
+    }
+}
+
+/// One placed detection, before tracking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Placed {
+    pub t_s: f64,
+    pub camera: crate::Camera,
+    pub class: Class,
+    pub score: f32,
+    /// Box in source pixels: x0, y0, x1, y1.
+    pub bbox: [f32; 4],
+    /// Estimated centre, world metres.
+    pub east: f64,
+    pub north: f64,
+    /// Distance from the ego car's centre, metres.
+    pub range: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TrackPoint {
+    pub t_s: f64,
+    pub east: f64,
+    pub north: f64,
+    /// Radians clockwise from north, like `Pose::heading`.
+    pub heading: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectTrack {
+    pub id: u32,
+    pub class: Class,
+    /// Mean detector score over the track.
+    pub score: f32,
+    /// Time ordered, at the detection rate.
+    pub points: Vec<TrackPoint>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Tracks {
+    pub model: String,
+    pub rate_hz: f32,
+    pub tracks: Vec<ObjectTrack>,
+}
