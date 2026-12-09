@@ -101,26 +101,16 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
     let mut frames = Vec::new();
     let mut seeds: Vec<([f32; 3], [u8; 3])> = Vec::new();
     for cam in &rig {
-        let Some((file, local)) = file_at(drive, cam.camera, opts.from) else {
+        let segs = segments(drive, cam.camera, opts.from, opts.secs);
+        if segs.is_empty() {
             eprintln!("splat: no {:?} file at {:.1} s", cam.camera, opts.from);
             continue;
-        };
+        }
         let k = opts.width as f32 / cam.width;
         let (w, h) = (opts.width, (cam.height * k / 2.0).round() as u32 * 2);
         let focal = cam.focal * k;
         let mount = cam.mount();
         let road = road_pixels(&mount, (w, h), focal);
-        let mut child = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-ss", &format!("{local:.3}")])
-            .arg("-i")
-            .arg(&file)
-            .args(["-t", &format!("{:.3}", opts.secs)])
-            .args(["-vf", &format!("fps={},scale={w}:{h}", opts.rate)])
-            .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("running ffmpeg")?;
-        let mut pipe = BufReader::new(child.stdout.take().expect("piped"));
         let mut rgb = vec![0u8; (w * h * 3) as usize];
         // Small grey copies for the still-pixel test.
         let (sw, sh) = (w / 8, h / 8);
@@ -133,36 +123,58 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
             .collect();
         let mut names = Vec::new();
         let mut n = 0usize;
-        while pipe.read_exact(&mut rgb).is_ok() {
-            let t = opts.from + n as f64 / opts.rate;
-            n += 1;
-            let name = format!("{}_{n:04}", cam_name(cam.camera));
-            write_png(
-                &out.join("images").join(format!("{name}.png")),
-                w,
-                h,
-                png::ColorType::Rgb,
-                &rgb,
-            )?;
-            small.push(shrink(&rgb, w, h, 8));
-            skies.push(sky(&rgb, &rise));
-            let pose = track.at(t);
-            let c2w = cam_to_world(cam, &pose, &origin);
-            if n % 3 == 1 {
-                seed(&mut seeds, &rgb, (w, h), focal, &mount, &pose, &origin);
+        // A window can span clips: read each clip's part in turn.
+        for seg in &segs {
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-ss",
+                    &format!("{:.3}", seg.local),
+                ])
+                .arg("-i")
+                .arg(&seg.file)
+                .args(["-t", &format!("{:.3}", seg.secs)])
+                .args(["-vf", &format!("fps={},scale={w}:{h}", opts.rate)])
+                .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("running ffmpeg")?;
+            let mut pipe = BufReader::new(child.stdout.take().expect("piped"));
+            let mut k = 0usize;
+            while pipe.read_exact(&mut rgb).is_ok() {
+                let t = seg.t0 + k as f64 / opts.rate;
+                k += 1;
+                n += 1;
+                let name = format!("{}_{n:04}", cam_name(cam.camera));
+                write_png(
+                    &out.join("images").join(format!("{name}.png")),
+                    w,
+                    h,
+                    png::ColorType::Rgb,
+                    &rgb,
+                )?;
+                small.push(shrink(&rgb, w, h, 8));
+                skies.push(sky(&rgb, &rise));
+                let pose = track.at(t);
+                let c2w = cam_to_world(cam, &pose, &origin);
+                if n % 3 == 1 {
+                    seed(&mut seeds, &rgb, (w, h), focal, &mount, &pose, &origin);
+                }
+                frames.push(serde_json::json!({
+                    "file_path": format!("images/{name}.png"),
+                    "transform_matrix": c2w,
+                    "w": w, "h": h,
+                    "fl_x": focal, "fl_y": focal,
+                    "cx": w as f32 / 2.0, "cy": h as f32 / 2.0,
+                    "camera_model": "OPENCV_FISHEYE",
+                    "k1": 0.0, "k2": 0.0, "k3": 0.0, "k4": 0.0,
+                }));
+                names.push((name, t));
             }
-            frames.push(serde_json::json!({
-                "file_path": format!("images/{name}.png"),
-                "transform_matrix": c2w,
-                "w": w, "h": h,
-                "fl_x": focal, "fl_y": focal,
-                "cx": w as f32 / 2.0, "cy": h as f32 / 2.0,
-                "camera_model": "OPENCV_FISHEYE",
-                "k1": 0.0, "k2": 0.0, "k3": 0.0, "k4": 0.0,
-            }));
-            names.push((name, t));
+            let _ = child.wait();
         }
-        let _ = child.wait();
         let still = if cam.camera == Camera::Front {
             vec![false; (sw * sh) as usize]
         } else {
@@ -225,16 +237,39 @@ fn cam_name(c: Camera) -> &'static str {
 }
 
 /// The file showing `camera` at drive time `t`, and the time into it.
-fn file_at(drive: &Drive, camera: Camera, t: f64) -> Option<(PathBuf, f64)> {
+/// One clip's share of a window: read `secs` from `local` seconds into
+/// `file`, whose frames start at drive time `t0`.
+struct Segment {
+    file: PathBuf,
+    local: f64,
+    secs: f64,
+    t0: f64,
+}
+
+/// The parts of [from, from + secs) in each clip, in order.
+fn segments(drive: &Drive, camera: Camera, from: f64, secs: f64) -> Vec<Segment> {
+    let end = from + secs;
+    let mut out = Vec::new();
     for (i, set) in drive.clips.iter().enumerate() {
         let next = drive.clips.get(i + 1).map_or(f64::INFINITY, |s| s.offset_s);
-        if t < set.offset_s || t >= next {
+        let (a, b) = (from.max(set.offset_s), end.min(next));
+        if b - a < 0.05 {
             continue;
         }
-        let file = set.files.iter().find(|f| f.camera == camera)?;
-        return Some((PathBuf::from(&file.path), t - set.file_start_s(file)));
+        let Some(file) = set.files.iter().find(|f| f.camera == camera) else {
+            continue;
+        };
+        let start = set.file_start_s(file);
+        // The file may start a little after the clip; skip its missing part.
+        let local = (a - start).max(0.0);
+        out.push(Segment {
+            file: PathBuf::from(&file.path),
+            local,
+            secs: b - (start + local),
+            t0: start + local,
+        });
     }
-    None
+    out
 }
 
 fn read_detections(path: &Path) -> Result<Vec<Placed>> {
