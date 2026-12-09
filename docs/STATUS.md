@@ -37,17 +37,21 @@ Updated: 2026-12-08
   - Procedural saloon (`apps/viewer/src/car.rs`).
   - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
     a night look picked from the clip time (checked on the night drive).
-  - Inter overlay on frosted glass (`glass.rs`: a 1/8-size backdrop
-    camera, blurred in `glass.wgsl`). The bottom bar has play/pause, times
-    in tabular figures, a timeline with assisted stretches in blue, a hover
-    time tip and a draggable knob, and speed and view buttons. The video
+  - Inter overlay on grey frosted glass (`glass.rs`: a 1/16-size backdrop
+    camera, blurred, mostly desaturated and tinted in `glass.wgsl`). The
+    bottom bar has a borderless play/pause glyph, times in tabular figures,
+    a thick knobless timeline (8 px, 14 px on hover) with assisted stretches
+    in blue and a hover time tip, and borderless speed and view buttons.
+    Scrubbing holds playback; `VideoFeed::seek` keeps only the latest seek
+    while ffmpeg is still starting (up to 400 ms), so dragging shows frames
+    instead of restarting decoders faster than they can deliver. The video
     card resizes from its bottom-left corner; its width and the key help
     toggle persist in `~/.config/tdash/viewer.conf` (`prefs.rs`).
   - Front video projected onto the road, plus a world-tile road texture
     (`groundcam.rs`).
   - Camera (`camera.rs`): smoothed orbit; pan grabs the ground under the
     cursor (right drag, or trackpad two-finger scroll) and is kept in world
-    space; zoom with pinch, a mouse wheel or Cmd/Ctrl + scroll. Chase eases back behind the car 2.5 s after input ends; R
+    space; zoom with pinch, a mouse wheel or Cmd/Ctrl + scroll. Chase eases back behind the car 4 s after input ends; R
     resets. Drags that start on the overlay are ignored; a drag ends if the
     window loses focus.
   - Frame time: 16.7 ms (60 fps, the vsync cap) on the day drive, dev

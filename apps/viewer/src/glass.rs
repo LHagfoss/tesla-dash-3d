@@ -14,7 +14,7 @@ use bevy::shader::ShaderRef;
 use bevy::window::{PrimaryWindow, WindowResized};
 
 /// Backdrop resolution as a fraction of the window's physical size.
-const DOWNSCALE: u32 = 8;
+const DOWNSCALE: u32 = 16;
 
 pub struct GlassPlugin;
 
@@ -101,7 +101,8 @@ pub fn spawn(
 
     let scale = scale_of(window);
     let card = materials.add(GlassMaterial {
-        tint: Vec4::new(0.012, 0.014, 0.02, 0.62),
+        // Neutral dark grey (about #2a2a2c) over most of the blur.
+        tint: Vec4::new(0.022, 0.022, 0.025, 0.74),
         scale,
         backdrop: image.clone(),
     });

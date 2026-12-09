@@ -270,9 +270,6 @@ fn feed(time: Res<Time>, replay: Res<Replay>, mut g: ResMut<GroundCam>) {
     if replay.jumped || (lagging && now - g.last_seek > MAX_LAG_S) {
         g.feed.seek(t, &g.files);
         g.last_seek = now;
-        if replay.jumped {
-            g.frame = None;
-        }
     }
     if let Some(f) = g.feed.poll(t + 1.0 / 30.0) {
         if g.calib.is_none() {

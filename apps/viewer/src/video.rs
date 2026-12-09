@@ -13,11 +13,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Decoded width; height follows the source aspect ratio.
 pub const DECODE_WIDTH: u32 = 960;
 /// Frames the worker may decode ahead of playback.
 const QUEUE: usize = 6;
+/// A seek waits for the previous one's first frame, up to this long, so
+/// scrubbing does not restart ffmpeg faster than it can produce a frame.
+const SEEK_WAIT: Duration = Duration::from_millis(400);
 
 /// One video file and the drive time of its first frame.
 #[derive(Debug, Clone)]
@@ -49,6 +53,10 @@ pub struct VideoFeed {
     generation: u64,
     /// The next frame, received but not yet due.
     next: Option<Frame>,
+    /// When the current seek was sent, until its first frame arrives.
+    in_flight: Option<Instant>,
+    /// The latest seek asked for while one was in flight.
+    deferred: Option<(f64, Vec<VideoFile>)>,
 }
 
 impl VideoFeed {
@@ -64,12 +72,26 @@ impl VideoFeed {
             frames: Mutex::new(frame_rx),
             generation: 0,
             next: None,
+            in_flight: None,
+            deferred: None,
         }
     }
 
-    /// Restart decoding at drive time `t_s` from `files`.
+    /// Restart decoding at drive time `t_s` from `files`. While an earlier
+    /// seek has not produced a frame yet, only the latest request is kept
+    /// and sent once it does.
     pub fn seek(&mut self, t_s: f64, files: &[VideoFile]) {
+        if self.in_flight.is_some_and(|at| at.elapsed() < SEEK_WAIT) {
+            self.deferred = Some((t_s, files.to_vec()));
+            return;
+        }
+        self.send(t_s, files.to_vec());
+    }
+
+    fn send(&mut self, t_s: f64, files: Vec<VideoFile>) {
         self.generation += 1;
+        self.in_flight = Some(Instant::now());
+        self.deferred = None;
         self.next = None;
         // Unblock the worker if it is waiting on a full queue.
         let frames = self.frames.get_mut().expect("video queue poisoned");
@@ -77,21 +99,36 @@ impl VideoFeed {
         let _ = self.requests.send(Request {
             generation: self.generation,
             t_s,
-            files: files.to_vec(),
+            files,
         });
     }
 
-    /// The newest decoded frame due at `t_s`, if a newer one arrived.
+    /// The newest decoded frame due at `t_s`, if a newer one arrived. The
+    /// first frame after a seek is shown at once, so scrubbing shows where
+    /// the decoder got to even if the playhead has moved on.
     pub fn poll(&mut self, t_s: f64) -> Option<Frame> {
+        if self.in_flight.is_some_and(|at| at.elapsed() >= SEEK_WAIT)
+            && let Some((t, files)) = self.deferred.take()
+        {
+            self.send(t, files);
+        }
         let mut due = None;
-        let frames = self.frames.get_mut().expect("video queue poisoned");
         loop {
+            let frames = self.frames.get_mut().expect("video queue poisoned");
             if self.next.is_none() {
                 match frames.try_recv() {
                     Ok(f) if f.generation == self.generation => self.next = Some(f),
                     Ok(_) => continue,
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
+            }
+            if self.in_flight.take().is_some() {
+                due = self.next.take();
+                if let Some((t, files)) = self.deferred.take() {
+                    self.send(t, files);
+                    break;
+                }
+                continue;
             }
             match &self.next {
                 Some(f) if f.t_s <= t_s => due = self.next.take(),

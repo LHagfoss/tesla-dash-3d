@@ -284,7 +284,7 @@ fn setup(
                 row.spawn((PanelLabel, label("", f.regular(13.0), DIM)));
                 row.spawn((Button, Hovered::default(), Act::Camera, pill(28.0)))
                     .with_children(|b| {
-                        b.spawn(label("Switch  ·  C", f.bold(12.0), TEXT));
+                        b.spawn(label("Switch  ·  C", f.regular(12.0), DIM));
                     });
             });
             c.spawn((
@@ -546,14 +546,15 @@ fn resize_panel(
 // buttons, in one glass card along the bottom.
 
 /// Height of the bar card, logical pixels.
-const BAR_H: f32 = 60.0;
-const RAIL: Color = Color::srgba(1.0, 1.0, 1.0, 0.18);
-const PLAYED: Color = Color::srgba(1.0, 1.0, 1.0, 0.85);
-const BUTTON: Color = Color::srgba(1.0, 1.0, 1.0, 0.08);
-const BUTTON_HOVER: Color = Color::srgba(1.0, 1.0, 1.0, 0.18);
-const PLAY: Color = Color::srgb(0.96, 0.97, 0.98);
-const PLAY_HOVER: Color = Color::srgb(0.82, 0.84, 0.87);
-const ICON_DARK: Color = Color::srgb(0.06, 0.07, 0.09);
+const BAR_H: f32 = 64.0;
+/// Timeline thickness at rest and under the cursor.
+const RAIL_H: f32 = 8.0;
+const RAIL_HOVER_H: f32 = 14.0;
+const RAIL: Color = Color::srgba(1.0, 1.0, 1.0, 0.2);
+const PLAYED: Color = Color::srgba(1.0, 1.0, 1.0, 0.92);
+/// Buttons are borderless: only a soft fill under the cursor.
+const BUTTON: Color = Color::NONE;
+const BUTTON_HOVER: Color = Color::srgba(1.0, 1.0, 1.0, 0.12);
 
 /// What a clickable overlay element does.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
@@ -582,8 +583,6 @@ struct Rail;
 #[derive(Component)]
 struct Played;
 #[derive(Component)]
-struct Knob;
-#[derive(Component)]
 struct Tip;
 #[derive(Component)]
 struct TipText;
@@ -603,9 +602,10 @@ struct Assisted(Vec<(f64, f64)>);
 #[derive(Resource, Default)]
 struct Scrub {
     active: bool,
-    /// Last time sought to, and when (real seconds), to limit decoder restarts.
+    /// Whether playback was running when the drag began.
+    resume: bool,
+    /// Last time sought to.
     sought: f64,
-    at: f64,
     /// Eased hover amount, 0 to 1, for the rail and knob size.
     hover: f32,
 }
@@ -615,10 +615,10 @@ fn pill(h: f32) -> (BackgroundColor, Node) {
         BackgroundColor(BUTTON),
         Node {
             height: px(h),
-            padding: UiRect::axes(px(12), px(0)),
+            padding: UiRect::axes(px(10), px(0)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            border_radius: BorderRadius::all(px(h / 2.0)),
+            border_radius: BorderRadius::all(px(h * 0.3)),
             ..default()
         },
     )
@@ -676,12 +676,12 @@ fn transport_bar(
             },
         ))
         .with_children(|bar| {
-            // Play / pause: a white disc with a dark icon.
+            // Play / pause: a bare white glyph, a soft disc under the cursor.
             bar.spawn((
                 Button,
                 Hovered::default(),
                 Act::Play,
-                BackgroundColor(PLAY),
+                BackgroundColor(BUTTON),
                 Node {
                     width: px(40),
                     height: px(40),
@@ -695,10 +695,10 @@ fn transport_bar(
             .with_children(|b| {
                 b.spawn((
                     PlayIcon,
-                    ImageNode::new(icons.play.clone()).with_color(ICON_DARK),
+                    ImageNode::new(icons.play.clone()).with_color(TEXT),
                     Node {
-                        width: px(18),
-                        height: px(18),
+                        width: px(22),
+                        height: px(22),
                         ..default()
                     },
                 ));
@@ -725,9 +725,9 @@ fn transport_bar(
                         left: px(0),
                         right: px(0),
                         top: percent(50),
-                        height: px(4),
-                        margin: UiRect::top(px(-2)),
-                        border_radius: BorderRadius::all(px(4)),
+                        height: px(RAIL_H),
+                        margin: UiRect::top(px(-RAIL_H / 2.0)),
+                        border_radius: BorderRadius::all(px(RAIL_HOVER_H)),
                         overflow: Overflow::clip(),
                         ..default()
                     },
@@ -756,20 +756,6 @@ fn transport_bar(
                         },
                     ));
                 });
-                t.spawn((
-                    Knob,
-                    BackgroundColor(Color::WHITE),
-                    BoxShadow::new(Color::BLACK.with_alpha(0.45), px(0), px(1), px(0), px(5)),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        top: percent(50),
-                        width: px(12),
-                        height: px(12),
-                        margin: UiRect::new(px(-6), px(0), px(-6), px(0)),
-                        border_radius: BorderRadius::all(px(8)),
-                        ..default()
-                    },
-                ));
                 t.spawn((
                     Tip,
                     Visibility::Hidden,
@@ -803,7 +789,7 @@ fn transport_bar(
                 .with_children(|b| {
                     b.spawn((
                         SpeedLabel,
-                        label("1×", f.bold(13.0), TEXT),
+                        label("1×", f.regular(14.0), TEXT),
                         TextLayout::justify(Justify::Center),
                         Node {
                             min_width: px(30),
@@ -815,7 +801,7 @@ fn transport_bar(
                 .with_children(|b| {
                     b.spawn((
                         ViewLabel,
-                        label("", f.bold(13.0), TEXT),
+                        label("", f.regular(14.0), TEXT),
                         TextLayout::justify(Justify::Center),
                         Node {
                             min_width: px(44),
@@ -853,23 +839,26 @@ fn segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     p.distance(a + ab * t)
 }
 
-/// A play triangle, nudged right of centre so it looks centred in a circle.
+/// A play triangle with softly rounded corners, nudged right of centre so
+/// it looks centred.
 fn play_icon(n: u32) -> Image {
+    let r = 0.06;
     let pts = [
-        Vec2::new(0.24, 0.12),
-        Vec2::new(0.24, 0.88),
-        Vec2::new(0.9, 0.5),
+        Vec2::new(0.26 + r, 0.14 + r * 1.6),
+        Vec2::new(0.26 + r, 0.86 - r * 1.6),
+        Vec2::new(0.88 - r * 1.8, 0.5),
     ];
     sdf_icon(n, |p| {
-        // Largest distance outside any edge: negative inside the triangle.
-        let mut inside = f32::MIN;
+        // Exact distance to the triangle, negative inside, less the radius.
+        let mut d = f32::MAX;
+        let mut inside = true;
         for i in 0..3 {
             let (a, b) = (pts[i], pts[(i + 1) % 3]);
-            let e = (b - a).normalize();
-            let outward = Vec2::new(-e.y, e.x);
-            inside = inside.max((p - a).dot(outward));
+            d = d.min(segment(p, a, b));
+            let e = b - a;
+            inside &= Vec2::new(-e.y, e.x).dot(p - a) <= 0.0;
         }
-        inside
+        if inside { -d - r } else { d - r }
     })
 }
 
@@ -906,14 +895,9 @@ fn activate(ev: On<Activate>, acts: Query<&Act>, mut replay: ResMut<Replay>, mut
     }
 }
 
-fn hover(mut q: Query<(&Hovered, &Act, &mut BackgroundColor), Changed<Hovered>>) {
-    for (h, act, mut bg) in &mut q {
-        bg.0 = match (act, h.get()) {
-            (Act::Play, false) => PLAY,
-            (Act::Play, true) => PLAY_HOVER,
-            (_, false) => BUTTON,
-            (_, true) => BUTTON_HOVER,
-        };
+fn hover(mut q: Query<(&Hovered, &mut BackgroundColor), (With<Act>, Changed<Hovered>)>) {
+    for (h, mut bg) in &mut q {
+        bg.0 = if h.get() { BUTTON_HOVER } else { BUTTON };
     }
 }
 
@@ -941,10 +925,9 @@ fn cursor(
     }
 }
 
-/// Drag on the timeline to seek. Decoders restart on every seek, so while
-/// dragging seek at most every 60 ms.
+/// Drag on the timeline to seek. Playback holds while dragging and resumes
+/// on release; the video feeds drop seeks they cannot keep up with.
 fn scrub(
-    time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     track: Single<&RelativeCursorPosition, With<Track>>,
     mut replay: ResMut<Replay>,
@@ -953,6 +936,9 @@ fn scrub(
     let x = track.normalized.map(|p| (p.x + 0.5).clamp(0.0, 1.0) as f64);
     if mouse.just_pressed(MouseButton::Left) && track.cursor_over() {
         s.active = true;
+        s.resume = replay.playing;
+        s.sought = f64::NAN;
+        replay.playing = false;
     }
     if !s.active {
         return;
@@ -960,15 +946,14 @@ fn scrub(
     let released = !mouse.pressed(MouseButton::Left);
     if let Some(x) = x {
         let t = replay.start + x * (replay.end - replay.start);
-        let now = time.elapsed_secs_f64();
-        if released || ((t - s.sought).abs() > 0.05 && now - s.at > 0.06) {
+        if (t - s.sought).abs() > 1e-3 || s.sought.is_nan() {
             replay.seek(t);
             s.sought = t;
-            s.at = now;
         }
     }
     if released {
         s.active = false;
+        replay.playing = s.resume && replay.t < replay.end;
     }
 }
 
@@ -988,7 +973,6 @@ fn transport(
     )>,
     mut nodes: ParamSet<(
         Single<&mut Node, With<Played>>,
-        Single<&mut Node, With<Knob>>,
         Single<&mut Node, With<Rail>>,
         Single<(&mut Node, &mut Visibility), With<Tip>>,
     )>,
@@ -1003,16 +987,8 @@ fn transport(
 
     nodes.p0().width = percent(f * 100.0);
     {
-        let mut knob = nodes.p1();
-        let d = 12.0 + 4.0 * h;
-        knob.left = percent(f * 100.0);
-        knob.width = px(d);
-        knob.height = px(d);
-        knob.margin = UiRect::new(px(-d / 2.0), px(0), px(-d / 2.0), px(0));
-    }
-    {
-        let mut rail = nodes.p2();
-        let t = 4.0 + 3.0 * h;
+        let mut rail = nodes.p1();
+        let t = RAIL_H + (RAIL_HOVER_H - RAIL_H) * h;
         rail.height = px(t);
         rail.margin = UiRect::top(px(-t / 2.0));
     }
@@ -1025,11 +1001,11 @@ fn transport(
             let on = assisted.0.iter().any(|&(a, b)| t >= a && t <= b);
             let tag = if on { "  ·  assisted" } else { "" };
             texts.p3().0 = format!("{}{tag}", mmss(t - replay.start));
-            let mut tip = nodes.p3();
+            let mut tip = nodes.p2();
             tip.0.left = percent(x * 100.0);
             *tip.1 = Visibility::Inherited;
         }
-        None => *nodes.p3().1 = Visibility::Hidden,
+        None => *nodes.p2().1 = Visibility::Hidden,
     }
 
     let set = |t: &mut Text, v: String| {
