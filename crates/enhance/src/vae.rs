@@ -61,7 +61,11 @@ impl Conv {
         let out_h = (h - k) / s + 1;
         let out_w = (w - k) / s + 1;
         let row_bytes = out_w * cin * k * k * x.dtype().size_in_bytes();
-        let rows = (STRIP_BYTES / row_bytes.max(1)).clamp(1, out_h);
+        let budget = std::env::var("TDASH_STRIP_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(STRIP_BYTES, |mb| mb << 20);
+        let rows = (budget / row_bytes.max(1)).clamp(1, out_h);
         let mut parts = Vec::with_capacity(out_h.div_ceil(rows));
         let mut r0 = 0;
         while r0 < out_h {

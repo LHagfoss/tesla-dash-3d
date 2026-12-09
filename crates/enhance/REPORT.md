@@ -28,6 +28,19 @@ frames with candle 0.11.1 on Metal. Viewer frames without the overlay:
 |---|---|---|---|---|
 | f32, candle's VAE blocks | out of memory (18.5 GB peak, then a Metal OOM) | | | |
 | f32, strip convs | 3.8 s | 1.1 s | 6.0 s | 16.7 GB |
+| f32, 8 clean frames, mean | 3.3 s | 1.3 s | 7.8 s | 17.5 GB |
+| f16 UNet and VAE (`--half`) | 3.5 s | 1.3 s | 7.8 s | 17.5 GB |
+| f16, 1 GB strips (`TDASH_STRIP_MB=1024`) | 3.7 s | 1.3 s | 8.0 s | 16.8 GB |
+
+Half precision and bigger strips do not help: the time is not in the conv
+maths but around it (padding and strip copies of whole activations, group
+norm at full size). Next: profile the decoder, pad once per strip instead
+of the whole tensor.
+
+Flicker, 8 frames 0.1 s apart at 165 s: consecutive inputs differ by 7.35
+(mean absolute, 0-255), outputs by 10.78, ratio 1.47. Every frame changes
+by about 10.5 from its input. Difix adds flicker of its own; it will need
+temporal smoothing (or the reference-view model) for video.
 
 Candle's Metal conv2d always unfolds its whole input (im2col): a 3x3 conv
 over 256 channels at 1024x576 needs 5.4 GB. The VAE's full- and

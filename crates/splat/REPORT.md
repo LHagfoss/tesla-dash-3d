@@ -123,3 +123,23 @@ Tried and dropped:
 Limits: a flat road (kerbs, verges and anything standing smear outward);
 the ground beside a car driving alongside us is never seen; poses come from
 speed and heading only on this drive (no GPS).
+
+## Sharper retrain of 150-180 s (2026-12-09)
+
+1448 px, 5 frames a second, `--render-mode mip`, up to 3M splats.
+
+| Steps | Wall time (cumulative) | Splats trained | Kept by `splat-clean` |
+|---|---|---|---|
+| 10k | 7 min | 1.83 M | 313 k (17 %) |
+| 20k | 26 min | 2.34 M | 434 k (19 %) |
+| 30k | 46 min | 2.36 M | 479 k (20 %) |
+
+Against the old 960 px, 3 fps splat the tree lines hold together as rows of
+trees instead of large floating blobs, and the far carriageway shows. 20k
+and 30k look the same from the chase view, so the drive script stops at
+20k. Steps slow down as the splat grows (7 min for the first 10k, about
+20 min for each further 10k), and about 80 % of what is trained is ground
+that `splat-clean` drops (the photo atlas draws it). So the prep now masks
+the road corridor (7 m either side, 30 m out, from each camera's mount) and
+skips seeds there, and the script caps splats at 1.5 M. Trees still smear
+from above, where no camera looked from.

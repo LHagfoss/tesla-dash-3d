@@ -44,7 +44,7 @@ pub struct Timing {
 impl Difix {
     /// Loads the model from a diffusers folder (`unet/`, `vae/`,
     /// `text_encoder/`, `tokenizer/`) onto the GPU. `half` runs the UNet in
-    /// f16; the VAE stays f32 (its config asks for that).
+    /// f16 and the VAE too (its config asks for f32: check for banding).
     pub fn load(dir: &Path, half: bool) -> Result<Difix> {
         let device = Device::new_metal(0).unwrap_or(Device::Cpu);
         let ids = tokenizer::encode(&dir.join("tokenizer"), PROMPT, 77)?;
@@ -64,7 +64,7 @@ impl Difix {
         let vae = vae::Vae::load(
             &dir.join("vae/diffusion_pytorch_model.safetensors"),
             &device,
-            DType::F32,
+            unet_dtype,
         )
         .context("loading the VAE")?;
         // Only the UNet part of the SD 2.1 config is used; its sizes are
@@ -101,8 +101,9 @@ impl Difix {
         }
         let mut timing = Timing::default();
         let t0 = std::time::Instant::now();
-        let (z, skips) = self.vae.encode(&image.to_device(&self.device)?)?;
-        let z = (z * SCALING)?;
+        let x = image.to_device(&self.device)?.to_dtype(self.unet_dtype)?;
+        let (z, skips) = self.vae.encode(&x)?;
+        let z = (z.to_dtype(DType::F32)? * SCALING)?;
         sync(&self.device)?;
         timing.encode = t0.elapsed().as_secs_f64();
 
@@ -119,7 +120,8 @@ impl Difix {
         let t2 = std::time::Instant::now();
         let out = self
             .vae
-            .decode(&(x0 / SCALING)?, &skips)?
+            .decode(&(x0 / SCALING)?.to_dtype(self.unet_dtype)?, &skips)?
+            .to_dtype(DType::F32)?
             .clamp(-1f32, 1f32)?;
         sync(&self.device)?;
         timing.decode = t2.elapsed().as_secs_f64();

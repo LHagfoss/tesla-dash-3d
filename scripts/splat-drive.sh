@@ -31,7 +31,7 @@ while [ "$t" -lt "$to" ]; do
 	nice -n 10 "$tdash" splat-prep "$drive" --from "$t" --secs "$secs" --rate 5 --width 1448
 	echo "splat-drive: $name: train $iters steps $(date +%H:%M)"
 	(cd "$stage" && nice -n 10 "$brush" "$name" --total-train-iters "$iters" \
-		--max-splats 3000000 --render-mode mip --max-resolution 1448 \
+		--max-splats 1500000 --render-mode mip --max-resolution 1448 \
 		--export-every "$iters" --export-path "./{dataset}/" > "$name/brush.log" 2>&1)
 	echo "splat-drive: $name: clean $(date +%H:%M)"
 	"$tdash" splat-clean "$drive" "$win" "$win/export_$iters.ply"

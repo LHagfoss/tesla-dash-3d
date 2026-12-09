@@ -109,6 +109,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let (w, h) = (opts.width, (cam.height * k / 2.0).round() as u32 * 2);
         let focal = cam.focal * k;
         let mount = cam.mount();
+        let road = road_pixels(&mount, (w, h), focal);
         let mut child = Command::new("ffmpeg")
             .args(["-nostdin", "-v", "error", "-ss", &format!("{local:.3}")])
             .arg("-i")
@@ -170,8 +171,8 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let mut masked = 0usize;
         for ((name, t), sky) in names.iter().zip(&skies) {
             let mut mask = mask_for(&dets, cam, *t, k, (w, h), &still, sw);
-            for (m, &s) in mask.iter_mut().zip(sky) {
-                if s {
+            for ((m, &s), &r) in mask.iter_mut().zip(sky).zip(&road) {
+                if s || r {
                     *m = 0;
                 }
             }
@@ -297,6 +298,7 @@ fn seed(
             let colour = [rgb[i], rgb[i + 1], rgb[i + 2]];
             let ray = mount.ray(u as f32, v as f32, wf, hf, focal);
             let p = match mount.ground(u as f32, v as f32, wf, hf, focal) {
+                Some(g) if on_road(g.x, g.y) => continue,
                 Some(g) if g.x.hypot(g.y) < SEED_GROUND_M => [g.x, g.y, 0.0],
                 Some(_) => continue,
                 // Above the horizon: low down it is trees and buildings;
@@ -310,6 +312,33 @@ fn seed(
             seeds.push((to_world(p, pose, origin, true), colour));
         }
     }
+}
+
+/// The road corridor around the car, car frame (x ahead, y left), metres:
+/// the photo atlas draws it, and `clean` drops splats this low anyway, so
+/// training there only grows splats that are thrown away.
+const ROAD_HALF_M: f32 = 7.0;
+const ROAD_REACH_M: f32 = 30.0;
+
+fn on_road(x: f32, y: f32) -> bool {
+    y.abs() < ROAD_HALF_M && x.abs() < ROAD_REACH_M
+}
+
+/// Pixels of one camera whose ray meets the ground inside the corridor
+/// (the same for every frame: it only depends on the mount).
+fn road_pixels(mount: &tdash_perceive::rig::Mount, (w, h): (u32, u32), focal: f32) -> Vec<bool> {
+    let (wf, hf) = (w as f32, h as f32);
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for v in 0..h {
+        for u in 0..w {
+            out.push(
+                mount
+                    .ground(u as f32, v as f32, wf, hf, focal)
+                    .is_some_and(|g| on_road(g.x, g.y)),
+            );
+        }
+    }
+    out
 }
 
 /// Mask for one frame: 0 where training should ignore the image.
