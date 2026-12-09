@@ -1,6 +1,8 @@
 //! Gaussian splats of the surroundings (M5), trained with Brush on short
 //! windows of the drive (`tdash splat-prep`, then Brush) and drawn with
-//! `bevy_gaussian_splatting`. `S` toggles.
+//! `bevy_gaussian_splatting`. `S` toggles. Windows load on a worker
+//! thread once the car comes within 150 m of their stretch of road and are
+//! dropped again past 230 m, so a whole drive of windows fits.
 //!
 //! Each window folder (`stages/splat/w<from>-<secs>/`) holds `splat.ply`
 //! (Brush's export) in the window's own frame, the viewer's axes relative
@@ -16,13 +18,29 @@ use bevy_gaussian_splatting::{
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// Brush's export, copied next to the window's `transforms.json`.
 pub const SPLAT_FILE: &str = "splat.ply";
 const STAGE_DIR: &str = "stages/splat";
 
+/// Windows whose path passes this close to the car are loaded, and dropped
+/// past the second distance, metres.
+const LOAD_M: f32 = 150.0;
+const DROP_M: f32 = 230.0;
+
+/// One trained window: its splat, origin (east, north) and drive times.
+#[derive(Clone)]
+struct Window {
+    ply: PathBuf,
+    origin: [f64; 2],
+    from: f64,
+    secs: f64,
+}
+
 pub struct SplatsPlugin {
-    windows: Vec<(PathBuf, [f64; 2])>,
+    windows: Vec<Window>,
 }
 
 impl SplatsPlugin {
@@ -34,7 +52,17 @@ impl SplatsPlugin {
 }
 
 #[derive(Resource)]
-struct Windows(Vec<(PathBuf, [f64; 2])>);
+struct Windows {
+    list: Vec<Window>,
+    /// Points along each window's stretch of the path, viewer frame.
+    paths: Vec<Vec<Vec3>>,
+    /// Loaded windows and their entities; windows being parsed.
+    shown: Vec<Option<Entity>>,
+    loading: Vec<bool>,
+    hidden: bool,
+    from_worker: Mutex<Receiver<(usize, Option<PlanarGaussian3d>)>>,
+    to_main: Sender<(usize, Option<PlanarGaussian3d>)>,
+}
 
 #[derive(Component)]
 struct Splat;
@@ -44,15 +72,19 @@ impl Plugin for SplatsPlugin {
         if self.windows.is_empty() {
             return;
         }
+        info!("splats: {} trained windows", self.windows.len());
         app.add_plugins(GaussianSplattingPlugin)
-            .insert_resource(Windows(self.windows.clone()))
-            .add_systems(PostStartup, (load, mark_camera))
-            .add_systems(Update, toggle);
+            .insert_resource(Found(self.windows.clone()))
+            .add_systems(PostStartup, (setup, mark_camera))
+            .add_systems(Update, (stream, toggle).after(crate::advance_clock));
     }
 }
 
-/// Windows with a trained splat, and their origins (east, north).
-fn find(drive_dir: &Path) -> Vec<(PathBuf, [f64; 2])> {
+#[derive(Resource)]
+struct Found(Vec<Window>);
+
+/// Windows with a trained splat.
+fn find(drive_dir: &Path) -> Vec<Window> {
     let Ok(dirs) = fs::read_dir(drive_dir.join(STAGE_DIR)) else {
         return Vec::new();
     };
@@ -67,35 +99,105 @@ fn find(drive_dir: &Path) -> Vec<(PathBuf, [f64; 2])> {
             continue;
         };
         if ply.is_file() {
-            out.push((ply, [e, n]));
+            out.push(Window {
+                ply,
+                origin: [e, n],
+                from: o["from"].as_f64().unwrap_or(0.0),
+                secs: o["secs"].as_f64().unwrap_or(0.0),
+            });
         }
     }
+    out.sort_by(|a, b| a.from.total_cmp(&b.from));
     out
 }
 
-fn load(
+fn setup(mut commands: Commands, found: Res<Found>, replay: Res<crate::Replay>) {
+    let list = found.0.clone();
+    let paths = list
+        .iter()
+        .map(|w| {
+            let n = (w.secs.ceil() as usize).max(1);
+            (0..=n)
+                .map(|k| {
+                    crate::scene::world(&replay.track.at(w.from + w.secs * k as f64 / n as f64))
+                })
+                .collect()
+        })
+        .collect();
+    let (to_main, from_worker) = channel();
+    commands.insert_resource(Windows {
+        shown: vec![None; list.len()],
+        loading: vec![false; list.len()],
+        list,
+        paths,
+        hidden: false,
+        from_worker: Mutex::new(from_worker),
+        to_main,
+    });
+}
+
+/// Load the windows near the car on a worker thread, drop far ones.
+fn stream(
     mut commands: Commands,
-    windows: Res<Windows>,
+    replay: Res<crate::Replay>,
+    mut w: ResMut<Windows>,
     mut clouds: ResMut<Assets<PlanarGaussian3d>>,
 ) {
-    for (ply, [e, n]) in &windows.0 {
-        let cloud = fs::File::open(ply)
-            .map(BufReader::new)
-            .and_then(|mut r| parse_ply_3d(&mut r));
-        let cloud = match cloud {
-            Ok(c) => c,
-            Err(err) => {
-                warn!("splats: {}: {err}", ply.display());
-                continue;
-            }
-        };
-        info!("splats: {} from {}", cloud.len(), ply.display());
-        commands.spawn((
-            Splat,
-            PlanarGaussian3dHandle(clouds.add(cloud)),
-            CloudSettings::default(),
-            Transform::from_xyz(*e as f32, 0.0, -(*n as f32)),
-        ));
+    let w = &mut *w;
+    let car = crate::scene::world(&replay.track.at(replay.t));
+    for i in 0..w.list.len() {
+        let d = w.paths[i]
+            .iter()
+            .map(|p| p.distance(car))
+            .fold(f32::MAX, f32::min);
+        if d > DROP_M
+            && let Some(e) = w.shown[i].take()
+        {
+            commands.entity(e).despawn();
+            info!("splats: dropped {}", w.list[i].ply.display());
+        } else if d < LOAD_M && w.shown[i].is_none() && !w.loading[i] {
+            w.loading[i] = true;
+            let ply = w.list[i].ply.clone();
+            let tx = w.to_main.clone();
+            std::thread::spawn(move || {
+                let cloud = fs::File::open(&ply)
+                    .map(BufReader::new)
+                    .and_then(|mut r| parse_ply_3d(&mut r));
+                let cloud = match cloud {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        warn!("splats: {}: {err}", ply.display());
+                        None
+                    }
+                };
+                let _ = tx.send((i, cloud));
+            });
+        }
+    }
+    let done: Vec<_> = match w.from_worker.lock() {
+        Ok(rx) => rx.try_iter().collect(),
+        Err(_) => Vec::new(),
+    };
+    for (i, cloud) in done {
+        w.loading[i] = false;
+        let Some(cloud) = cloud else { continue };
+        let win = &w.list[i];
+        info!("splats: {} from {}", cloud.len(), win.ply.display());
+        let [e, n] = win.origin;
+        let id = commands
+            .spawn((
+                Splat,
+                PlanarGaussian3dHandle(clouds.add(cloud)),
+                CloudSettings::default(),
+                Transform::from_xyz(e as f32, 0.0, -(n as f32)),
+                if w.hidden {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                },
+            ))
+            .id();
+        w.shown[i] = Some(id);
     }
 }
 
@@ -114,8 +216,13 @@ fn mark_camera(
     }
 }
 
-fn toggle(keys: Res<ButtonInput<KeyCode>>, mut splats: Query<&mut Visibility, With<Splat>>) {
+fn toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut w: ResMut<Windows>,
+    mut splats: Query<&mut Visibility, With<Splat>>,
+) {
     if keys.just_pressed(KeyCode::KeyS) {
+        w.hidden = !w.hidden;
         for mut v in &mut splats {
             *v = match *v {
                 Visibility::Hidden => Visibility::Inherited,
