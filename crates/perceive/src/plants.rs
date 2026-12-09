@@ -13,7 +13,14 @@
 //! - Cells seen often enough become plants, tallest first, each taking the
 //!   cells within its crown: over 3 m a tree, under it a bush.
 //!
-//! Output: `stages/plants/plants.json`, world metres as `track::Pose`.
+//! - The same pass gives the surroundings: every scaled pixel (not only
+//!   green ones, not sky) from 3 to 50 m votes into a second 1 m grid of
+//!   height and colour, which the viewer draws as a coloured height
+//!   surface (tree lines, buildings, verges, embankments). All six
+//!   cameras are used, so both sides and behind are covered.
+//!
+//! Output: `stages/plants/plants.json` and
+//! `stages/surround/surround.json`, world metres as `track::Pose`.
 
 use crate::objects::RIG_FILE;
 use crate::rig::Fitted;
@@ -33,6 +40,15 @@ use tdash_core::{Camera, Drive};
 
 pub const STAGE_DIR: &str = "stages/plants";
 pub const PLANTS_FILE: &str = "plants.json";
+pub const SURROUND_DIR: &str = "stages/surround";
+pub const SURROUND_FILE: &str = "surround.json";
+/// Surroundings: pixels this far from the car, metres, count; a cell needs
+/// this many votes.
+const SURROUND_FAR_M: f32 = 50.0;
+const SURROUND_MIN_VOTES: f32 = 3.0;
+/// A pixel is not trusted when its model output is below this share of the
+/// road's mean (sky and the far distance, where the scale fit is weakest).
+const MIN_REL_DEPTH: f64 = 0.15;
 
 /// Model input: the image scaled to this, both multiples of 14.
 const IN_W: usize = 518;
@@ -143,22 +159,15 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             })
             .unwrap_or_default();
     dets.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
-    let cams: Vec<&Fitted> = rig
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.camera,
-                Camera::Front | Camera::LeftPillar | Camera::RightPillar
-            )
-        })
-        .collect();
+    let cams: Vec<&Fitted> = rig.iter().collect();
     if cams.is_empty() {
-        bail!("no front or pillar camera in the rig");
+        bail!("no camera in the rig");
     }
     let mut session = load(&opts.model)?;
     let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
     let started = Instant::now();
     let mut grid: HashMap<(i64, i64), Cell> = HashMap::new();
+    let mut around: HashMap<(i64, i64), Cell> = HashMap::new();
     let (mut frames, mut scaled) = (0usize, 0usize);
     let mut rgb = vec![0u8; IN_W * IN_H * 3];
     let mut input = vec![0f32; 3 * IN_W * IN_H];
@@ -211,7 +220,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 );
                 frames += 1;
                 let boxes = boxes_at(&dets, cam, t);
-                if vote(cam, &rgb, depth, (dw, dh), &boxes, &track.at(t), &mut grid) {
+                let grids = (&mut grid, &mut around);
+                if vote(cam, &rgb, depth, (dw, dh), &boxes, &track.at(t), grids) {
                     scaled += 1;
                 }
             }
@@ -225,6 +235,18 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             started.elapsed().as_secs_f64()
         );
     }
+    let surround = surround_cells(&around);
+    let sdir = drive_dir.join(SURROUND_DIR);
+    fs::create_dir_all(&sdir)?;
+    fs::write(
+        sdir.join(SURROUND_FILE),
+        serde_json::to_vec(&serde_json::json!({ "cell_m": CELL_M, "cells": surround }))?,
+    )?;
+    eprintln!(
+        "plants: {} surrounding cells into {}",
+        surround.len(),
+        sdir.display()
+    );
     let plants = pick(&grid);
     let dir = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&dir)?;
@@ -271,6 +293,29 @@ fn boxes_at(dets: &[Placed], cam: &Fitted, t: f64) -> Vec<[f32; 4]> {
         .collect()
 }
 
+/// Whether a pixel looks like open sky: bright, and blue or colourless.
+fn sky(c: [f32; 3]) -> bool {
+    let [r, g, b] = c;
+    let lo = r.min(g).min(b);
+    let hi = r.max(g).max(b);
+    lo > 150.0 && (b >= r && b >= g || hi - lo < 18.0)
+}
+
+/// Surrounding cells seen often enough: `[i, j, height dm, r, g, b]`.
+fn surround_cells(around: &HashMap<(i64, i64), Cell>) -> Vec<[i64; 6]> {
+    let mut out: Vec<[i64; 6]> = around
+        .iter()
+        .filter(|(_, c)| c.votes >= SURROUND_MIN_VOTES)
+        .map(|(&(i, j), c)| {
+            let rgb = c.colour.map(|v| (v / c.n).round() as i64);
+            let h = (c.height() * 10.0).round() as i64;
+            [i, j, h, rgb[0], rgb[1], rgb[2]]
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// Whether a pixel looks like leaves or grass: green over red and blue.
 fn green(c: [f32; 3]) -> bool {
     let [r, g, b] = c;
@@ -286,7 +331,10 @@ fn vote(
     (dw, dh): (usize, usize),
     boxes: &[[f32; 4]],
     pose: &tdash_core::track::Pose,
-    grid: &mut HashMap<(i64, i64), Cell>,
+    (grid, around): (
+        &mut HashMap<(i64, i64), Cell>,
+        &mut HashMap<(i64, i64), Cell>,
+    ),
 ) -> bool {
     let mount = cam.mount();
     let (w, h) = (dw as f32, dh as f32);
@@ -363,24 +411,30 @@ fn vote(
 
     let (sh, ch) = pose.heading.sin_cos();
     let mut frame_votes: HashMap<(i64, i64), f32> = HashMap::new();
+    let mut frame_around: HashMap<(i64, i64), f32> = HashMap::new();
     for v in (0..dh).step_by(STEP) {
         if (v as f32) > hood * h {
             break;
         }
         for u in (0..dw).step_by(STEP) {
             let c = colour(u, v);
-            if !green(c) || boxed(u, v) {
+            if boxed(u, v) {
                 continue;
             }
-            let inv = s * f64::from(depth[v * dw + u]) + t0;
-            if inv <= 1.0 / f64::from(FAR_M) * 0.5 {
+            let raw = f64::from(depth[v * dw + u]);
+            if raw < MIN_REL_DEPTH * mx || sky(c) {
+                continue;
+            }
+            let is_green = green(c);
+            let inv = s * raw + t0;
+            if inv <= 1.0 / f64::from(SURROUND_FAR_M) {
                 continue;
             }
             let dist = (1.0 / inv) as f32;
             let ray = mount.ray(u as f32, v as f32, w, h, focal);
             let p = mount.pos + ray * dist;
             let flat = p.x.hypot(p.y);
-            if p.z < MIN_HEIGHT_M || !(NEAR_M..=FAR_M).contains(&flat) {
+            if flat < NEAR_M {
                 continue;
             }
             let (x, y) = (f64::from(p.x), f64::from(p.y));
@@ -390,6 +444,17 @@ fn vote(
                 (east / CELL_M).floor() as i64,
                 (north / CELL_M).floor() as i64,
             );
+            let fa = frame_around.entry(key).or_insert(0.0);
+            if *fa < MAX_VOTES_PER_FRAME {
+                *fa += 1.0;
+                around
+                    .entry(key)
+                    .or_default()
+                    .add(p.z.clamp(0.0, MAX_HEIGHT_M), c, 1.0);
+            }
+            if !is_green || p.z < MIN_HEIGHT_M || flat > FAR_M {
+                continue;
+            }
             // Each frame gives a cell at most a few votes, so one close
             // bush filling the view is not "seen often".
             let fv = frame_votes.entry(key).or_insert(0.0);

@@ -225,3 +225,27 @@ nano, and 530 cars against 416, so the day drive now uses medium:
   reads a little near. Several heads at one junction are separate tracks.
   Their colour (red, amber, green) is not read yet.
 - HW3 rigs are not covered (the stage refuses them).
+
+# Plants and surroundings (`tdash plants`)
+
+Depth Anything V2 Small (Apache-2.0, ONNX, CPU) on every camera once a
+second. Each frame's relative depth is put in metres with a line fitted to
+road pixels 3-20 m away (model output against 1 / true distance). Pixels
+below 15 % of the road's mean output (sky, far distance) and sky-coloured
+pixels are dropped.
+
+- Plants: green pixels standing over 0.6 m, 3-40 m out, vote into a 1 m
+  grid; the tallest well-seen cells become trees (over 3 m) or bushes.
+- Surroundings: every remaining pixel 3-50 m out votes into a second 1 m
+  grid (height = median of the four tallest, mean colour); cells with 3
+  votes are kept. The viewer draws them as a coloured height surface
+  (`apps/viewer/src/surround.rs`, `Y`), 3x3 median on heights, holes up
+  to 2 cells filled.
+
+| Run (150-170 s) | Cameras | Frames | Time | Trees | Bushes | Surround cells |
+|---|---|---|---|---|---|---|
+| First test | front, pillars | 60 | 1.3 s/frame (Brush training) | 197 | 64 | - |
+| With surroundings | all six | 120 | 93 s | 108 | 104 | 25,183 |
+
+Surround heights: median 0.3 m, p75 2.9 m, p90 7.5 m, p99 13.1 m. The
+second run drops far trees (the 15 % depth floor), hence fewer trees.

@@ -18,6 +18,7 @@ mod prefs;
 mod road;
 mod scene;
 mod splats;
+mod surround;
 mod video;
 
 use anyhow::{Result, anyhow, bail};
@@ -282,6 +283,7 @@ fn main() -> Result<()> {
         objects::ObjectsPlugin,
         splats::SplatsPlugin::new(&args.drive),
         plants::PlantsPlugin::new(&args.drive),
+        surround::SurroundPlugin::new(&args.drive),
         hud::HudPlugin,
     ))
     .add_systems(Update, (keys, advance_clock).chain())

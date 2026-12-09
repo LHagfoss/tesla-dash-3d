@@ -123,7 +123,10 @@ fn spawn(
         let turn = Quat::from_rotation_y(jitter * std::f32::consts::TAU);
         let h = p.height.max(0.6);
         if p.tree {
-            let trunk_h = h * 0.45;
+            // Roadside trees here are mostly tall and thin (pines, palms):
+            // a long trunk and a crown over the top half, no wider than a
+            // fifth of the height.
+            let trunk_h = h * 0.55;
             let trunk_r = (0.08 + 0.015 * h).min(0.35);
             commands.spawn((
                 Mesh3d(trunk.clone()),
@@ -137,8 +140,8 @@ fn spawn(
             ));
             // The crown: a tall ellipsoid over the trunk's top, with a
             // second smaller one for a less regular outline.
-            let crown_h = h * 0.6;
-            let r = p.radius;
+            let crown_h = h * 0.55;
+            let r = p.radius.min(0.2 * h + 0.4);
             commands.spawn((
                 Mesh3d(crown.clone()),
                 MeshMaterial3d(leaf.clone()),
