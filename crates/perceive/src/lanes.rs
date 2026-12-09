@@ -71,7 +71,10 @@ pub fn run(drive_dir: &Path, drive: &Drive, opts: &Options) -> Result<usize> {
             .arg("-i")
             .arg(path)
             .args(["-vf"])
-            .arg(format!("fps={RATE_HZ},scale={width}:{height}:flags=area"))
+            .arg(format!(
+                "{},scale={width}:{height}:flags=area",
+                tdash_core::video::fps_filter(f64::from(RATE_HZ))
+            ))
             .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
             .stdout(Stdio::piped())
             .spawn()

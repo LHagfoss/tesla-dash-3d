@@ -34,10 +34,72 @@ pub struct Meas {
     pub height: Option<f32>,
     /// Height of a light's or sign's middle above the road, metres.
     pub elev: Option<f32>,
+    /// What the range was worked out from, to work it out again once the
+    /// track's own height is known.
+    pub cue: Option<Cue>,
 }
 
-/// A track ends after this long unseen.
-const LOST_S: f64 = 2.0;
+/// The range cues of one box standing on the road.
+#[derive(Debug, Clone, Copy)]
+pub struct Cue {
+    /// Range from where the box meets the road and its uncertainty,
+    /// metres from the camera, the camera's range correction applied.
+    pub ground: Option<(f32, f32)>,
+    /// Angle the box spans top to bottom, radians, if its top is in view.
+    pub angle: Option<f32>,
+    /// Half the object's depth along the line of sight, added to the
+    /// range to reach its middle, metres.
+    pub push: f32,
+    /// Position variance across the line of sight, metres squared.
+    pub across: f32,
+}
+
+impl Meas {
+    /// The same box at `range` metres from the camera (to its near face),
+    /// known to `range_sd`.
+    pub fn at_range(&self, range: f32, range_sd: f32) -> Meas {
+        let Some(cue) = self.cue else {
+            return *self;
+        };
+        let (de, dn) = (self.east - self.from[0], self.north - self.from[1]);
+        let len = de.hypot(dn);
+        if len < 1e-6 {
+            return *self;
+        }
+        let (ue, un) = (de / len, dn / len);
+        let d = f64::from(range + cue.push);
+        let along = f64::from(range_sd * range_sd + 0.25);
+        let across = f64::from(cue.across);
+        // Along (ue, un), across (-un, ue).
+        let cov = [
+            [
+                along * ue * ue + across * un * un,
+                (along - across) * ue * un,
+            ],
+            [
+                (along - across) * ue * un,
+                along * un * un + across * ue * ue,
+            ],
+        ];
+        Meas {
+            east: self.from[0] + ue * d,
+            north: self.from[1] + un * d,
+            cov,
+            ..*self
+        }
+    }
+}
+
+/// Works a track's boxes out again as one object (its own size instead of
+/// a typical one); None leaves the track as it is.
+pub type Refine<'a> = &'a dyn Fn(&[Meas]) -> Option<Vec<Meas>>;
+
+/// A track ends after this long unseen. Coasting longer, its gate grows
+/// past the next lane and it picks up another car's box (2 s gave tracks
+/// crossing the highway sideways and through our own car); pieces of one
+/// car that this splits are joined again by `stitch`, which compares
+/// their paths.
+const LOST_S: f64 = 1.0;
 /// Tracks with fewer measurements are dropped as noise.
 const MIN_HITS: usize = 4;
 /// Road users need more: a car that shows for under a second and a
@@ -88,6 +150,15 @@ const LANE_HEADING: f64 = 30.0 * std::f64::consts::PI / 180.0;
 /// Strength of the pull, 0 to 1 (applied twice): 1 flattens the lane's
 /// middle completely.
 const LANE_PULL: f64 = 0.85;
+/// The pull is full for tracks moving sideways slower than `LANE_SLOW_MPS`
+/// (keeping a lane, or changing it at an ordinary pace) and gone by
+/// `LANE_FAST_MPS`: pulled, a track crossing lanes fast would stand in
+/// each lane's middle and leap to the next (3 m in a tenth of a second).
+const LANE_SLOW_MPS: f64 = 1.0;
+const LANE_FAST_MPS: f64 = 2.5;
+/// Sideways speed for that is taken over this many output points either
+/// side (about a second in all).
+const LANE_SPEED_SPAN: usize = 5;
 /// A settled car turns at most this far from its lane while changing
 /// lanes, radians.
 const LANE_YAW_MAX: f64 = 12.0 * std::f64::consts::PI / 180.0;
@@ -302,9 +373,32 @@ impl Tracker {
     /// Smooths every track kept, resamples it at a steady rate and gives it
     /// headings. Also returns, per camera, the measurements' offsets from
     /// the smoothed tracks (for checking the rig).
-    pub fn finish(mut self, ego: &Track, cams: usize) -> (Vec<ObjectTrack>, Vec<Residuals>) {
+    pub fn finish(self, ego: &Track, cams: usize) -> (Vec<ObjectTrack>, Vec<Residuals>) {
+        self.finish_with(ego, cams, None)
+    }
+
+    /// `finish`, with every joined track's boxes passed through `refine`
+    /// and filtered again before smoothing.
+    pub fn finish_with(
+        mut self,
+        ego: &Track,
+        cams: usize,
+        refine: Option<Refine>,
+    ) -> (Vec<ObjectTrack>, Vec<Residuals>) {
         self.done.append(&mut self.open);
-        let done = stitch(std::mem::take(&mut self.done));
+        let mut done = stitch(std::mem::take(&mut self.done));
+        if let Some(refine) = refine {
+            for o in &mut done {
+                let meas: Vec<Meas> = o.steps.iter().map(|s| s.m).collect();
+                let Some(better) = refine(&meas) else {
+                    continue;
+                };
+                for (s, m) in o.steps.iter_mut().zip(better) {
+                    s.m = m;
+                }
+                o.steps = refilter(&o.steps, o.accel);
+            }
+        }
         let frame = PathFrame::new(ego);
         let mut res = vec![Residuals::default(); cams];
         let mut out = Vec::new();
@@ -681,16 +775,32 @@ fn settle_in_lane(points: &mut [TrackPoint], frame: &PathFrame) {
     if offs[offs.len() / 2] > LANE_HEADING {
         return;
     }
-    let lefts: Vec<f64> = at.iter().map(|l| lane_pull(lane_pull(l.left))).collect();
+    let n = points.len();
+    let lefts: Vec<f64> = (0..n)
+        .map(|i| {
+            let (a, b) = (
+                i.saturating_sub(LANE_SPEED_SPAN),
+                (i + LANE_SPEED_SPAN).min(n - 1),
+            );
+            let dt = (points[b].t_s - points[a].t_s).max(1e-3);
+            let sideways = ((at[b].left - at[a].left) / dt).abs();
+            let pull = (1.0 - (sideways - LANE_SLOW_MPS) / (LANE_FAST_MPS - LANE_SLOW_MPS))
+                .clamp(0.0, 1.0);
+            let x = at[i].left;
+            x + pull * (lane_pull(lane_pull(x)) - x)
+        })
+        .collect();
+    // Moved sideways by the pull alone: placing the point again from its
+    // path coordinates would also shift it where the path bends (a point
+    // off a corner of the path does not map back onto itself).
     for (p, (l, left)) in points.iter_mut().zip(at.iter().zip(&lefts)) {
-        if let Some((e, n)) = frame.place(l.s, *left) {
-            p.east = e;
-            p.north = n;
-        }
+        let (sh, ch) = l.heading.sin_cos();
+        let d = left - l.left;
+        p.east -= d * ch;
+        p.north += d * sh;
     }
     // Along the lane, turned by the sideways motion that is left (left is
     // anticlockwise; headings run clockwise).
-    let n = points.len();
     for i in 0..n {
         let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
         let dt = (points[b].t_s - points[a].t_s).max(1e-3);
@@ -1113,6 +1223,7 @@ mod tests {
             trusted: true,
             height: None,
             elev: None,
+            cue: None,
         }
     }
 
@@ -1237,6 +1348,54 @@ mod tests {
         assert!((lane_pull(LANE_M / 2.0) - LANE_M / 2.0).abs() < 1e-9);
         // Far beyond the lanes pulled: untouched.
         assert_eq!(lane_pull(20.0), 20.0);
+    }
+
+    /// A straight path due north at 20 m/s, and a track along it for 4 s
+    /// whose left offset at time `t` is `left(t)`.
+    fn settled(left: impl Fn(f64) -> f64) -> Vec<TrackPoint> {
+        use tdash_core::track::Pose;
+        let poses: Vec<Pose> = (0..=100)
+            .map(|k| Pose {
+                t_s: k as f64 * 0.1,
+                east: 0.0,
+                north: k as f64 * 2.0,
+                heading: 0.0,
+            })
+            .collect();
+        let frame = PathFrame::new(&Track { poses, gps: false });
+        let mut points: Vec<TrackPoint> = (0..=40)
+            .map(|k| {
+                let t = k as f64 * 0.1;
+                TrackPoint {
+                    t_s: t,
+                    east: -left(t),
+                    north: 30.0 + 20.0 * t,
+                    heading: 0.0,
+                }
+            })
+            .collect();
+        settle_in_lane(&mut points, &frame);
+        points
+    }
+
+    #[test]
+    fn lane_pull_centres_a_car_keeping_its_lane() {
+        // 0.8 m off the middle of the next lane to the left.
+        let p = settled(|_| LANE_M + 0.8);
+        for q in &p {
+            assert!((-q.east - LANE_M).abs() < 0.2, "{q:?}");
+        }
+    }
+
+    #[test]
+    fn lane_pull_lets_a_fast_crossing_track_through() {
+        // Crossing three lanes at 6 m/s: pulled in full it stood in each
+        // lane's middle and leapt 3 m to the next between two points.
+        let p = settled(|t| -8.0 + 6.0 * t);
+        for w in p.windows(2) {
+            let step = (w[1].east - w[0].east).abs();
+            assert!((step - 0.6).abs() < 0.05, "sideways step {step}");
+        }
     }
 
     #[test]

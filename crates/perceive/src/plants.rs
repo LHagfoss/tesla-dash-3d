@@ -192,7 +192,10 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 .arg("-i")
                 .arg(&file.path)
                 .arg("-vf")
-                .arg(format!("fps={RATE_HZ},scale={IN_W}:{IN_H}:flags=bicubic"))
+                .arg(format!(
+                    "{},scale={IN_W}:{IN_H}:flags=bicubic",
+                    tdash_core::video::fps_filter(RATE_HZ)
+                ))
                 .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
                 .stdout(Stdio::piped())
                 .spawn()
