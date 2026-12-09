@@ -810,9 +810,11 @@ pub struct CleanOptions {
     pub corridor_top: f32,
     /// Drop splats further than this from our path, metres.
     pub max_dist: f32,
-    /// Drop splats lower than this: the ground, which the camera road
-    /// texture shows better than splats seen only at grazing angles.
+    /// Drop splats lower than this within `road` metres of our path: the
+    /// camera road texture shows the road better than splats seen only at
+    /// grazing angles. Verges and kerbs further out stay.
     pub min_height: f32,
+    pub road: f32,
     /// Drop streaks: longest axis over this many times the middle one
     /// (motion blur in the side cameras) and longer than 0.5 m.
     pub max_stretch: f32,
@@ -826,7 +828,8 @@ impl Default for CleanOptions {
             corridor: 6.0,
             corridor_top: 0.4,
             max_dist: 60.0,
-            min_height: 0.5,
+            min_height: 0.3,
+            road: 9.0,
             max_stretch: 8.0,
         }
     }
@@ -867,6 +870,7 @@ pub fn clean(
             .context(name.to_string())
     };
     let (x, y, z, op) = (ix("x")?, ix("y")?, ix("z")?, ix("opacity")?);
+    let dc = [ix("f_dc_0")?, ix("f_dc_1")?, ix("f_dc_2")?];
     let scales = [ix("scale_0")?, ix("scale_1")?, ix("scale_2")?];
     let stride = props.len() * 4;
     let body = &bytes[head_len..];
@@ -908,13 +912,26 @@ pub fn clean(
             continue;
         }
         let (px, py, pz) = (f(s, x), f(s, y), f(s, z));
-        if !(opts.min_height..30.0).contains(&py) {
+        if !(-1.0..30.0).contains(&py) {
             continue;
+        }
+        // What the sky was painted bleeds into the edges of trees.
+        if py > 2.0 && opacity < 0.9 {
+            let sky = (0..3).all(|k| {
+                let c = 0.5 + 0.282_094_8 * f(s, dc[k]);
+                (c - f32::from(SKY_PAINT[k]) / 255.0).abs() < 0.06
+            });
+            if sky {
+                continue;
+            }
         }
         let d = path
             .iter()
             .map(|q| (q[0] - px).hypot(q[1] - pz))
             .fold(f32::INFINITY, f32::min);
+        if d < opts.road && py < opts.min_height {
+            continue;
+        }
         if d > opts.max_dist || (d < opts.corridor && py > opts.corridor_top) {
             continue;
         }
