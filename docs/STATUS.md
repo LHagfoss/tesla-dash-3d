@@ -125,12 +125,17 @@ close to the in-car "generative" view as we can (a photoreal street seen
 from a virtual camera above the car, planned path on top); live input is
 later. Heavy jobs wait for the user's go and run at night:
 `scripts/night.sh data/drives/<id>` (objects, ground, plants/terrain,
-splats; resumable, log in `<drive>/night.log`). Paused 2026-12-09 15:45 at
-the user's request; nothing is running.
+splats; resumable, log in `<drive>/night.log`). First full night run
+started 2026-12-09 17:53 on `cfahlgren1` (plants, then 9 splat windows,
+about 4-4.5 h), detached with nohup; a 20 s polished clip from 150 s
+(`scripts/polish-clip.sh`) is queued to start when it ends (output in
+`<drive>/clips/150-20/`, log `clip.out`). The clip's render step needs
+the screen awake and unlocked.
 
 Branch stack (all pushed, none merged): `feat/ground-atlas` ->
 `feat/splat-whole-drive` -> `feat/perceive-plants` -> `feat/enhance-difix`
--> `feat/scene-surroundings` (current).
+-> `feat/scene-surroundings` -> `feat/enhance-clip` (current: capture
+waits for splats, `--smooth`, clip script).
 
 - Road atlas (`tdash ground`, `atlas.rs`, `G`): whole drive done (58 s).
 - Splats: 150-180 s retrained at 1448 px (better than 960 px; 20k = 30k
@@ -140,13 +145,14 @@ Branch stack (all pushed, none merged): `feat/ground-atlas` ->
   not measured yet (old: 26 min a window).
 - Plants and terrain (`tdash plants`, all six cameras): trees (`T`) and a
   coloured height surface (`Y`); 20 s test only. Reads as clay.
-- Difix (`tdash enhance`): works, 12.5 s a frame (VAE 11 s), adds flicker
-  (ratio 1.47). Viewer `--shot-clean --shots N --shot-step s`.
+- Difix (`tdash enhance`): works, 12-22 s a frame (VAE most of it), adds
+  flicker (ratio 1.33-1.47); `--smooth 0.5` brings it to 1.16 with a faint
+  ghost on tree tops. Viewer `--shot-clean --shots N --shot-step s`.
 
 ## Next step (look plan, in order)
 
-1. Night run (user starts it, or says go): `scripts/night.sh
-   data/drives/cfahlgren1`; check `night.log`, time per splat window.
+1. Morning after 2026-12-09: check `night.log` (time per splat window,
+   any failures), `clip.out` and `clips/150-20/side-by-side.mp4`.
 2. Splats that hold up from above: Difix3D+-style update. Render chase and
    orbit views of each trained window, fix them with Difix, add them as
    extra training views, train a few thousand more steps. This is what
@@ -155,8 +161,8 @@ Branch stack (all pushed, none merged): `feat/ground-atlas` ->
    depth surface like the atlas) where there is no splat.
 4. Objects: a proper car model (glTF) for ours and the others, lights and
    signs already there; matching materials.
-5. Export: `tdash-viewer --record` writes frames along the drive, Difix
-   them with temporal smoothing, encode a video.
+5. Export: done as `scripts/polish-clip.sh`; next is motion-compensated
+   smoothing (the verges get none now) and a faster VAE for longer clips.
 6. Profile the Difix VAE (pad per strip, not the whole tensor).
 7. Merge the stack to `main` when the user agrees.
 
