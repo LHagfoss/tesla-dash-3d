@@ -172,7 +172,8 @@ impl Tracker {
             o.p = pf;
             o.last_t = t;
             o.score_sum += m.score;
-            o.heights.extend(m.height);
+            o.heights
+                .extend(m.height.filter(|h| h.is_finite() && *h > 0.2));
             match o.votes.iter_mut().find(|v| v.0 == m.class) {
                 Some(v) => v.1 += m.score,
                 None => o.votes.push((m.class, m.score)),
@@ -211,7 +212,11 @@ impl Tracker {
                 last_t: t,
                 votes: vec![(m.class, m.score)],
                 score_sum: m.score,
-                heights: m.height.into_iter().collect(),
+                heights: m
+                    .height
+                    .filter(|h| h.is_finite() && *h > 0.2)
+                    .into_iter()
+                    .collect(),
                 steps: vec![Step {
                     t,
                     xp: x,
@@ -278,14 +283,17 @@ impl Tracker {
                 .iter()
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map_or(Class::Car, |v| v.0);
+            let h_med = median(&o.heights);
             // Pickups and vans come out as trucks; their height tells.
-            if class == Class::Truck && median(&o.heights).is_some_and(|h| h < PICKUP_MAX_M) {
+            if class == Class::Truck && h_med.is_some_and(|h| h < PICKUP_MAX_M) {
                 class = Class::Car;
             }
+            let size = h_med.map(|h| size_from_height(class, h));
             out.push(ObjectTrack {
                 id: o.id,
                 class,
                 score: o.score_sum / o.steps.len() as f32,
+                size,
                 points: resample(&o.steps, &smooth, ego),
             });
         }
@@ -298,6 +306,26 @@ fn median(v: &[f32]) -> Option<f32> {
     let mut v = v.to_vec();
     v.sort_by(f32::total_cmp);
     v.get(v.len() / 2).copied()
+}
+
+/// Derives `(length, width, height)` in metres from a track's median measured
+/// height, clamping height to a sane range per class and scaling footprint
+/// gently from the class default (e.g. a 1.8 m tall car is an SUV: a bit
+/// longer and wider without growing proportionally).
+fn size_from_height(class: Class, raw_h: f32) -> [f32; 3] {
+    let (l0, w0, h0) = class.size();
+    let (h_min, h_max, l_gain, w_gain) = match class {
+        Class::Car => (1.2, 2.25, 0.35, 0.25),
+        Class::Truck => (2.3, 4.2, 0.7, 0.2),
+        Class::Bus => (2.6, 4.0, 0.3, 0.1),
+        Class::Person => (1.2, 2.0, 0.2, 0.2),
+        Class::Bicycle | Class::Motorcycle => (1.1, 1.9, 0.25, 0.25),
+    };
+    let h = raw_h.clamp(h_min, h_max);
+    let r = h / h0;
+    let l = l0 * (1.0 + l_gain * (r - 1.0));
+    let w = w0 * (1.0 + w_gain * (r - 1.0));
+    [l, w, h]
 }
 
 /// `want`, or the road's direction (the ego car's, or its reverse) when
@@ -696,5 +724,43 @@ mod tests {
             "{mid:?}"
         );
         assert!((mid.heading.abs() - std::f64::consts::PI).abs() < 0.2);
+    }
+
+    #[test]
+    fn size_from_height_clamps_and_scales_sensibly() {
+        let [l, w, h] = size_from_height(Class::Car, 1.8);
+        assert!((h - 1.8).abs() < 1e-5);
+        assert!(l > 4.9 && l < 5.3, "SUV length {l}");
+        assert!(w > 1.9 && w < 2.05, "SUV width {w}");
+
+        // Extreme heights clamp to sane class bounds.
+        assert!((size_from_height(Class::Car, 0.5)[2] - 1.2).abs() < 1e-5);
+        assert!((size_from_height(Class::Car, 5.0)[2] - 2.25).abs() < 1e-5);
+        assert!((size_from_height(Class::Truck, 9.0)[2] - 4.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn track_populates_size_from_median_height() {
+        let mut tr = Tracker::default();
+        for (k, h) in [1.75, 1.82, 1.79, 2.4, 1.80].into_iter().enumerate() {
+            let t = k as f64 * 0.2;
+            let mut m = meas(t, 3.0, 20.0);
+            m.height = Some(h);
+            tr.frame(t, &[m]);
+        }
+        let ego = Track::default();
+        let (tracks, _) = tr.finish(&ego, 1);
+        assert_eq!(tracks.len(), 1);
+        let [l, w, h] = tracks[0].size.expect("size should be populated");
+        assert!((h - 1.80).abs() < 1e-5, "median height {h}");
+        assert!(l > 5.0 && w > 1.9);
+    }
+
+    #[test]
+    fn old_track_json_loads_without_size() {
+        let json = r#"{"id":1,"class":"car","score":0.8,"points":[]}"#;
+        let tr: ObjectTrack = serde_json::from_str(json).unwrap();
+        assert_eq!(tr.size, None);
+        assert_eq!(tr.size_or_default(), Class::Car.size());
     }
 }

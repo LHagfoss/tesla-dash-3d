@@ -45,9 +45,9 @@ Updated: 2026-12-09
   tracking across cameras with backward smoothing. Cars born within 15 m
   of us 190 to 22, jitter 6.5 to 0.6 m/s², heading jumps 273 to 0.
   `--retrack` redoes calibration and tracking in about a second.
-- Viewer: lane lines and road edges (`L`), stand-ins for cars, trucks and
-  people (`O`). Numbers: `crates/perceive/REPORT.md`; models:
-  `THIRD_PARTY.md`.
+- Viewer: lane lines and road edges (`L`), per-track sized stand-ins for cars,
+  trucks and people (`O`) that ease in/out over 0.4 s at track ends and gaps.
+  Numbers: `crates/perceive/REPORT.md`; models: `THIRD_PARTY.md`.
 - Only the day drive has objects; the night drive is HW3 (no rig yet).
 
 ## Look pass (branch `feat/viewer-look`, 2026-12-09)

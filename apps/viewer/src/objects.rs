@@ -16,8 +16,14 @@ use tdash_core::track::{Pose, angle_diff_deg};
 
 /// Show a track this long before its first and after its last point.
 const EDGE_S: f64 = 0.25;
+/// Ease a stand-in in or out over this duration at track ends and gaps.
+const FADE_S: f64 = 0.4;
 /// Hide a track across gaps longer than this between points.
 const GAP_S: f64 = 1.5;
+/// Nominal dimensions of `car::SALOON` (length, width, height) in metres.
+const SALOON_SIZE: (f32, f32, f32) = (4.72, 1.85, 1.44);
+/// Nominal height of the `Small` stand-in capsule (`Capsule3d::new(0.25, 1.2)`).
+const CAPSULE_HEIGHT: f32 = 1.7;
 const CARS: usize = 48;
 const BIGS: usize = 12;
 const SMALLS: usize = 16;
@@ -141,38 +147,80 @@ fn toggle(keys: Res<ButtonInput<KeyCode>>, mut objects: ResMut<Objects>) {
     }
 }
 
-/// Position and heading of `track` at `t`, if it is visible then.
-fn sample(track: &ObjectTrack, t: f64) -> Option<Pose> {
+/// Position, heading and smoothstep fade `(0..=1)` of `track` at `t`, if
+/// visible. Tracks split into continuous segments across gaps > `GAP_S`,
+/// easing in over `FADE_S` at each segment's start and out at its end.
+fn sample(track: &ObjectTrack, t: f64) -> Option<(Pose, f32)> {
     let p = &track.points;
     let (first, last) = (p.first()?, p.last()?);
     if t < first.t_s - EDGE_S || t > last.t_s + EDGE_S {
         return None;
     }
     let i = p.partition_point(|q| q.t_s <= t);
-    let pose = |q: &tdash_core::objects::TrackPoint| Pose {
+    let pose_at = |q: &tdash_core::objects::TrackPoint| Pose {
         t_s: t,
         east: q.east,
         north: q.north,
         heading: q.heading,
     };
-    match i {
-        0 => Some(pose(first)),
-        i if i == p.len() => Some(pose(last)),
+    let (lo, hi, pose) = match i {
+        0 => (0, segment_end(p, 0), pose_at(first)),
+        i if i == p.len() => (segment_start(p, p.len() - 1), p.len() - 1, pose_at(last)),
         i => {
             let (a, b) = (&p[i - 1], &p[i]);
             if b.t_s - a.t_s > GAP_S {
-                return None;
+                if t <= a.t_s + EDGE_S {
+                    (segment_start(p, i - 1), i - 1, pose_at(a))
+                } else if t >= b.t_s - EDGE_S {
+                    (i, segment_end(p, i), pose_at(b))
+                } else {
+                    return None;
+                }
+            } else {
+                let f = (t - a.t_s) / (b.t_s - a.t_s).max(1e-6);
+                let dh = angle_diff_deg(a.heading.to_degrees(), b.heading.to_degrees());
+                let pose = Pose {
+                    t_s: t,
+                    east: a.east + (b.east - a.east) * f,
+                    north: a.north + (b.north - a.north) * f,
+                    heading: a.heading + (dh * f).to_radians(),
+                };
+                (segment_start(p, i - 1), segment_end(p, i), pose)
             }
-            let f = (t - a.t_s) / (b.t_s - a.t_s).max(1e-6);
-            let dh = angle_diff_deg(a.heading.to_degrees(), b.heading.to_degrees());
-            Some(Pose {
-                t_s: t,
-                east: a.east + (b.east - a.east) * f,
-                north: a.north + (b.north - a.north) * f,
-                heading: a.heading + (dh * f).to_radians(),
-            })
         }
+    };
+    let t_in = (t - (p[lo].t_s - EDGE_S)) / FADE_S;
+    let t_out = ((p[hi].t_s + EDGE_S) - t) / FADE_S;
+    let u = t_in.min(t_out).clamp(0.0, 1.0) as f32;
+    if u <= 1e-4 {
+        return None;
     }
+    let ease = u * u * (3.0 - 2.0 * u);
+    Some((pose, ease))
+}
+
+fn segment_start(p: &[tdash_core::objects::TrackPoint], mut idx: usize) -> usize {
+    while idx > 0 && p[idx].t_s - p[idx - 1].t_s <= GAP_S {
+        idx -= 1;
+    }
+    idx
+}
+
+fn segment_end(p: &[tdash_core::objects::TrackPoint], mut idx: usize) -> usize {
+    while idx + 1 < p.len() && p[idx + 1].t_s - p[idx].t_s <= GAP_S {
+        idx += 1;
+    }
+    idx
+}
+
+fn stand_in_scale(class: Class, size: (f32, f32, f32), ease: f32) -> Vec3 {
+    let (l, w, h) = size;
+    let base = match class {
+        Class::Car => Vec3::new(w / SALOON_SIZE.1, h / SALOON_SIZE.2, l / SALOON_SIZE.0),
+        Class::Truck | Class::Bus => Vec3::new(w, h, l),
+        Class::Person | Class::Bicycle | Class::Motorcycle => Vec3::splat(h / CAPSULE_HEIGHT),
+    };
+    base * ease
 }
 
 fn draw(
@@ -184,11 +232,22 @@ fn draw(
         return;
     }
     let t = replay.t;
-    let visible: Vec<(u32, Kind, Class, Pose)> = if objects.on {
+    let visible: Vec<(u32, Kind, Class, (f32, f32, f32), Pose, f32)> = if objects.on {
         objects
             .tracks
             .iter()
-            .filter_map(|tr| sample(tr, t).map(|p| (tr.id, kind_of(tr.class), tr.class, p)))
+            .filter_map(|tr| {
+                sample(tr, t).map(|(p, ease)| {
+                    (
+                        tr.id,
+                        kind_of(tr.class),
+                        tr.class,
+                        tr.size_or_default(),
+                        p,
+                        ease,
+                    )
+                })
+            })
             .collect()
     } else {
         Vec::new()
@@ -216,7 +275,7 @@ fn draw(
     for (_, _, _, mut vis) in &mut pool {
         *vis = Visibility::Hidden;
     }
-    for (id, _, class, pose) in &visible {
+    for (id, _, class, size, pose, ease) in &visible {
         let Some(&e) = objects.shown.get(id) else {
             continue;
         };
@@ -225,13 +284,51 @@ fn draw(
         };
         tf.translation = world(pose);
         tf.rotation = yaw_of(pose);
-        tf.scale = match class {
-            Class::Truck | Class::Bus => {
-                let (l, w, h) = class.size();
-                Vec3::new(w, h, l)
-            }
-            _ => Vec3::ONE,
-        };
+        tf.scale = stand_in_scale(*class, *size, *ease);
         *vis = Visibility::Inherited;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tdash_core::objects::TrackPoint;
+
+    fn pt(t_s: f64) -> TrackPoint {
+        TrackPoint {
+            t_s,
+            east: 0.0,
+            north: t_s * 10.0,
+            heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn sample_fades_at_ends_and_across_gaps() {
+        let tr = ObjectTrack {
+            id: 1,
+            class: Class::Car,
+            score: 0.9,
+            size: None,
+            points: vec![pt(10.0), pt(11.0), pt(12.0), pt(15.0), pt(16.0)],
+        };
+        // Before start edge: hidden.
+        assert!(sample(&tr, 9.74).is_none());
+        // Mid fade-in (start edge 9.75, +0.20s = half of 0.4s fade).
+        let (_, f_in) = sample(&tr, 9.95).unwrap();
+        assert!((f_in - 0.5).abs() < 1e-4, "fade in {f_in}");
+        // Steady middle of first segment.
+        let (_, f_mid) = sample(&tr, 11.0).unwrap();
+        assert!((f_mid - 1.0).abs() < 1e-4);
+        // Mid fade-out into gap (end edge 12.25, -0.20s = 12.05).
+        let (_, f_gap_out) = sample(&tr, 12.05).unwrap();
+        assert!((f_gap_out - 0.5).abs() < 1e-4, "gap fade out {f_gap_out}");
+        // Inside gap: hidden.
+        assert!(sample(&tr, 13.5).is_none());
+        // Mid fade-in after gap (start edge 14.75, +0.20s = 14.95).
+        let (_, f_gap_in) = sample(&tr, 14.95).unwrap();
+        assert!((f_gap_in - 0.5).abs() < 1e-4, "gap fade in {f_gap_in}");
+        // After end edge: hidden.
+        assert!(sample(&tr, 16.26).is_none());
     }
 }

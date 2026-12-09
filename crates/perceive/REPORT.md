@@ -113,6 +113,16 @@ draws the tracks as stand-ins (`O` toggles).
 | Stability, car ahead while stopped (50-65 s) | the same box every step, placed 9.9 m from our centre (openpilot: 6.4 m bumper to camera, so about 1 m apart) |
 | Viewer check | queue at the light: lead, SUV in the next lane and the truck and pickup behind all where the cameras show them; at speed, the box truck ahead in the left lane and traffic across the median |
 
+Per-track sizes (`--retrack` on `cfahlgren1`): all 456 of 456 tracks received a
+per-track `(length, width, height)` from the median of their whole-box measured
+heights (clamped per class, with footprint scaled gently from the class
+default): 440 cars (median height 1.36 m, p10 1.25 m, p90 1.58 m, range
+1.20–2.20 m; median footprint 4.60 × 1.82 m), 13 trucks (median height 2.44 m,
+p10 2.31 m, p90 3.16 m, max 3.29 m; median footprint 6.09 × 2.31 m), and
+3 people (median height 1.20 m, range 1.20–1.56 m). In the viewer, stand-ins
+scale to their track size and ease in/out over 0.4 s at track ends and across
+gaps.
+
 ## Limits and next
 
 - Range from height assumes typical sizes: a tall SUV reads a little
@@ -124,5 +134,4 @@ draws the tracks as stand-ins (`O` toggles).
 - Nano at 384 px still misses distant cars in some frames; medium finds
   about a third more boxes at 2.5x the time.
 - HW3 rigs are not covered (the stage refuses them).
-- Next: fade stand-ins in and out, size per track from the box, masks
-  to keep cars out of the road texture.
+- Next: masks to keep cars out of the road texture.

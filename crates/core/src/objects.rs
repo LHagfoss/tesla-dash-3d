@@ -77,8 +77,20 @@ pub struct ObjectTrack {
     pub class: Class,
     /// Mean detector score over the track.
     pub score: f32,
+    /// Estimated `(length, width, height)` in metres, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f32; 3]>,
     /// Time ordered, at the detection rate.
     pub points: Vec<TrackPoint>,
+}
+
+impl ObjectTrack {
+    /// Footprint `(length, width)` and `height` in metres, falling back to
+    /// the class default when per-track size is absent.
+    pub fn size_or_default(&self) -> (f32, f32, f32) {
+        self.size
+            .map_or_else(|| self.class.size(), |[l, w, h]| (l, w, h))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
