@@ -63,6 +63,19 @@ time diagnostics when it matters).
   median road width 10.08 m (94% of the path backed by confident model edges),
   far carriageway present on 91% of the drive at a 15.3 m median lateral
   offset, with a 6.8 m median strip between carriageways.
+- Front-camera detection boxes (`stages/objects/detections.jsonl`, score >=
+  0.4) mask cars, trucks, buses, people and bikes out of the projected road
+  (`groundcam.rs`): boxes are corner-interpolated between adjacent 5 Hz frames
+  (or taken from the nearest frame within 0.25 s) and padded (8 % plus a
+  downward wheel/shadow margin). Memory tiles skip masked texels so vehicles
+  are not baked into the road, and the live layer feathers alpha to zero inside
+  each box and above its bottom so the underlying asphalt or clean tile shows
+  through. On the day drive (`cfahlgren1`), 3,858 front boxes load across
+  1,491 frames; memory tiles skip 57.1 % of texels in close traffic (`--start
+  55`, 2.65 M / 4.64 M over 10 s) and ~0.0 % on open highway (`--start 150`,
+  88 / 4.74 M, where cars stay beyond the 16 m memory patch and are masked in
+  the live layer). Dev-build frame time stays at 16.7 ms (60 fps cap) at
+  `--start 55` and 17.2 ms (59 fps) at `--start 150`.
 - Only cameras on disk play; for the dataset drive only `front` is
   downloaded (`videos/clip_NN/front.mp4`), other cameras say "video not on
   disk".
