@@ -7,8 +7,10 @@
 
 mod camera;
 mod car;
+mod glass;
 mod groundcam;
 mod hud;
+mod prefs;
 mod scene;
 mod video;
 
@@ -164,8 +166,10 @@ fn main() -> Result<()> {
         .insert_resource(replay)
         .insert_resource(scene::Look { night })
         .add_plugins((
+            prefs::PrefsPlugin,
             scene::ScenePlugin,
             camera::CameraPlugin,
+            glass::GlassPlugin,
             groundcam::GroundCamPlugin,
             hud::HudPlugin,
         ))

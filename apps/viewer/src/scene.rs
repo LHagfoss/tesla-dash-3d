@@ -5,6 +5,7 @@
 
 use crate::Replay;
 use crate::car::{self, CarLamps, Spin, Steer};
+use crate::glass::{self, GlassMaterial};
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
@@ -18,6 +19,7 @@ use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
+use bevy::window::PrimaryWindow;
 use tdash_core::Autopilot;
 use tdash_core::track::Pose;
 
@@ -114,6 +116,9 @@ pub fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
+    mut images: ResMut<Assets<Image>>,
+    mut glass_materials: ResMut<Assets<GlassMaterial>>,
+    window: Single<&Window, With<PrimaryWindow>>,
 ) {
     let path = resample(&replay);
     let night = look.night;
@@ -278,32 +283,47 @@ pub fn setup(
         ));
     }
 
-    let mut cam = commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(0.0, 6.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
-        Msaa::Off,
-        TemporalAntiAliasing::default(),
-        ScreenSpaceAmbientOcclusion::default(),
-        Bloom::NATURAL,
-    ));
-    if night {
-        cam.insert((
-            Exposure { ev100: 4.0 },
-            DistanceFog {
-                color: NIGHT_SKY,
-                falloff: FogFalloff::Linear {
-                    start: 60.0,
-                    end: 400.0,
+    let main_cam = commands
+        .spawn((
+            Camera3d::default(),
+            IsDefaultUiCamera,
+            Transform::from_xyz(0.0, 6.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
+            Msaa::Off,
+            TemporalAntiAliasing::default(),
+            ScreenSpaceAmbientOcclusion::default(),
+            Bloom::NATURAL,
+        ))
+        .id();
+    // The overlay's frosted glass sees the same scene, without post effects.
+    let backdrop = glass::spawn(
+        &mut commands,
+        main_cam,
+        &window,
+        &mut images,
+        &mut glass_materials,
+    );
+    for cam in [main_cam, backdrop] {
+        let mut cam = commands.entity(cam);
+        if night {
+            cam.insert((
+                Exposure { ev100: 4.0 },
+                DistanceFog {
+                    color: NIGHT_SKY,
+                    falloff: FogFalloff::Linear {
+                        start: 60.0,
+                        end: 400.0,
+                    },
+                    ..default()
                 },
-                ..default()
-            },
-        ));
-    } else {
-        cam.insert((
-            Exposure::SUNLIGHT,
-            AtmosphereSettings::default(),
-            AtmosphereEnvironmentMapLight::default(),
-        ));
+            ));
+        } else {
+            cam.insert((Exposure::SUNLIGHT, AtmosphereSettings::default()));
+        }
+    }
+    if !night {
+        commands
+            .entity(main_cam)
+            .insert(AtmosphereEnvironmentMapLight::default());
     }
 }
 

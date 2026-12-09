@@ -4,14 +4,15 @@
 //!   moment without input the view eases back behind the car.
 //! - Orbit stays fixed to the world, so the car turns under it.
 //!
-//! Input: left drag turns, right or middle drag (or Shift + left) pans,
-//! scroll or pinch zooms, V cycles the view, R resets it. Drags that start on
-//! the overlay are left to the overlay.
+//! Input: left drag turns; right or middle drag (or Shift + left) pans by
+//! grabbing the ground under the cursor; trackpad two-finger scroll pans
+//! too. Pinch, a mouse wheel, or Cmd/Ctrl + scroll zooms. V cycles the view,
+//! R resets it. Input over the overlay is left to the overlay.
 
 use crate::Replay;
 use crate::scene::world;
 use bevy::input::gestures::PinchGesture;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
@@ -58,7 +59,7 @@ const TOP_PITCH: f32 = 1.5;
 const MIN_DIST: f32 = 3.0;
 const MAX_DIST: f32 = 600.0;
 /// Seconds without input before Chase and Top ease back behind the car.
-const RECENTRE_AFTER: f32 = 2.5;
+const RECENTRE_AFTER: f32 = 4.0;
 /// Pixels a press must move before it counts as a drag.
 const DRAG_SLOP: f32 = 3.0;
 
@@ -74,7 +75,8 @@ pub struct Rig {
     pitch: Smooth,
     /// Distance from the focus point, smoothed in log space.
     log_dist: Smooth,
-    /// Focus offset in the view's ground frame: x right, y forward, metres.
+    /// Focus offset from the car on the ground, world x and z, metres. Kept
+    /// in the world frame so it does not swing round when the car turns.
     pan: Smooth2,
     /// Car heading as seen by the camera, eased so small wobbles don't shake it.
     heading: f32,
@@ -89,6 +91,8 @@ pub struct Rig {
 struct Press {
     pan: bool,
     moved: f32,
+    /// Cursor position last frame, logical pixels.
+    last: Vec2,
 }
 
 #[derive(Clone, Copy)]
@@ -190,14 +194,17 @@ fn rig(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     mut pinch: MessageReader<PinchGesture>,
     ui: Query<&RelativeCursorPosition>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut rig: ResMut<Rig>,
-    mut cam: Single<&mut Transform, With<Camera3d>>,
+    cam: Single<
+        (&Camera, &GlobalTransform, &mut Transform),
+        (With<Camera3d>, Without<crate::glass::Backdrop>),
+    >,
 ) {
+    let (camera, cam_global, mut cam) = cam.into_inner();
     let dt = time.delta_secs().min(0.1);
     let pose = replay.track.at(replay.t);
     let car = world(&pose);
@@ -215,11 +222,17 @@ fn rig(
 
     // Drag: starts only off the overlay, and only once it has moved.
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let cursor = window.cursor_position();
     for b in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-        if buttons.just_pressed(b) && !on_ui && rig.press.is_none() {
+        if buttons.just_pressed(b)
+            && !on_ui
+            && rig.press.is_none()
+            && let Some(c) = cursor
+        {
             rig.press = Some(Press {
                 pan: b != MouseButton::Left || shift,
                 moved: 0.0,
+                last: c,
             });
             rig.spin = 0.0;
             debug!("drag started with {b:?}");
@@ -228,20 +241,23 @@ fn rig(
     // A release can be missed when the window loses focus or the cursor
     // leaves it mid-drag; end the drag then rather than turn on every move.
     let held = buttons.any_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle]);
-    if rig.press.is_some() && (!held || !window.focused || window.cursor_position().is_none()) {
+    if rig.press.is_some() && (!held || !window.focused || cursor.is_none()) {
         debug!("drag ended (held {held}, focused {})", window.focused);
         rig.press = None;
     }
-    let d = motion.delta;
-    if let Some(mut p) = rig.press {
+    let ground_y = car.y;
+    let grab =
+        |from: Vec2, to: Vec2, dist: f32| pan_delta(camera, cam_global, from, to, ground_y, dist);
+    if let (Some(mut p), Some(c)) = (rig.press, cursor) {
+        let d = c - p.last;
+        p.last = c;
         p.moved += d.length();
         rig.press = Some(p);
         if p.moved > DRAG_SLOP && d != Vec2::ZERO {
             input = true;
             if p.pan {
-                // Move the focus with the cursor; faster when further out.
-                let k = rig.log_dist.now.exp() * 0.0016;
-                rig.pan.to += Vec2::new(-d.x, d.y) * k;
+                let delta = grab(c - d, c, rig.log_dist.now.exp());
+                rig.pan.to += delta;
             } else {
                 let turn = -d.x * 0.006;
                 rig.yaw.to += turn;
@@ -258,13 +274,33 @@ fn rig(
         input = true;
     }
 
-    // Zoom: wheel lines, trackpad pixels or pinch, all in log distance.
-    let wheel = match scroll.unit {
-        MouseScrollUnit::Line => scroll.delta.y * 0.12,
-        MouseScrollUnit::Pixel => scroll.delta.y * 0.004,
-    };
-    let pinched: f32 = pinch.read().map(|p| p.0).sum();
-    let zoom = if on_ui { 0.0 } else { wheel + pinched * 1.5 };
+    // Scroll: a trackpad (pixel deltas) pans like a map, a mouse wheel (line
+    // deltas) zooms; Cmd or Ctrl makes a trackpad zoom. Pinch always zooms.
+    let modifier = keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ]);
+    let mut zoom: f32 = pinch.read().map(|p| p.0).sum::<f32>() * 1.5;
+    match scroll.unit {
+        MouseScrollUnit::Line => zoom += scroll.delta.y * 0.12,
+        MouseScrollUnit::Pixel if modifier => zoom += scroll.delta.y * 0.004,
+        MouseScrollUnit::Pixel => {
+            if scroll.delta != Vec2::ZERO
+                && !on_ui
+                && rig.press.is_none()
+                && let Some(c) = cursor
+            {
+                input = true;
+                let delta = grab(c, c + scroll.delta, rig.log_dist.now.exp());
+                rig.pan.to += delta;
+            }
+        }
+    }
+    if on_ui {
+        zoom = 0.0;
+    }
     if zoom != 0.0 {
         input = true;
         rig.log_dist.to = (rig.log_dist.to - zoom).clamp(MIN_DIST.ln(), MAX_DIST.ln());
@@ -295,8 +331,10 @@ fn rig(
     rig.yaw.step(k);
     rig.pitch.step(k);
     rig.log_dist.step(if snap { 1.0 } else { ease(9.0, dt) });
+    // Panning follows the hand closely, so the grabbed ground stays put.
+    let kp = if snap { 1.0 } else { ease(22.0, dt) };
     let pan = rig.pan;
-    rig.pan.now = pan.now + (pan.to - pan.now) * k;
+    rig.pan.now = pan.now + (pan.to - pan.now) * kp;
 
     // Place the camera around the focus.
     let az = match rig.view {
@@ -305,7 +343,6 @@ fn rig(
     };
     let dist = rig.log_dist.now.exp();
     let back = Vec3::new(az.sin(), 0.0, az.cos());
-    let right = Vec3::new(back.z, 0.0, -back.x);
     let ahead = -back;
     // Chase looks a little ahead of the car, less when zoomed in or looking down.
     let lead = if rig.view == View::Chase {
@@ -313,7 +350,8 @@ fn rig(
     } else {
         0.0
     };
-    let focus = car + Vec3::Y * 0.8 + ahead * (lead + rig.pan.now.y) + right * rig.pan.now.x;
+    let pan = Vec3::new(rig.pan.now.x, 0.0, rig.pan.now.y);
+    let focus = car + Vec3::Y * 0.8 + ahead * lead + pan;
     let p = rig.pitch.now;
     let mut eye = focus + (back * p.cos() + Vec3::Y * p.sin()) * dist;
     eye.y = eye.y.max(0.4);
@@ -321,4 +359,31 @@ fn rig(
     // Top looks straight down; keep "up" on screen pointing ahead.
     let up = if p > 1.4 { ahead } else { Vec3::Y };
     cam.look_at(focus, up);
+}
+
+/// Ground offset that keeps the ground point under `from` under `to`, as
+/// world x and z. Falls back to a screen-scaled move when a ray misses the
+/// ground or hits it far away (near the horizon).
+fn pan_delta(
+    camera: &Camera,
+    global: &GlobalTransform,
+    from: Vec2,
+    to: Vec2,
+    ground_y: f32,
+    dist: f32,
+) -> Vec2 {
+    let hit = |p: Vec2| {
+        let ray = camera.viewport_to_world(global, p).ok()?;
+        let t = ray.intersect_plane(Vec3::Y * ground_y, InfinitePlane3d::new(Vec3::Y))?;
+        let at = ray.get_point(t);
+        (at.xz().distance(global.translation().xz()) < dist * 4.0 + 20.0).then_some(at)
+    };
+    if let (Some(a), Some(b)) = (hit(from), hit(to)) {
+        return (a - b).xz();
+    }
+    // Screen-aligned: right along the camera's right, up along its forward.
+    let d = (to - from) * dist * 0.0016;
+    let right = global.right().xz().normalize_or_zero();
+    let fwd = global.forward().xz().normalize_or_zero();
+    -right * d.x + fwd * d.y
 }
