@@ -53,25 +53,39 @@ impl Conv {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let budget = std::env::var("TDASH_STRIP_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(STRIP_BYTES, |mb| mb << 20);
+        self.forward_in_strips(x, budget)
+    }
+
+    /// `forward` with strips whose unfolded input stays near `budget`
+    /// bytes. Each strip is padded on its own: padding the whole input
+    /// first copied it twice for every conv.
+    fn forward_in_strips(&self, x: &Tensor, budget: usize) -> Result<Tensor> {
         let [t, b, l, r] = self.pad;
-        let x = x.pad_with_zeros(2, t, b)?.pad_with_zeros(3, l, r)?;
-        let (_, cin, h, w) = x.dims4()?;
+        let (_, cin, in_h, in_w) = x.dims4()?;
+        let (h, w) = (in_h + t + b, in_w + l + r);
         let (_, _, k, _) = self.weight.dims4()?;
         let s = self.stride;
         let out_h = (h - k) / s + 1;
         let out_w = (w - k) / s + 1;
         let row_bytes = out_w * cin * k * k * x.dtype().size_in_bytes();
-        let budget = std::env::var("TDASH_STRIP_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(STRIP_BYTES, |mb| mb << 20);
         let rows = (budget / row_bytes.max(1)).clamp(1, out_h);
         let mut parts = Vec::with_capacity(out_h.div_ceil(rows));
         let mut r0 = 0;
         while r0 < out_h {
             let r1 = (r0 + rows).min(out_h);
+            // Rows [i0, i1) of the padded input: those inside the image,
+            // and zero rows above or below it.
             let (i0, i1) = (r0 * s, (r1 - 1) * s + k);
-            parts.push(x.narrow(2, i0, i1 - i0)?.conv2d(&self.weight, 0, s, 1, 1)?);
+            let (a0, a1) = (i0.max(t) - t, (i1.min(t + in_h)).max(t) - t);
+            let strip = x
+                .narrow(2, a0, a1 - a0)?
+                .pad_with_zeros(2, t.saturating_sub(i0), i1.saturating_sub(t + in_h))?
+                .pad_with_zeros(3, l, r)?;
+            parts.push(strip.conv2d(&self.weight, 0, s, 1, 1)?);
             r0 = r1;
         }
         let y = if parts.len() == 1 {
@@ -79,6 +93,74 @@ impl Conv {
         } else {
             Tensor::cat(&parts, 2)?
         };
+        Ok(match &self.bias {
+            Some(b) => y.broadcast_add(b)?,
+            None => y,
+        })
+    }
+}
+
+/// A nearest x2 upsample followed by a 3x3 conv (padding 1), as four 2x2
+/// convs on the small image, one per output pixel parity.
+///
+/// After the upsample, the conv's three taps along an axis read only two
+/// different source pixels: for an even output row 2i they are rows i-1,
+/// i, i; for an odd row 2i+1 they are i, i, i+1. Adding the weights of
+/// taps that read the same pixel gives the same sums with 4 products per
+/// output value instead of 9 (and an unfolded buffer 4/9 the size); the
+/// result differs from the plain way only by float rounding. These convs
+/// are 28 % of the decoder's arithmetic.
+struct Upsample {
+    /// `phases[a][b]` gives output rows of parity `a`, columns of parity `b`.
+    phases: [[Conv; 2]; 2],
+    bias: Option<Tensor>,
+}
+
+impl Upsample {
+    fn new(conv: Conv) -> Result<Upsample> {
+        let (_, _, k, _) = conv.weight.dims4()?;
+        anyhow::ensure!(
+            k == 3 && conv.stride == 1 && conv.pad == [1; 4],
+            "an upsample conv is 3x3, stride 1, padding 1"
+        );
+        // The two taps along `dim` for output parity `a`.
+        let fold = |w: &Tensor, dim: usize, a: usize| -> Result<Tensor> {
+            let tap = |i: usize| w.narrow(dim, i, 1);
+            let pair = if a == 0 {
+                [tap(0)?, (tap(1)? + tap(2)?)?]
+            } else {
+                [(tap(0)? + tap(1)?)?, tap(2)?]
+            };
+            Ok(Tensor::cat(&pair, dim)?)
+        };
+        let phase = |a: usize, b: usize| -> Result<Conv> {
+            Ok(Conv {
+                weight: fold(&fold(&conv.weight, 2, a)?, 3, b)?.contiguous()?,
+                bias: None,
+                stride: 1,
+                // Parity 0 reads the pixel before and the pixel itself;
+                // parity 1 the pixel itself and the one after.
+                pad: [1 - a, a, 1 - b, b],
+            })
+        };
+        Ok(Upsample {
+            phases: [[phase(0, 0)?, phase(0, 1)?], [phase(1, 0)?, phase(1, 1)?]],
+            bias: conv.bias,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (n, _, h, w) = x.dims4()?;
+        let mut rows = Vec::with_capacity(2);
+        for pair in &self.phases {
+            let (even, odd) = (pair[0].forward(x)?, pair[1].forward(x)?);
+            let c = even.dim(1)?;
+            // Columns interleaved: (n, c, h, w, 2) read as (n, c, h, 2w).
+            rows.push(Tensor::stack(&[even, odd], 4)?.reshape((n, c, h, 2 * w))?);
+        }
+        let c = rows[0].dim(1)?;
+        // Rows interleaved: (n, c, h, 2, 2w) read as (n, c, 2h, 2w).
+        let y = Tensor::stack(&rows, 3)?.reshape((n, c, 2 * h, 2 * w))?;
         Ok(match &self.bias {
             Some(b) => y.broadcast_add(b)?,
             None => y,
@@ -131,7 +213,7 @@ impl Resnet {
 struct Block {
     resnets: Vec<Resnet>,
     down: Option<Conv>,
-    up: Option<Conv>,
+    up: Option<Upsample>,
 }
 
 impl Block {
@@ -171,13 +253,13 @@ impl Block {
             })
             .collect::<Result<_>>()?;
         let up = if sample {
-            Some(Conv::load(
+            Some(Upsample::new(Conv::load(
                 &vs.pp("upsamplers.0.conv"),
                 cout,
                 cout,
                 3,
                 true,
-            )?)
+            )?)?)
         } else {
             None
         };
@@ -196,9 +278,8 @@ impl Block {
         if let Some(c) = &self.down {
             x = c.forward(&x)?;
         }
-        if let Some(c) = &self.up {
-            let (_, _, h, w) = x.dims4()?;
-            x = c.forward(&x.upsample_nearest2d(h * 2, w * 2)?)?;
+        if let Some(up) = &self.up {
+            x = up.forward(&x)?;
         }
         Ok(x)
     }
@@ -386,14 +467,19 @@ mod tests {
         Ok(())
     }
 
-    /// Strips give the same answer as one conv, for plain and stride-2
-    /// padded convs.
+    fn max_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+        assert_eq!(a.dims(), b.dims());
+        Ok((a - b)?.abs()?.max_all()?.to_scalar::<f32>()?)
+    }
+
+    /// Strips give the same answer as one conv over the padded input, for
+    /// plain, stride-2 padded and 1x1 convs, whatever the strip height.
     #[test]
     fn strips_match_a_single_conv() -> Result<()> {
         let d = Device::Cpu;
         let x = Tensor::randn(0f32, 1., (1, 3, 11, 7), &d)?;
-        let weight = Tensor::randn(0f32, 1., (2, 3, 3, 3), &d)?;
-        for (stride, pad) in [(1, [1; 4]), (2, [0, 1, 0, 1])] {
+        for (k, stride, pad) in [(3, 1, [1; 4]), (3, 2, [0, 1, 0, 1]), (1, 1, [0; 4])] {
+            let weight = Tensor::randn(0f32, 1., (2, 3, k, k), &d)?;
             let conv = Conv {
                 weight: weight.clone(),
                 bias: None,
@@ -405,26 +491,47 @@ mod tests {
                 .pad_with_zeros(2, t, b)?
                 .pad_with_zeros(3, l, r)?
                 .conv2d(&weight, 0, stride, 1, 1)?;
-            // Force strips of one row by asking with a tiny input budget.
-            let x_pad = x.pad_with_zeros(2, t, b)?.pad_with_zeros(3, l, r)?;
-            let (_, _, h, _) = x_pad.dims4()?;
-            let mut rows = Vec::new();
-            let mut r0 = 0;
-            while r0 * stride + 3 <= h {
-                rows.push(
-                    x_pad
-                        .narrow(2, r0 * stride, 3)?
-                        .conv2d(&weight, 0, stride, 1, 1)?,
-                );
-                r0 += 1;
-            }
-            let strips = Tensor::cat(&rows, 2)?;
-            let got = conv.forward(&x)?;
-            for t in [&strips, &got] {
-                let diff = (t - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-                assert!(diff < 1e-5, "stride {stride}: {diff}");
+            // One output row needs 7 * 3 * 9 * 4 bytes of unfolded input
+            // at most: budgets for strips of one row, a few rows, and all.
+            for budget in [1, 2000, 1 << 20] {
+                let diff = max_diff(&conv.forward_in_strips(&x, budget)?, &want)?;
+                assert!(diff < 1e-5, "k {k} stride {stride} budget {budget}: {diff}");
             }
         }
         Ok(())
+    }
+
+    /// The four 2x2 convs on the small image give what the 3x3 conv gives
+    /// on the upsampled one, borders included.
+    fn upsample_matches(d: &Device, tol: f32) -> Result<()> {
+        let x = Tensor::randn(0f32, 1., (1, 5, 6, 9), d)?;
+        let weight = Tensor::randn(0f32, 1., (4, 5, 3, 3), d)?;
+        let bias = Tensor::randn(0f32, 1., (1, 4, 1, 1), d)?;
+        let want = x
+            .upsample_nearest2d(12, 18)?
+            .conv2d(&weight, 1, 1, 1, 1)?
+            .broadcast_add(&bias)?;
+        let up = Upsample::new(Conv {
+            weight,
+            bias: Some(bias),
+            stride: 1,
+            pad: [1; 4],
+        })?;
+        let diff = max_diff(&up.forward(&x)?, &want)?;
+        assert!(diff < tol, "{diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn folded_upsample_matches_upsample_then_conv() -> Result<()> {
+        upsample_matches(&Device::Cpu, 1e-4)
+    }
+
+    /// The same on the GPU (a few kilobytes): `cargo test -p tdash-enhance
+    /// -- --ignored`.
+    #[test]
+    #[ignore = "needs Metal"]
+    fn folded_upsample_matches_on_metal() -> Result<()> {
+        upsample_matches(&Device::new_metal(0)?, 1e-4)
     }
 }
