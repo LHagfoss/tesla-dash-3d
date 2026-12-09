@@ -87,7 +87,9 @@ Updated: 2026-12-09
   - The ego car is still the procedural one; a glTF car waits on the
     user's choice of model.
 - Known issues:
-  - Verges and cars ahead smear into the road texture (needs M3b masks).
+  - Verges still smear into the road texture (vehicles, cyclists and people
+    ahead are now masked out of the live road and memory tiles using the
+    front detection boxes).
   - The fake asphalt (three lanes around the path) does not follow the
     model's road edges yet.
   - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,

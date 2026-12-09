@@ -174,6 +174,7 @@ fn main() -> Result<()> {
         .insert_resource(scene::Look { night })
         .insert_resource(lanes::ModelLanes::load(&args.drive))
         .insert_resource(objects::Objects::load(&args.drive))
+        .insert_resource(groundcam::FrontMasks::load(&args.drive))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
