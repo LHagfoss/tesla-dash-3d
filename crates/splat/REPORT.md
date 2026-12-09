@@ -1,5 +1,31 @@
 # Splats of the surroundings (M5)
 
+## The recipe now: the whole street (2026-12-10)
+
+`scripts/splat-drive.sh <drive>` after `tdash calibrate`. What changed from
+the older recipe below, and why:
+
+- **Measured cameras** (`crates/calib/REPORT.md`): side lenses, clocks,
+  rolling shutter and the car's real motion. The old poses were 4-7 px off,
+  which is what blurred the trees.
+- **Mask only what moves** (`--whole`). The old masks hid about 75 % of
+  every image (road, verge, sky), so most pictures held little to train on:
+  better cameras alone gave only 18.7 to 19.0 dB.
+- **The sky is painted one flat grey** (166, 171, 174) and Brush gets that
+  colour as its background without noise. Masking it let Brush put anything
+  there; training it left fog above the trees.
+- **Side cameras in two strips** (`--strips 2`), each posed at its own rows'
+  time, as rolling shutter at 28 m/s moves the car 0.4 m down a frame.
+- **Starting points from the calibration**, not guesses along rays.
+- `splat-clean` keeps the verge (it drops ground only within 9 m of the
+  path) and drops sky-coloured fringes.
+
+`tdash splat-score <window> <eval dir>` compares Brush's held-out renders
+with the real pictures, without the masked parts. 5-15 s, 4k steps:
+old cameras 19.0 dB, measured cameras 22.1 dB.
+
+Everything below is the older recipe and how it got there.
+
 Gaussian splats of a short window of the drive, trained with Brush and
 drawn in the viewer, so the roadside (trees, fences, buildings, signs,
 poles) shows as it really looked instead of bare ground.
