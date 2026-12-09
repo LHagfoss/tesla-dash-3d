@@ -5,4 +5,5 @@ pub mod kalman;
 pub mod lanes;
 pub mod objects;
 pub mod openpilot;
+pub mod pathframe;
 pub mod rig;

@@ -111,15 +111,29 @@ Updated: 2026-12-09
   - The orbit-at-start bug was most likely a missed mouse release; it
     has not shown up again since the guard went in.
 
+## Tracking v3 (branch `fix/perceive-tracking-v3`, on `feat/scene-props-splats`)
+
+- After "cars fly through, spawn and vanish": per-camera yaw fit,
+  road-aligned motion model, stitching of split tracks, diagonal
+  sweepers dropped, cars pulled into 3.7 m lanes, stand-ins drive in and
+  out. Sideways speed p90 6.0 to 2.4 m/s, tracks 630 to 489. Numbers in
+  `crates/perceive/REPORT.md`; `tdash objects <drive> --retrack` applies
+  it (seconds).
+- The road texture is still the front camera only; the splat (all six
+  cameras) covers 150-180 s and leaves the ground out.
+
 ## Next step
 
-1. User: look at the day drive (lights at 60-85 s, splat at 150-180 s,
-   `S`), say what looks wrong.
+1. User: look at the day drive again (traffic at 150-180 s and 280-300 s,
+   lights at 60-85 s, splat at 150-180 s, `S`), say what still looks
+   wrong; pick the next graphics step (all cameras on the road, whole-drive
+   splats, diffusion).
 2. Agent: more splat windows (or one longer one), read the light colours,
    a glTF ego car once the user's friend sends models.
 3. Agent: merge `feat/ingest-sei-telemetry`, `feat/viewer-replay`,
-   `feat/viewer-look`, `feat/perceive-openpilot-lanes` and
-   `feat/scene-props-splats` to `main` when the user agrees.
+   `feat/viewer-look`, `feat/perceive-openpilot-lanes`,
+   `feat/scene-props-splats` and `fix/perceive-tracking-v3` to `main` when
+   the user agrees.
 4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
    off the USB drive into `data/raw/`, to confirm SEI and the lanes on your
    own car.

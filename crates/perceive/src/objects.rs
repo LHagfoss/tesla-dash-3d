@@ -235,22 +235,6 @@ fn write_tracks(
         );
     }
 
-    let fitted: Vec<rig::Fitted> = cams
-        .iter()
-        .map(|c| rig::Fitted {
-            camera: c.camera,
-            pos: [c.mount.pos.x, c.mount.pos.y, c.mount.pos.z],
-            yaw: c.mount.yaw,
-            pitch: c.mount.pitch,
-            roll: c.mount.roll,
-            hfov: c.mount.hfov,
-            focal: c.focal,
-            width: c.width,
-            height: c.height,
-        })
-        .collect();
-    fs::write(dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
-
     let cam_ix = |c: Camera| cams.iter().position(|k| k.camera == c);
     placed.sort_by(|a, b| {
         a.t_s
@@ -280,13 +264,18 @@ fn write_tracks(
                 continue;
             }
             let (k, n) = r.range_ratio();
+            // The rig's yaw is another car's: turn the camera so its boxes
+            // sit where the trusted cameras put the same cars.
+            let (yaw_err, _) = r.bearing_error();
             if n >= SCALE_MIN {
                 cam.scale = (cam.scale / k as f32).clamp(0.5, 2.5);
+                cam.mount.yaw -= (yaw_err as f32).clamp(-YAW_MAX, YAW_MAX);
             }
             eprintln!(
-                "objects: {:?} range x{:.2} from {n} boxes near trusted ones{}",
+                "objects: {:?} range x{:.2}, yaw {:+.2}° from {n} boxes near trusted ones{}",
                 cam.camera,
                 cam.scale,
+                -yaw_err.to_degrees(),
                 if n < SCALE_MIN {
                     " (too few, kept)"
                 } else {
@@ -299,6 +288,23 @@ fn write_tracks(
     for cam in cams.iter_mut() {
         cam.trust = 1.0;
     }
+
+    let fitted: Vec<rig::Fitted> = cams
+        .iter()
+        .map(|c| rig::Fitted {
+            camera: c.camera,
+            pos: [c.mount.pos.x, c.mount.pos.y, c.mount.pos.z],
+            yaw: c.mount.yaw,
+            pitch: c.mount.pitch,
+            roll: c.mount.roll,
+            hfov: c.mount.hfov,
+            focal: c.focal,
+            width: c.width,
+            height: c.height,
+        })
+        .collect();
+    fs::write(dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
+
     let tracker = run_tracker(&placed, cams, track);
     if let Some(path) = std::env::var_os("TDASH_DUMP_TRACKING") {
         fs::write(path, tracker.dump())?;
@@ -353,7 +359,7 @@ fn run_tracker(placed: &[Placed], cams: &[Cam], track: &Track) -> Tracker {
                 .iter()
                 .filter_map(|p| measure(&cams[ci], ci, p, &pose))
                 .collect();
-            tracker.frame(t, &frame);
+            tracker.frame(t, pose.heading, &frame);
         }
         i = j;
     }
@@ -476,6 +482,9 @@ fn cues_up(cam: &Cam, b: [f32; 4], class: Class) -> Option<Cues> {
 const CALIB_MIN: usize = 60;
 /// Largest tilt correction allowed, radians.
 const CALIB_MAX: f32 = 6.0 * std::f32::consts::PI / 180.0;
+
+/// Largest yaw correction allowed, radians.
+const YAW_MAX: f32 = 5.0 * std::f32::consts::PI / 180.0;
 
 /// Largest roll correction allowed, radians.
 const ROLL_MAX: f32 = 8.0 * std::f32::consts::PI / 180.0;

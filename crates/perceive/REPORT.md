@@ -61,6 +61,52 @@ nano, and 530 cars against 416, so the day drive now uses medium:
 
 `stages/objects/rig.json` keeps the fitted cameras for later stages (splats).
 
+Tracking v3 (2026-12-09, after "cars fly through the screen, spawn and
+vanish, drive weird"). Measured first in our path's frame (along the
+path we drove, and left of it), on the day drive with medium:
+
+- Yaw per camera, fitted like the range scale: the median bearing error
+  of each camera's boxes against trusted cameras' tracks (errors over 12°
+  are mismatches and left out). Left pillar -1.0°, right pillar +0.9°,
+  back -0.6°, repeaters ±0.2°.
+- Process noise along and across the road (ego heading): 3 m/s² along,
+  0.7 across, so sideways placement noise is smoothed instead of read as
+  sliding.
+- Stitching: pieces of one car split by a camera hand-off or a miss join
+  when they run within 10 m along, 2.2 m across and 6 m/s for their shared
+  time (or coasting across a gap up to 2.5 s); two pieces with boxes from
+  the same camera frame never join (two cars queued in one lane stay
+  two). Joined pieces are filtered again as one.
+- Road users need 6 boxes over 1.5 s (was 4 over 0.5 s).
+- Vehicles moving faster than 6 m/s at 25 to 65° to the road for most of
+  their track are dropped: on these roads traffic drives along the road
+  or straight across it; diagonal sweeps were distant boxes whose range
+  kept changing (checked against the front camera at 158 s: a divided
+  highway with no cross traffic).
+- Vehicles driving our way are pulled toward the middle of the nearest
+  lane (3.7 m lanes centred on our path, three either side) by a smooth,
+  order-keeping pull that gives way at lane edges, so lane changes still
+  show; their heading follows the lane plus the sideways motion left.
+  `src/pathframe.rs` maps to and from the path's frame.
+- Viewer: stand-ins drive in and out at their end speed for 0.5 s while
+  they ease in or out (they used to stand still for 0.25 s).
+
+| Check (vehicles, whole drive) | v2 | v3 |
+|---|---|---|
+| Tracks | 630 | 489 (79 diagonal sweepers dropped) |
+| Median life | 3.4 s | 3.8 s |
+| Sideways speed against our path, median / p90 | 0.61 / 5.98 m/s | 0.26 / 2.36 m/s |
+| Same direction, highway part, p90 | | 2.6 m/s |
+| Born 0-30 m ahead in our three lanes / right beside us | 7 / 6 | 4 / 3 |
+| Top-down trails, 150-160 s and 285-295 s | diagonal sweeps and loops across lanes | straight lines along the lanes; one loop left 50 m ahead at 285 s |
+
+openpilot's lanes are 3.1 m wide here (its camera height differs from
+ours), our placements put the next lanes 3.8 to 4 m out; US lanes are
+3.66 m. The lane pull uses 3.7 m and does not know how many lanes the
+road has: a car placed 6 m to our right on a two-lane road is pulled to
+a third lane that is not there (150 s; openpilot's road edges are too
+loose to bound it).
+
 ## Limits and next
 
 - Camera height and pitch differ from comma's (about 1.22 m); lane widths

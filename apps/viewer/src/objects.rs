@@ -17,10 +17,13 @@ use std::path::Path;
 use tdash_core::objects::{Class, ObjectTrack, STAGE_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, angle_diff_deg};
 
-/// Show a track this long before its first and after its last point.
-const EDGE_S: f64 = 0.25;
+/// Show a track this long before its first and after its last point,
+/// coasting at its speed there.
+const EDGE_S: f64 = 0.5;
 /// Ease a stand-in in or out over this duration at track ends and gaps.
-const FADE_S: f64 = 0.4;
+const FADE_S: f64 = 0.5;
+/// Speed at a track's end is taken over this long, seconds.
+const COAST_FIT_S: f64 = 0.5;
 /// Hide a track across gaps longer than this between points.
 const GAP_S: f64 = 1.5;
 /// Nominal dimensions of `car::SALOON` (length, width, height) in metres.
@@ -322,22 +325,53 @@ fn sample(track: &ObjectTrack, t: f64) -> Option<(Pose, f32)> {
         return None;
     }
     let i = p.partition_point(|q| q.t_s <= t);
-    let pose_at = |q: &tdash_core::objects::TrackPoint| Pose {
-        t_s: t,
-        east: q.east,
-        north: q.north,
-        heading: q.heading,
+    // Before a segment starts or after it ends: where it was heading, at
+    // its speed there, so a car drives in and out instead of stalling.
+    let coast = |k: usize, other: usize| {
+        let (q, r) = (&p[k], &p[other]);
+        let dt = r.t_s - q.t_s;
+        let (ve, vn) = if dt.abs() > 1e-3 {
+            ((r.east - q.east) / dt, (r.north - q.north) / dt)
+        } else {
+            (0.0, 0.0)
+        };
+        Pose {
+            t_s: t,
+            east: q.east + ve * (t - q.t_s),
+            north: q.north + vn * (t - q.t_s),
+            heading: q.heading,
+        }
+    };
+    // The point about `COAST_FIT_S` into a segment from `k`, towards `to`.
+    let inward = |k: usize, to: usize| {
+        let mut j = k;
+        while j != to && (p[j].t_s - p[k].t_s).abs() < COAST_FIT_S {
+            j = if to > k { j + 1 } else { j - 1 };
+        }
+        j
     };
     let (lo, hi, pose) = match i {
-        0 => (0, segment_end(p, 0), pose_at(first)),
-        i if i == p.len() => (segment_start(p, p.len() - 1), p.len() - 1, pose_at(last)),
+        0 => {
+            let end = segment_end(p, 0);
+            (0, end, coast(0, inward(0, end)))
+        }
+        i if i == p.len() => {
+            let start = segment_start(p, p.len() - 1);
+            (
+                start,
+                p.len() - 1,
+                coast(p.len() - 1, inward(p.len() - 1, start)),
+            )
+        }
         i => {
             let (a, b) = (&p[i - 1], &p[i]);
             if b.t_s - a.t_s > GAP_S {
                 if t <= a.t_s + EDGE_S {
-                    (segment_start(p, i - 1), i - 1, pose_at(a))
+                    let start = segment_start(p, i - 1);
+                    (start, i - 1, coast(i - 1, inward(i - 1, start)))
                 } else if t >= b.t_s - EDGE_S {
-                    (i, segment_end(p, i), pose_at(b))
+                    let end = segment_end(p, i);
+                    (i, end, coast(i, inward(i, end)))
                 } else {
                     return None;
                 }
@@ -535,22 +569,26 @@ mod tests {
             points: vec![pt(10.0), pt(11.0), pt(12.0), pt(15.0), pt(16.0)],
         };
         // Before start edge: hidden.
-        assert!(sample(&tr, 9.74).is_none());
-        // Mid fade-in (start edge 9.75, +0.20s = half of 0.4s fade).
-        let (_, f_in) = sample(&tr, 9.95).unwrap();
+        assert!(sample(&tr, 9.49).is_none());
+        // Mid fade-in (start edge 9.5, +0.25 s = half of 0.5 s fade),
+        // already driving at the track's 10 m/s.
+        let (p_in, f_in) = sample(&tr, 9.75).unwrap();
         assert!((f_in - 0.5).abs() < 1e-4, "fade in {f_in}");
+        assert!((p_in.north - 97.5).abs() < 1e-6, "coasting in {p_in:?}");
         // Steady middle of first segment.
         let (_, f_mid) = sample(&tr, 11.0).unwrap();
         assert!((f_mid - 1.0).abs() < 1e-4);
-        // Mid fade-out into gap (end edge 12.25, -0.20s = 12.05).
-        let (_, f_gap_out) = sample(&tr, 12.05).unwrap();
+        // Mid fade-out into gap (end edge 12.5, -0.25 s = 12.25), still
+        // driving on.
+        let (p_out, f_gap_out) = sample(&tr, 12.25).unwrap();
         assert!((f_gap_out - 0.5).abs() < 1e-4, "gap fade out {f_gap_out}");
+        assert!((p_out.north - 122.5).abs() < 1e-6, "coasting out {p_out:?}");
         // Inside gap: hidden.
         assert!(sample(&tr, 13.5).is_none());
-        // Mid fade-in after gap (start edge 14.75, +0.20s = 14.95).
-        let (_, f_gap_in) = sample(&tr, 14.95).unwrap();
+        // Mid fade-in after gap (start edge 14.5, +0.25 s = 14.75).
+        let (_, f_gap_in) = sample(&tr, 14.75).unwrap();
         assert!((f_gap_in - 0.5).abs() < 1e-4, "gap fade in {f_gap_in}");
         // After end edge: hidden.
-        assert!(sample(&tr, 16.26).is_none());
+        assert!(sample(&tr, 16.51).is_none());
     }
 }
