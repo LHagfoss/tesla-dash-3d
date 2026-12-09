@@ -302,23 +302,30 @@ fn setup(
             ));
         });
 
-    // Key help, bottom left above the bar.
+    // Key help, centred above the bar.
     commands
-        .spawn((
-            Help,
-            MaterialNode(glass.card.clone()),
-            RelativeCursorPosition::default(),
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(EDGE),
-                bottom: px(EDGE + BAR_H + 10.0),
-                padding: UiRect::axes(px(12), px(7)),
-                border_radius: BorderRadius::all(px(11)),
-                ..default()
-            },
-        ))
-        .with_children(|h| {
-            h.spawn((HelpText, label("", f.regular(12.0), DIM)));
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            bottom: px(EDGE + BAR_H + 10.0),
+            justify_content: JustifyContent::Center,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Help,
+                MaterialNode(glass.card.clone()),
+                RelativeCursorPosition::default(),
+                Node {
+                    padding: UiRect::axes(px(12), px(7)),
+                    border_radius: BorderRadius::all(px(11)),
+                    ..default()
+                },
+            ))
+            .with_children(|h| {
+                h.spawn((HelpText, label("", f.regular(12.0), DIM)));
+            });
         });
 
     transport_bar(&mut commands, &f, &glass, &replay, &mut images);
@@ -543,10 +550,13 @@ fn resize_panel(
 }
 
 // Playback bar: play button, times, the timeline and the speed and view
-// buttons, in one glass card along the bottom.
+// buttons, in one compact glass card centred at the bottom.
 
 /// Height of the bar card, logical pixels.
-const BAR_H: f32 = 64.0;
+const BAR_H: f32 = 52.0;
+/// Width of the bar: a compact floating player, centred, not a video
+/// scrubber across the window.
+const BAR_W: f32 = 600.0;
 /// Timeline thickness at rest and under the cursor.
 const RAIL_H: f32 = 8.0;
 const RAIL_HOVER_H: f32 = 14.0;
@@ -664,8 +674,9 @@ fn transport_bar(
             RelativeCursorPosition::default(),
             Node {
                 position_type: PositionType::Absolute,
-                left: px(EDGE),
-                right: px(EDGE),
+                left: percent(50),
+                width: px(BAR_W),
+                margin: UiRect::left(px(-BAR_W / 2.0)),
                 bottom: px(EDGE),
                 height: px(BAR_H),
                 padding: UiRect::new(px(10), px(12), px(0), px(0)),
