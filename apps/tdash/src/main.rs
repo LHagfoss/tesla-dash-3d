@@ -124,6 +124,21 @@ enum Command {
         /// Image width written, pixels
         #[arg(long, default_value_t = 960)]
         width: u32,
+        /// Strips per side-camera frame, against rolling shutter
+        #[arg(long, default_value_t = 1)]
+        strips: u32,
+        /// Ignore what `tdash calibrate` found (to compare)
+        #[arg(long)]
+        uncalibrated: bool,
+        /// Only these cameras, e.g. `front,back`
+        #[arg(long, value_delimiter = ',')]
+        cameras: Vec<String>,
+        /// Folder name, if not the window's own
+        #[arg(long)]
+        name: Option<String>,
+        /// Train on the road and the sky too; mask only what moves
+        #[arg(long)]
+        whole: bool,
     },
     /// Lay every camera's view of the road onto one photographic ground
     /// atlas (5 cm tiles), into `stages/ground/`
@@ -144,6 +159,28 @@ enum Command {
         window: PathBuf,
         /// Brush's export, e.g. <window>/export_20000.ply
         input: PathBuf,
+    },
+    /// How closely a trained splat matches the views kept back from training
+    SplatScore {
+        /// The window folder
+        window: PathBuf,
+        /// Brush's eval folder, e.g. <window>/eval_20000
+        eval: PathBuf,
+    },
+    /// Find the cameras' places and lenses, and the car's true motion, from
+    /// the footage
+    Calibrate {
+        drive: PathBuf,
+        /// Stretches to use, seconds: `3-16,82-92` (turns and close
+        /// streets work best)
+        #[arg(long)]
+        windows: String,
+        /// Keep the cameras found before; only refine the car's motion
+        #[arg(long)]
+        poses_only: bool,
+        /// Most points used per camera and stretch
+        #[arg(long, default_value_t = 1500)]
+        points: usize,
     },
 }
 
@@ -229,6 +266,11 @@ fn main() -> Result<()> {
             secs,
             rate,
             width,
+            strips,
+            uncalibrated,
+            cameras,
+            name,
+            whole,
         } => {
             let d = ingest::read_drive(&drive)?;
             let samples = ingest::read_telemetry(&drive)?;
@@ -238,9 +280,52 @@ fn main() -> Result<()> {
                 secs,
                 rate,
                 width,
+                strips,
+                uncalibrated,
+                cameras: cameras
+                    .iter()
+                    .map(|c| Camera::from_file_suffix(c).with_context(|| format!("no camera {c}")))
+                    .collect::<Result<_>>()?,
+                name,
+                whole,
             };
             tdash_splat::prep(&drive, &d, &track, &opts)?;
             Ok(())
+        }
+        Command::SplatScore { window, eval } => {
+            let per = tdash_splat::score(&window, &eval)?;
+            let n: usize = per.iter().map(|p| p.2).sum();
+            let mean = per.iter().map(|p| p.1 * p.2 as f64).sum::<f64>() / n.max(1) as f64;
+            for (cam, psnr, n) in &per {
+                print!("{cam} {psnr:.2} ({n})  ");
+            }
+            println!("all {mean:.2} dB");
+            Ok(())
+        }
+        Command::Calibrate {
+            drive,
+            windows,
+            poses_only,
+            points,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let windows = windows
+                .split(',')
+                .map(|w| {
+                    let (a, b) = w.split_once('-')?;
+                    let (a, b): (f64, f64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+                    (b > a).then_some((a, b - a))
+                })
+                .collect::<Option<Vec<_>>>()
+                .context("--windows takes stretches like 3-16,82-92")?;
+            let opts = tdash_calib::Options {
+                windows,
+                poses_only,
+                points,
+            };
+            tdash_calib::run(&drive, &d, &track, &opts)
         }
         Command::Ground { drive, from, secs } => {
             let d = ingest::read_drive(&drive)?;

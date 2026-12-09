@@ -91,6 +91,17 @@ pub(crate) fn drive_from_metadata(jsonl: &str, videos: &Path) -> Result<Drive> {
     let mut clips: Vec<ClipSet> = sets.into_values().collect();
     for c in &mut clips {
         c.files.sort_by_key(|f| f.camera);
+        // The rear camera counts its own frames 17-19 ahead of the others:
+        // every clip ends at the same moment, yet its last frame is
+        // numbered 17 later. Points followed through the footage fit only
+        // with it starting along with the front camera (0.72 px against
+        // 1.09, and twice the points).
+        let front = c.files.iter().find(|f| f.camera == Camera::Front);
+        if let Some(start) = front.and_then(|f| f.start_s)
+            && let Some(back) = c.files.iter_mut().find(|f| f.camera == Camera::Back)
+        {
+            back.start_s = Some(start);
+        }
     }
     Ok(Drive {
         id: String::new(),

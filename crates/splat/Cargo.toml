@@ -10,5 +10,6 @@ anyhow.workspace = true
 png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
+tdash-calib.workspace = true
 tdash-core.workspace = true
 tdash-perceive.workspace = true

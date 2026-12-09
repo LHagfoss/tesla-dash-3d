@@ -62,6 +62,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
 
     let mut cams = cams_of(drive)?;
+    let measured = use_measured(drive_dir, &mut cams);
     eprintln!(
         "objects: {} cameras, {} at {side} px, {} Hz",
         cams.len(),
@@ -186,7 +187,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
         started.elapsed().as_secs_f64(),
         model_s * 1e3 / images.max(1) as f64
     );
-    write_tracks(&dir, placed, &mut cams, track, opts)
+    write_tracks(&dir, placed, &mut cams, measured, track, opts)
 }
 
 /// Redoes calibration, placement and tracking from the saved detections,
@@ -201,7 +202,8 @@ pub fn retrack(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -
         .filter(|p: &Placed| p.score >= opts.min_score)
         .collect();
     let mut cams = cams_of(drive)?;
-    write_tracks(&dir, placed, &mut cams, track, opts)
+    let measured = use_measured(drive_dir, &mut cams);
+    write_tracks(&dir, placed, &mut cams, measured, track, opts)
 }
 
 /// Fits each camera's tilt, places every box again with it, tracks and
@@ -210,12 +212,16 @@ fn write_tracks(
     dir: &Path,
     mut placed: Vec<Placed>,
     cams: &mut [Cam],
+    measured: bool,
     track: &Track,
     opts: &Options,
 ) -> Result<usize> {
     for cam in cams.iter_mut() {
         let boxes: Vec<&Placed> = placed.iter().filter(|p| p.camera == cam.camera).collect();
         let (fix, roll, n) = calibrate_tilt(cam, &boxes);
+        // Measured from the footage: the boxes only say how far to trust
+        // where a box meets the road.
+        let (fix, roll) = if measured { (0.0, 0.0) } else { (fix, roll) };
         cam.mount.pitch += fix;
         cam.mount.roll += roll;
         if n >= CALIB_MIN {
@@ -267,7 +273,7 @@ fn write_tracks(
             // The rig's yaw is another car's: turn the camera so its boxes
             // sit where the trusted cameras put the same cars.
             let (yaw_err, _) = r.bearing_error();
-            if n >= SCALE_MIN {
+            if n >= SCALE_MIN && !measured {
                 cam.scale = (cam.scale / k as f32).clamp(0.5, 2.5);
                 cam.mount.yaw -= (yaw_err as f32).clamp(-YAW_MAX, YAW_MAX);
             }
@@ -301,6 +307,7 @@ fn write_tracks(
             focal: c.focal,
             width: c.width,
             height: c.height,
+            lens: c.mount.lens,
         })
         .collect();
     fs::write(dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
@@ -351,6 +358,33 @@ fn write_tracks(
         );
     }
     Ok(n)
+}
+
+/// Where `tdash calibrate` leaves the cameras it measured.
+pub const MEASURED_RIG: &str = "stages/calib/rig.json";
+
+/// Takes the cameras from `tdash calibrate` when it has been run.
+fn use_measured(drive_dir: &Path, cams: &mut [Cam]) -> bool {
+    let Some(rig) = fs::read(drive_dir.join(MEASURED_RIG))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<rig::Fitted>>(&b).ok())
+    else {
+        return false;
+    };
+    let all = cams
+        .iter()
+        .all(|c| rig.iter().any(|r| r.camera == c.camera));
+    if !all {
+        return false;
+    }
+    for c in cams.iter_mut() {
+        if let Some(r) = rig.iter().find(|r| r.camera == c.camera) {
+            c.mount = r.mount();
+            c.focal = r.focal * c.width / r.width;
+        }
+    }
+    eprintln!("objects: cameras as measured by `tdash calibrate`");
+    true
 }
 
 /// Boxes needed to correct a camera's range.

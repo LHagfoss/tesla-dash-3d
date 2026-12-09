@@ -308,9 +308,11 @@ impl Cam {
         if theta > f64::from(self.mount.hfov) * 0.5 + 0.35 {
             return None;
         }
-        let r = self.focal * theta / rho.max(1e-9);
-        let u = f64::from(self.w) / 2.0 + x * r;
-        let v = f64::from(self.h) / 2.0 + y * r;
+        let lens = &self.mount.lens;
+        let r = self.focal * f64::from(lens.radius(theta as f32)) / rho.max(1e-9);
+        let [cx, cy] = lens.centre.map(|c| f64::from(c) * f64::from(self.w));
+        let u = f64::from(self.w) / 2.0 + cx + x * r;
+        let v = f64::from(self.h) / 2.0 + cy + y * r;
         (u >= 0.0 && v >= 0.0 && u < f64::from(self.w) - 1.0 && v < f64::from(self.h) - 1.0)
             .then_some((u as f32, v as f32))
     }
@@ -791,6 +793,7 @@ fn read_rgba(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tdash_perceive::rig::Lens;
 
     fn front() -> Cam {
         Cam::new(Fitted {
@@ -803,6 +806,7 @@ mod tests {
             focal: 3638.0,
             width: 2896.0,
             height: 1876.0,
+            lens: Lens::default(),
         })
     }
 
@@ -818,6 +822,10 @@ mod tests {
             c.fitted.focal = 1000.0;
             c.fitted.width = 1448.0;
             c.fitted.height = 938.0;
+            c.fitted.lens = Lens {
+                k: [-0.07, -0.02],
+                centre: [0.01, -0.005],
+            };
             Cam::new(c.fitted)
         }] {
             let (w, h) = (cam.w as f32, cam.h as f32);

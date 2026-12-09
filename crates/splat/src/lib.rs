@@ -41,6 +41,18 @@ pub struct Options {
     pub rate: f64,
     /// Image width written, pixels.
     pub width: u32,
+    /// Cut the side cameras' frames into this many strips, each with the
+    /// pose of its own moment (the sensor reads top to bottom over 16 ms,
+    /// 0.45 m at 28 m/s). Needs `tdash calibrate`.
+    pub strips: u32,
+    /// Ignore what `tdash calibrate` found (to compare).
+    pub uncalibrated: bool,
+    /// Only these cameras (all if empty).
+    pub cameras: Vec<Camera>,
+    /// Folder name, if not the window's own.
+    pub name: Option<String>,
+    /// Train on the road and the sky too; only what moves is masked.
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -84,9 +96,17 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
             .with_context(|| format!("{} (run `tdash objects` first)", rig_path.display()))?,
     )?;
     let dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
-    let out = drive_dir
-        .join(STAGE_DIR)
-        .join(window_name(opts.from, opts.secs));
+    let out = drive_dir.join(STAGE_DIR).join(
+        opts.name
+            .clone()
+            .unwrap_or_else(|| window_name(opts.from, opts.secs)),
+    );
+    let found = (!opts.uncalibrated)
+        .then(|| tdash_calib::load(drive_dir))
+        .flatten();
+    if found.is_none() {
+        eprintln!("splat: cameras not calibrated (`tdash calibrate`)");
+    }
     fs::create_dir_all(out.join("images"))?;
     fs::create_dir_all(out.join("masks"))?;
     let o = track.at(opts.from);
@@ -100,7 +120,23 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
 
     let mut frames = Vec::new();
     let mut seeds: Vec<([f32; 3], [u8; 3])> = Vec::new();
+    let mut guessed = 0usize;
+    // The points the calibration followed, coloured as the frames go by.
+    let mut dots: Vec<Dot> = found
+        .iter()
+        .flat_map(|(_, poses)| &poses.windows)
+        .filter(|w| w.from < opts.from + opts.secs && w.from + w.secs > opts.from)
+        .flat_map(|w| &w.points)
+        .map(|p| Dot {
+            at: p.map(f64::from),
+            sum: [0.0; 3],
+            n: 0,
+        })
+        .collect();
     for cam in &rig {
+        if !opts.cameras.is_empty() && !opts.cameras.contains(&cam.camera) {
+            continue;
+        }
         let segs = segments(drive, cam.camera, opts.from, opts.secs);
         if segs.is_empty() {
             eprintln!("splat: no {:?} file at {:.1} s", cam.camera, opts.from);
@@ -110,6 +146,13 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let (w, h) = (opts.width, (cam.height * k / 2.0).round() as u32 * 2);
         let focal = cam.focal * k;
         let mount = cam.mount();
+        let exact = found
+            .as_ref()
+            .and_then(|(cams, poses)| Some((cams.iter().find(|c| c.camera == cam.camera)?, poses)));
+        let strips = match (cam.camera, exact) {
+            (Camera::Front, _) | (_, None) => 1,
+            _ => opts.strips.max(1),
+        };
         let road = road_pixels(&mount, (w, h), focal);
         let mut rgb = vec![0u8; (w * h * 3) as usize];
         // Small grey copies for the still-pixel test.
@@ -151,29 +194,69 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
                 k += 1;
                 n += 1;
                 let name = format!("{}_{n:04}", cam_name(cam.camera));
-                write_png(
-                    &out.join("images").join(format!("{name}.png")),
-                    w,
-                    h,
-                    png::ColorType::Rgb,
-                    &rgb,
-                )?;
+                let window = exact.and_then(|(_, p)| p.window(t));
+                guessed += usize::from(exact.is_some() && window.is_none());
+                for s in 0..strips {
+                    let (y0, y1) = (h * s / strips, h * (s + 1) / strips);
+                    let part = strip_name(&name, s, strips);
+                    write_png(
+                        &out.join("images").join(format!("{part}.png")),
+                        w,
+                        y1 - y0,
+                        png::ColorType::Rgb,
+                        &rgb[(y0 * w * 3) as usize..(y1 * w * 3) as usize],
+                    )?;
+                    let pose = track.at(t);
+                    let (c2w, f, kk, cx, cy) = match exact {
+                        Some((c, _)) => {
+                            let row = f64::from(y0 + y1) / 2.0 / f64::from(h);
+                            let (p, a) = c.at(track, window, t, row);
+                            let z = f64::from(w) / tdash_calib::see::W as f64;
+                            (
+                                gl_pose(p, &a, &origin),
+                                c.focal * z,
+                                c.k,
+                                c.centre[0] * z,
+                                c.centre[1] * z - f64::from(y0),
+                            )
+                        }
+                        None => (
+                            cam_to_world(cam, &pose, &origin).map(|r| r.map(f64::from)),
+                            f64::from(focal),
+                            [0.0; 2],
+                            f64::from(w) / 2.0,
+                            f64::from(h) / 2.0,
+                        ),
+                    };
+                    frames.push(serde_json::json!({
+                        "file_path": format!("images/{part}.png"),
+                        "transform_matrix": c2w,
+                        "w": w, "h": y1 - y0,
+                        "fl_x": f, "fl_y": f,
+                        "cx": cx, "cy": cy,
+                        "camera_model": "OPENCV_FISHEYE",
+                        "k1": kk[0], "k2": kk[1], "k3": 0.0, "k4": 0.0,
+                    }));
+                }
                 small.push(shrink(&rgb, w, h, 8));
                 skies.push(sky(&rgb, &rise));
                 let pose = track.at(t);
-                let c2w = cam_to_world(cam, &pose, &origin);
                 if n % 3 == 1 {
-                    seed(&mut seeds, &rgb, (w, h), focal, &mount, &pose, &origin);
+                    seed(
+                        &mut seeds,
+                        &rgb,
+                        (w, h),
+                        focal,
+                        &mount,
+                        &pose,
+                        &origin,
+                        opts.whole,
+                    );
+                    if let (true, Some((c, _))) = (opts.whole, exact) {
+                        let (p, a) = c.at(track, window, t, 0.5);
+                        colour(&mut dots, &rgb, (w, h), c, p, &a);
+                    }
                 }
-                frames.push(serde_json::json!({
-                    "file_path": format!("images/{name}.png"),
-                    "transform_matrix": c2w,
-                    "w": w, "h": h,
-                    "fl_x": focal, "fl_y": focal,
-                    "cx": w as f32 / 2.0, "cy": h as f32 / 2.0,
-                    "camera_model": "OPENCV_FISHEYE",
-                    "k1": 0.0, "k2": 0.0, "k3": 0.0, "k4": 0.0,
-                }));
                 names.push((name, t));
             }
             let _ = child.wait();
@@ -186,19 +269,31 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let mut masked = 0usize;
         for ((name, t), sky) in names.iter().zip(&skies) {
             let mut mask = mask_for(&dets, cam, *t, k, (w, h), &still, sw);
-            for ((m, &s), &r) in mask.iter_mut().zip(sky).zip(&road) {
-                if s || r {
-                    *m = 0;
+            if opts.whole {
+                if cam.camera == Camera::Front {
+                    // The bonnet, and the dashboard reflected above it.
+                    let from = (f64::from(h) * BONNET) as usize * w as usize;
+                    mask[from..].fill(0);
+                }
+            } else {
+                for ((m, &s), &r) in mask.iter_mut().zip(sky).zip(&road) {
+                    if s || r {
+                        *m = 0;
+                    }
                 }
             }
             masked += mask.iter().filter(|&&v| v == 0).count();
-            write_png(
-                &out.join("masks").join(format!("{name}.png")),
-                w,
-                h,
-                png::ColorType::Grayscale,
-                &mask,
-            )?;
+            for s in 0..strips {
+                let (y0, y1) = (h * s / strips, h * (s + 1) / strips);
+                write_png(
+                    &out.join("masks")
+                        .join(format!("{}.png", strip_name(name, s, strips))),
+                    w,
+                    y1 - y0,
+                    png::ColorType::Grayscale,
+                    &mask[(y0 * w) as usize..(y1 * w) as usize],
+                )?;
+            }
         }
         eprintln!(
             "splat: {:?} {} frames at {w}x{h}, {:.0} % masked",
@@ -207,8 +302,25 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
             100.0 * masked as f64 / (names.len().max(1) as f64 * f64::from(w * h))
         );
     }
+    if guessed > 0 {
+        eprintln!(
+            "splat: {guessed} frames without a refined pose (`tdash calibrate --poses-only`)"
+        );
+    }
     if frames.is_empty() {
         bail!("no frames in the window");
+    }
+    if opts.whole {
+        let known = dots.len();
+        seeds.extend(dots.iter().filter(|d| d.n > 0).map(|d| {
+            let p = [
+                (d.at[0] - origin.east) as f32,
+                d.at[2] as f32,
+                -(d.at[1] - origin.north) as f32,
+            ];
+            (p, d.sum.map(|c| (c / f64::from(d.n)) as u8))
+        }));
+        eprintln!("splat: {known} followed points among the starting points");
     }
     write_points(&out.join("points.ply"), &seeds)?;
     let doc = serde_json::json!({
@@ -226,6 +338,30 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         out.display()
     );
     Ok(out)
+}
+
+fn strip_name(name: &str, s: u32, of: u32) -> String {
+    if of > 1 {
+        format!("{name}_{s}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Camera-to-world matrix, OpenGL camera axes, in the window's frame, from
+/// a place and axes (right, down, forward by column) in east, north, up.
+fn gl_pose(p: [f64; 3], a: &[[f64; 3]; 3], o: &Origin) -> [[f64; 4]; 4] {
+    // East, north, up to x east, y up, z south.
+    let turn = |v: [f64; 3]| [v[0], v[2], -v[1]];
+    let col = |j: usize| turn([a[0][j], a[1][j], a[2][j]]);
+    let (r, d, f) = (col(0), col(1), col(2));
+    let p = turn([p[0] - o.east, p[1] - o.north, p[2]]);
+    let mut m = [[0.0; 4]; 4];
+    for i in 0..3 {
+        m[i] = [r[i], -d[i], -f[i], p[i]];
+    }
+    m[3][3] = 1.0;
+    m
 }
 
 fn cam_name(c: Camera) -> &'static str {
@@ -318,8 +454,51 @@ fn cam_to_world(cam: &Fitted, pose: &Pose, origin: &Origin) -> [[f32; 4]; 4] {
     ]
 }
 
+/// Front image rows below this share of the height show the bonnet.
+const BONNET: f64 = 0.91;
+/// How far out the sky's starting points sit, metres.
+const SKY_M: f32 = 180.0;
+
+/// A followed point and the colours it was seen in.
+struct Dot {
+    at: [f64; 3],
+    sum: [f64; 3],
+    n: u32,
+}
+
+/// Adds this frame's colour to every followed point it shows.
+fn colour(
+    dots: &mut [Dot],
+    rgb: &[u8],
+    (w, h): (u32, u32),
+    c: &tdash_calib::Calibrated,
+    p: [f64; 3],
+    a: &[[f64; 3]; 3],
+) {
+    let z = f64::from(w) / tdash_calib::see::W as f64;
+    let cam = c.cam();
+    for d in dots.iter_mut().filter(|d| d.n < 3) {
+        let v: [f64; 3] = std::array::from_fn(|i| d.at[i] - p[i]);
+        let q = tdash_calib::ba::apply_t(a, v);
+        let far = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let Some(uv) = tdash_calib::ba::lens(&cam.p, q) else {
+            continue;
+        };
+        let (x, y) = (uv[0] * z, uv[1] * z);
+        if far > 60.0 || x < 1.0 || y < 1.0 || x >= f64::from(w) - 1.0 || y >= f64::from(h) - 1.0 {
+            continue;
+        }
+        let i = ((y as u32 * w + x as u32) * 3) as usize;
+        for k in 0..3 {
+            d.sum[k] += f64::from(rgb[i + k]);
+        }
+        d.n += 1;
+    }
+}
+
 /// Adds starting points seen in one frame: the road where rays meet it,
 /// and points `SEED_FAR_M` out along rays that do not.
+#[allow(clippy::too_many_arguments)]
 fn seed(
     seeds: &mut Vec<([f32; 3], [u8; 3])>,
     rgb: &[u8],
@@ -328,6 +507,7 @@ fn seed(
     mount: &tdash_perceive::rig::Mount,
     pose: &Pose,
     origin: &Origin,
+    whole: bool,
 ) {
     let (wf, hf) = (w as f32, h as f32);
     for v in (SEED_STEP / 2..h).step_by(SEED_STEP as usize) {
@@ -336,13 +516,17 @@ fn seed(
             let colour = [rgb[i], rgb[i + 1], rgb[i + 2]];
             let ray = mount.ray(u as f32, v as f32, wf, hf, focal);
             let p = match mount.ground(u as f32, v as f32, wf, hf, focal) {
-                Some(g) if on_road(g.x, g.y) => continue,
+                Some(g) if !whole && on_road(g.x, g.y) => continue,
                 Some(g) if g.x.hypot(g.y) < SEED_GROUND_M => [g.x, g.y, 0.0],
                 Some(_) => continue,
                 // Above the horizon: low down it is trees and buildings;
                 // higher up mostly sky, which is not trained.
                 None if ray.z < 0.18 => {
                     let p = mount.pos + ray * SEED_FAR_M;
+                    [p.x, p.y, p.z]
+                }
+                None if whole => {
+                    let p = mount.pos + ray * SKY_M;
                     [p.x, p.y, p.z]
                 }
                 None => continue,
@@ -640,6 +824,68 @@ pub fn clean(
     Ok((kept, count))
 }
 
+/// How closely a trained splat matches the views kept back from training
+/// (Brush's `--eval-save-to-disk` folder against the window's own images,
+/// unmasked pixels only): mean PSNR per camera, dB.
+pub fn score(window: &Path, eval: &Path) -> Result<Vec<(String, f64, usize)>> {
+    let mut by: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+    let mut todo = vec![eval.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for e in fs::read_dir(&dir)?.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                todo.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let (real, mask) = (
+                window.join("images").join(name),
+                window.join("masks").join(name),
+            );
+            if !real.is_file() || path.extension().is_none_or(|x| x != "png") {
+                continue;
+            }
+            let (a, ca) = read_png(&path)?;
+            let (b, cb) = read_png(&real)?;
+            let (m, cm) = read_png(&mask)?;
+            let (mut sum, mut n) = (0.0f64, 0usize);
+            for ((x, y), k) in a.chunks(ca).zip(b.chunks(cb)).zip(m.chunks(cm)) {
+                if k[0] > 127 {
+                    for c in 0..3 {
+                        sum += (f64::from(x[c]) - f64::from(y[c])).powi(2);
+                    }
+                    n += 3;
+                }
+            }
+            if n < 3000 {
+                continue;
+            }
+            let psnr = 10.0 * (255.0f64 * 255.0 / (sum / n as f64).max(1e-6)).log10();
+            let cam = name.split("_0").next().unwrap_or(name).to_string();
+            let s = by.entry(cam).or_default();
+            *s = (s.0 + psnr, s.1 + 1);
+        }
+    }
+    Ok(by
+        .into_iter()
+        .map(|(c, (s, n))| (c, s / n as f64, n))
+        .collect())
+}
+
+/// Pixels of an 8-bit PNG and how many channels it has.
+fn read_png(path: &Path) -> Result<(Vec<u8>, usize)> {
+    let mut r = png::Decoder::new(BufReader::new(
+        File::open(path).with_context(|| format!("{}", path.display()))?,
+    ))
+    .read_info()?;
+    let mut buf = vec![0; r.output_buffer_size().context("image too large")?];
+    let info = r.next_frame(&mut buf)?;
+    buf.truncate(info.buffer_size());
+    Ok((buf, info.color_type.samples()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +905,7 @@ mod tests {
             focal: 1000.0,
             width: 2896.0,
             height: 1876.0,
+            lens: Default::default(),
         };
         let origin = Origin {
             east: 0.0,

@@ -6557,11 +6557,23 @@ dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "tdash-calib",
  "tdash-core",
  "tdash-enhance",
  "tdash-ingest",
  "tdash-perceive",
  "tdash-splat",
+]
+
+[[package]]
+name = "tdash-calib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tdash-core",
+ "tdash-perceive",
 ]
 
 [[package]]
@@ -6613,6 +6625,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tdash-calib",
  "tdash-core",
  "tdash-perceive",
 ]

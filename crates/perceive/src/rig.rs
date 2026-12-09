@@ -31,6 +31,39 @@ pub struct Mount {
     pub roll: f32,
     /// Horizontal field of view across the full sensor width, radians.
     pub hfov: f32,
+    pub lens: Lens,
+}
+
+/// How a lens strays from an ideal equidistant fisheye, as measured by
+/// `tdash calibrate` (all zero without it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lens {
+    /// r = focal (θ + k1 θ³ + k2 θ⁵).
+    pub k: [f32; 2],
+    /// Where the optical axis meets the image, from its middle (right,
+    /// down), as a share of the width.
+    pub centre: [f32; 2],
+}
+
+impl Lens {
+    /// Distance from the axis (focal lengths) at `theta`.
+    pub fn radius(&self, theta: f32) -> f32 {
+        let t2 = theta * theta;
+        theta * (1.0 + self.k[0] * t2 + self.k[1] * t2 * t2)
+    }
+
+    /// The angle that lands at `r` focal lengths from the axis.
+    fn angle(&self, r: f32) -> f32 {
+        let mut th = r;
+        if self.k != [0.0; 2] {
+            for _ in 0..6 {
+                let t2 = th * th;
+                let slope = 1.0 + 3.0 * self.k[0] * t2 + 5.0 * self.k[1] * t2 * t2;
+                th -= (self.radius(th) - r) / slope.max(0.2);
+            }
+        }
+        th
+    }
 }
 
 /// The HW4 mount of `camera`, adjusted to the front calibration in use.
@@ -50,6 +83,7 @@ pub fn hw4(camera: Camera, front: &FrontCalib) -> Mount {
         pitch: f32::to_radians(pitch),
         roll: 0.0,
         hfov: f32::to_radians(hfov),
+        lens: Lens::default(),
     };
     if camera == Camera::Front {
         // Our front model: its own focal length and tilt (down positive).
@@ -72,10 +106,11 @@ impl Mount {
     /// Ray through pixel (u, v) of a `w`x`h` image, in the car frame
     /// (forward, left, up).
     pub fn ray(&self, u: f32, v: f32, w: f32, h: f32, f: f32) -> Vec3 {
-        let (dx, dy) = ((u - w / 2.0) / f, (v - h / 2.0) / f);
-        let theta = dx.hypot(dy);
-        let (s, c) = theta.sin_cos();
-        let k = if theta > 1e-6 { s / theta } else { 1.0 };
+        let [cx, cy] = self.lens.centre;
+        let (dx, dy) = ((u - w / 2.0 - cx * w) / f, (v - h / 2.0 - cy * w) / f);
+        let r = dx.hypot(dy);
+        let (s, c) = self.lens.angle(r).sin_cos();
+        let k = if r > 1e-6 { s / r } else { 1.0 };
         self.car_dir(dx * k, dy * k, c)
     }
 
@@ -139,6 +174,8 @@ pub struct Fitted {
     pub focal: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub lens: Lens,
 }
 
 impl Fitted {
@@ -149,6 +186,7 @@ impl Fitted {
             pitch: self.pitch,
             roll: self.roll,
             hfov: self.hfov,
+            lens: self.lens,
         }
     }
 }

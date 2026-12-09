@@ -12,6 +12,10 @@ use crate::Sample;
 const GPS_TAU_S: f64 = 3.0;
 /// Steps longer than this (a gap between clips) are not integrated.
 const MAX_STEP_S: f64 = 1.0;
+/// Rear axle to the middle of the car, metres: speed along the heading is
+/// the rear axle's path, and everything else (cameras, the drawn car) is
+/// measured from the middle. Half a Model Y's wheelbase (Model 3: 1.44).
+const AXLE_TO_MIDDLE_M: f64 = 1.445;
 /// Metres per degree of latitude (mean Earth radius).
 const M_PER_DEG: f64 = 6_371_008.8 * std::f64::consts::PI / 180.0;
 
@@ -73,6 +77,14 @@ impl Track {
                 north: n,
                 heading: b.heading_deg.to_radians(),
             });
+        }
+        // From the rear axle to the car's middle; the drive still starts
+        // where it did.
+        let (s0, c0) = poses[0].heading.sin_cos();
+        for p in &mut poses {
+            let (s, c) = p.heading.sin_cos();
+            p.east += AXLE_TO_MIDDLE_M * (s - s0);
+            p.north += AXLE_TO_MIDDLE_M * (c - c0);
         }
         Track {
             poses,
@@ -205,8 +217,9 @@ mod tests {
             })
             .collect();
         let end = *Track::from_samples(&s).poses.last().unwrap();
-        assert!((end.east - 50.0).abs() < 0.1, "{end:?}");
-        assert!((end.north - 50.0).abs() < 0.1, "{end:?}");
+        // The middle of the car swings 1.4 m further around the corner.
+        assert!((end.east - 50.0 - 1.445).abs() < 0.1, "{end:?}");
+        assert!((end.north - 50.0 + 1.445).abs() < 0.1, "{end:?}");
     }
 
     #[test]
