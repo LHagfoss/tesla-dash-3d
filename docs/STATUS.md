@@ -31,23 +31,28 @@ Updated: 2026-12-08
   - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
 - First Bevy build takes about 7.5 min (deps at opt-level 2), then seconds.
 
-## In progress (branch `feat/viewer-look`, paused 2026-12-08)
+## In progress (branch `feat/viewer-look`, 2026-12-09)
 
-- Look pass and camera on the road work but need tuning:
+- Look pass and camera on the road work:
   - Procedural saloon (`apps/viewer/src/car.rs`).
   - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
-    a night look picked from the clip time.
-  - Inter overlay, and a timeline with the assisted stretches in blue.
+    a night look picked from the clip time (checked on the night drive).
+  - Inter overlay. The bottom bar has play/pause, times, a timeline with
+    assisted stretches in blue, a hover time tip and a draggable knob,
+    and speed and view buttons.
   - Front video projected onto the road, plus a world-tile road texture
     (`groundcam.rs`).
+  - Camera (`camera.rs`): smoothed orbit, pan (right drag) and zoom (scroll
+    or pinch). Chase eases back behind the car 2.5 s after input ends; R
+    resets. Drags that start on the overlay are ignored; a drag ends if the
+    window loses focus.
+  - Frame time: 16.7 ms (60 fps, the vsync cap) on the day drive, dev build.
 - Known issues:
-  - The view sometimes starts in orbit: a drag is detected at launch, and
-    an info log now shows when.
-  - Verges and cars ahead smear into the road texture.
+  - Verges and cars ahead smear into the road texture (needs M3 masks).
   - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,
     1.42 m).
-  - The night drive is untested with the new look.
-  - Frame time has not been measured.
+  - The orbit-at-start bug was most likely a missed mouse release; it
+    has not shown up again since the guard went in.
 - The dataset drive's other five cameras are downloaded (1.7 GB total).
 
 ## Next step

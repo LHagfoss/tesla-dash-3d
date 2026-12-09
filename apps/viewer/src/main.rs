@@ -5,6 +5,7 @@
 // Bevy systems take their data as many typed parameters by design.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+mod camera;
 mod car;
 mod groundcam;
 mod hud;
@@ -12,9 +13,8 @@ mod scene;
 mod video;
 
 use anyhow::{Result, anyhow, bail};
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 use clap::Parser;
 use std::path::PathBuf;
 use tdash_core::track::Track;
@@ -66,6 +66,24 @@ impl Replay {
     pub fn sample(&self) -> &Sample {
         let i = self.samples.partition_point(|s| s.t_s <= self.t);
         &self.samples[i.saturating_sub(1)]
+    }
+
+    /// Play or pause; playing from the end starts over.
+    pub fn toggle_play(&mut self) {
+        if !self.playing && self.t >= self.end {
+            let s = self.start;
+            self.seek(s);
+        }
+        self.playing = !self.playing;
+    }
+
+    /// Next playback speed in the 0.25x to 16x cycle.
+    pub fn cycle_speed(&mut self) {
+        self.speed = if self.speed >= 16.0 {
+            0.25
+        } else {
+            self.speed * 2.0
+        };
     }
 
     pub fn seek(&mut self, t: f64) {
@@ -142,16 +160,18 @@ fn main() -> Result<()> {
             }),
             ..default()
         }))
+        .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .insert_resource(replay)
         .insert_resource(scene::Look { night })
-        .init_resource::<Scrubbing>()
         .add_plugins((
             scene::ScenePlugin,
+            camera::CameraPlugin,
             groundcam::GroundCamPlugin,
             hud::HudPlugin,
         ))
-        .add_systems(Update, (keys, timeline_scrub, advance_clock).chain())
+        .add_systems(Update, (keys, advance_clock).chain())
         .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
+        .add_systems(Last, log_frame_time)
         .run();
     Ok(())
 }
@@ -168,11 +188,7 @@ fn advance_clock(time: Res<Time>, mut r: ResMut<Replay>) {
 
 fn keys(keys: Res<ButtonInput<KeyCode>>, mut r: ResMut<Replay>) {
     if keys.just_pressed(KeyCode::Space) {
-        if r.t >= r.end {
-            let s = r.start;
-            r.seek(s);
-        }
-        r.playing = !r.playing;
+        r.toggle_play();
     }
     let step = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
         30.0
@@ -204,53 +220,21 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut r: ResMut<Replay>) {
     }
 }
 
-/// Whether a drag that began on the timeline is in progress.
-#[derive(Resource, Default)]
-pub struct Scrubbing(pub bool);
-
-/// Height of the clickable timeline strip at the bottom of the window.
-pub const TIMELINE_PX: f32 = 28.0;
-
-/// Whether the cursor is over the timeline strip.
-pub fn over_timeline(window: &Window) -> Option<f32> {
-    let p = window.cursor_position()?;
-    (p.y >= window.height() - TIMELINE_PX).then(|| (p.x / window.width()).clamp(0.0, 1.0))
-}
-
-fn timeline_scrub(
-    window: Single<&Window, With<PrimaryWindow>>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    mut r: ResMut<Replay>,
-    mut scrubbing: ResMut<Scrubbing>,
-) {
-    if buttons.just_pressed(MouseButton::Left) {
-        scrubbing.0 = over_timeline(&window).is_some();
+/// Logs the average frame time every 10 s, for the report.
+fn log_frame_time(time: Res<Time>, store: Res<DiagnosticsStore>, mut last: Local<f32>) {
+    let now = time.elapsed_secs();
+    if now - *last < 10.0 {
+        return;
     }
-    if !buttons.pressed(MouseButton::Left) {
-        scrubbing.0 = false;
-    }
-    if scrubbing.0
-        && let Some(p) = window.cursor_position()
+    *last = now;
+    if let Some(d) = store.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        && let (Some(avg), Some(fps)) = (
+            d.average(),
+            store
+                .get(&FrameTimeDiagnosticsPlugin::FPS)
+                .and_then(|f| f.average()),
+        )
     {
-        let f = (p.x / window.width()).clamp(0.0, 1.0) as f64;
-        let t = r.start + f * (r.end - r.start);
-        r.seek(t);
+        info!("frame time {avg:.1} ms ({fps:.0} fps)");
     }
-}
-
-/// Mouse input for the orbit camera, shared with `scene`.
-pub fn mouse_look(
-    motion: &AccumulatedMouseMotion,
-    scroll: &AccumulatedMouseScroll,
-    buttons: &ButtonInput<MouseButton>,
-    window: &Window,
-) -> (Vec2, f32) {
-    let on_bar = over_timeline(window).is_some();
-    let drag =
-        if !on_bar && (buttons.pressed(MouseButton::Left) || buttons.pressed(MouseButton::Right)) {
-            motion.delta
-        } else {
-            Vec2::ZERO
-        };
-    (drag, scroll.delta.y)
 }

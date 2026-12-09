@@ -1,12 +1,16 @@
 //! Overlay: driving card, synced camera video, timeline with the assisted
 //! stretches, and a key help line.
 
-use crate::scene::{ASSIST_BLUE, Rig};
+use crate::Replay;
+use crate::camera::Rig;
+use crate::scene::ASSIST_BLUE;
 use crate::video::{VideoFeed, VideoFile};
-use crate::{Replay, TIMELINE_PX};
 use bevy::asset::RenderAssetUsages;
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::ui::RelativeCursorPosition;
+use bevy::ui_widgets::{Activate, Button};
 use tdash_core::{Autopilot, Camera as Cam, Gear};
 
 /// Width of the video panel, logical pixels.
@@ -25,10 +29,14 @@ pub struct HudPlugin;
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup).add_systems(
-            Update,
-            (readout, timeline, video, help).after(crate::advance_clock),
-        );
+        app.init_resource::<Scrub>()
+            .add_systems(Startup, setup)
+            .add_observer(activate)
+            .add_systems(Update, scrub.before(crate::advance_clock))
+            .add_systems(
+                Update,
+                (readout, transport, video, help, hover).after(crate::advance_clock),
+            );
     }
 }
 
@@ -47,11 +55,7 @@ struct Brake;
 #[derive(Component)]
 struct Blinker(bool);
 #[derive(Component)]
-struct Clock;
-#[derive(Component)]
 struct Help;
-#[derive(Component)]
-struct TimelineFill;
 #[derive(Component)]
 struct Panel;
 #[derive(Component)]
@@ -142,78 +146,80 @@ fn setup(
     node.top = px(18);
     node.left = px(18);
     node.min_width = px(250);
-    commands.spawn((bg, node)).with_children(|c| {
-        c.spawn(Node {
-            column_gap: px(14),
-            ..default()
-        })
-        .with_children(|row| {
-            for g in [Gear::Park, Gear::Reverse, Gear::Neutral, Gear::Drive] {
-                let l = match g {
-                    Gear::Park => "P",
-                    Gear::Reverse => "R",
-                    Gear::Neutral => "N",
-                    Gear::Drive => "D",
-                };
-                row.spawn((GearLetter(g), Text::new(l), f.bold(15.0), TextColor(FAINT)));
-            }
-            row.spawn(Node {
-                flex_grow: 1.0,
+    commands
+        .spawn((bg, node, RelativeCursorPosition::default()))
+        .with_children(|c| {
+            c.spawn(Node {
+                column_gap: px(14),
                 ..default()
-            });
-            row.spawn((
-                Blinker(true),
-                Text::new("←"),
-                f.bold(17.0),
-                TextColor(FAINT),
-            ));
-            row.spawn((
-                Blinker(false),
-                Text::new("→"),
-                f.bold(17.0),
-                TextColor(FAINT),
-            ));
-        });
-        c.spawn(Node {
-            align_items: AlignItems::Baseline,
-            column_gap: px(8),
-            ..default()
-        })
-        .with_children(|row| {
-            row.spawn((Speed, Text::new("--"), f.light(72.0), TextColor(TEXT)));
-            row.spawn((Text::new("km/h"), f.regular(16.0), TextColor(DIM)));
-        });
-        c.spawn(Node {
-            align_items: AlignItems::Center,
-            column_gap: px(8),
-            ..default()
-        })
-        .with_children(|row| {
-            row.spawn((
-                AssistDot,
-                Node {
-                    width: px(9),
-                    height: px(9),
-                    border_radius: BorderRadius::all(px(5)),
+            })
+            .with_children(|row| {
+                for g in [Gear::Park, Gear::Reverse, Gear::Neutral, Gear::Drive] {
+                    let l = match g {
+                        Gear::Park => "P",
+                        Gear::Reverse => "R",
+                        Gear::Neutral => "N",
+                        Gear::Drive => "D",
+                    };
+                    row.spawn((GearLetter(g), Text::new(l), f.bold(15.0), TextColor(FAINT)));
+                }
+                row.spawn(Node {
+                    flex_grow: 1.0,
                     ..default()
-                },
-                BackgroundColor(FAINT),
-            ));
-            row.spawn((Assist, Text::new(""), f.bold(16.0), TextColor(TEXT)));
-            row.spawn(Node {
-                flex_grow: 1.0,
-                ..default()
+                });
+                row.spawn((
+                    Blinker(true),
+                    Text::new("←"),
+                    f.bold(17.0),
+                    TextColor(FAINT),
+                ));
+                row.spawn((
+                    Blinker(false),
+                    Text::new("→"),
+                    f.bold(17.0),
+                    TextColor(FAINT),
+                ));
             });
-            row.spawn((
-                Brake,
-                Text::new("BRAKE"),
-                f.bold(12.0),
-                TextColor(RED),
-                Visibility::Hidden,
-            ));
+            c.spawn(Node {
+                align_items: AlignItems::Baseline,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((Speed, Text::new("--"), f.light(72.0), TextColor(TEXT)));
+                row.spawn((Text::new("km/h"), f.regular(16.0), TextColor(DIM)));
+            });
+            c.spawn(Node {
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    AssistDot,
+                    Node {
+                        width: px(9),
+                        height: px(9),
+                        border_radius: BorderRadius::all(px(5)),
+                        ..default()
+                    },
+                    BackgroundColor(FAINT),
+                ));
+                row.spawn((Assist, Text::new(""), f.bold(16.0), TextColor(TEXT)));
+                row.spawn(Node {
+                    flex_grow: 1.0,
+                    ..default()
+                });
+                row.spawn((
+                    Brake,
+                    Text::new("BRAKE"),
+                    f.bold(12.0),
+                    TextColor(RED),
+                    Visibility::Hidden,
+                ));
+            });
+            c.spawn((Detail, Text::new(""), f.regular(14.0), TextColor(DIM)));
         });
-        c.spawn((Detail, Text::new(""), f.regular(14.0), TextColor(DIM)));
-    });
 
     // Camera card, top right.
     let (bg, mut node) = card();
@@ -221,102 +227,53 @@ fn setup(
     node.top = px(18);
     node.right = px(18);
     node.padding = UiRect::all(px(8));
-    commands.spawn((bg, node)).with_children(|c| {
-        c.spawn((
-            Panel,
-            ImageNode::new(image),
-            Node {
-                width: px(PANEL_W),
-                height: px(PANEL_W * 10.0 / 16.0),
-                border_radius: BorderRadius::all(px(10)),
-                ..default()
-            },
-        ));
-        c.spawn((
-            PanelLabel,
-            Text::new(""),
-            f.regular(13.0),
-            TextColor(DIM),
-            Node {
-                margin: UiRect::axes(px(6), px(2)),
-                ..default()
-            },
-        ));
-    });
-
-    // Clock and key help, bottom left.
     commands
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            left: px(20),
-            bottom: px(TIMELINE_PX + 10.0),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(4),
-            ..default()
-        })
-        .with_children(|c| {
-            c.spawn((Help, Text::new(""), f.regular(13.0), TextColor(FAINT)));
-            c.spawn((Clock, Text::new(""), f.regular(15.0), TextColor(DIM)));
-        });
-
-    // Timeline: the assisted stretches in blue, the played part brighter.
-    let span = (replay.end - replay.start).max(1e-9);
-    let mut assisted: Vec<(f64, f64)> = Vec::new();
-    for s in &replay.samples {
-        if s.autopilot == Autopilot::None {
-            continue;
-        }
-        match assisted.last_mut() {
-            Some(last) if s.t_s - last.1 < 0.5 => last.1 = s.t_s,
-            _ => assisted.push((s.t_s, s.t_s)),
-        }
-    }
-    commands
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            left: px(0),
-            right: px(0),
-            bottom: px(0),
-            height: px(TIMELINE_PX),
-            padding: UiRect::axes(px(20), px(11)),
-            ..default()
-        })
+        .spawn((
+            bg,
+            node,
+            Button,
+            Hovered::default(),
+            Act::Camera,
+            RelativeCursorPosition::default(),
+        ))
         .with_children(|c| {
             c.spawn((
+                Panel,
+                ImageNode::new(image),
                 Node {
-                    width: percent(100),
-                    height: percent(100),
-                    border_radius: BorderRadius::all(px(3)),
+                    width: px(PANEL_W),
+                    height: px(PANEL_W * 10.0 / 16.0),
+                    border_radius: BorderRadius::all(px(10)),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.14)),
-            ))
-            .with_children(|bar| {
-                for (a, b) in assisted {
-                    bar.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: percent(((a - replay.start) / span * 100.0) as f32),
-                            width: percent(((b - a) / span * 100.0) as f32),
-                            height: percent(100),
-                            ..default()
-                        },
-                        BackgroundColor(ASSIST_BLUE.with_alpha(0.45)),
-                    ));
-                }
-                bar.spawn((
-                    TimelineFill,
-                    Node {
-                        position_type: PositionType::Absolute,
-                        width: percent(0),
-                        height: percent(100),
-                        border_radius: BorderRadius::all(px(3)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.55)),
-                ));
-            });
+            ));
+            c.spawn((
+                PanelLabel,
+                Text::new(""),
+                f.regular(13.0),
+                TextColor(DIM),
+                Node {
+                    margin: UiRect::axes(px(6), px(2)),
+                    ..default()
+                },
+            ));
         });
+
+    // Key help, bottom left above the bar.
+    commands.spawn((
+        Help,
+        Text::new(""),
+        f.regular(13.0),
+        TextColor(FAINT),
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(24),
+            bottom: px(BAR_H + 30.0),
+            ..default()
+        },
+    ));
+
+    transport_bar(&mut commands, &f, &replay, &mut images);
     commands.insert_resource(f);
 }
 
@@ -336,13 +293,11 @@ fn blank(w: u32, h: u32) -> Image {
 
 fn readout(
     replay: Res<Replay>,
-    rig: Res<Rig>,
     time: Res<Time>,
     mut texts: ParamSet<(
         Single<&mut Text, With<Speed>>,
         Single<(&mut Text, &mut TextColor), With<Assist>>,
         Single<&mut Text, With<Detail>>,
-        Single<&mut Text, With<Clock>>,
     )>,
     mut gears: Query<(&GearLetter, &mut TextColor), Without<Assist>>,
     mut blinkers: Query<(&Blinker, &mut TextColor), (Without<GearLetter>, Without<Assist>)>,
@@ -394,15 +349,6 @@ fn readout(
         kmh / 1.609_344,
         s.accelerator,
     );
-
-    let state = if replay.playing { "" } else { "  ·  paused" };
-    texts.p3().0 = format!(
-        "{} / {}  ·  {}×  ·  {:?} view{state}",
-        mmss(replay.t - replay.start),
-        mmss(replay.end - replay.start),
-        replay.speed,
-        rig.view,
-    );
 }
 
 fn help(
@@ -415,7 +361,8 @@ fn help(
     }
     text.0 = if *shown {
         "Space play  ·  ←/→ 5 s (Shift 30 s)  ·  ↑/↓ speed  ·  C camera  ·  V view  ·  \
-         G camera on road  ·  [ ] pitch  ·  ; ' height  ·  drag orbit  ·  scroll zoom  ·  H hide"
+         G camera on road  ·  [ ] pitch  ·  ; ' height  ·  drag turn  ·  right drag pan  ·  \
+         scroll or pinch zoom  ·  R reset view  ·  H hide"
             .into()
     } else {
         "H keys".into()
@@ -425,11 +372,6 @@ fn help(
 fn mmss(s: f64) -> String {
     let s = s.max(0.0);
     format!("{}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64)
-}
-
-fn timeline(replay: Res<Replay>, mut fill: Single<&mut Node, With<TimelineFill>>) {
-    let f = (replay.t - replay.start) / (replay.end - replay.start).max(1e-9);
-    fill.width = percent((f * 100.0) as f32);
 }
 
 fn camera_name(c: Cam) -> &'static str {
@@ -489,5 +431,450 @@ fn video(
         } else if let Some(mut img) = images.get_mut(&v.image) {
             img.data = Some(frame.rgba);
         }
+    }
+}
+
+// Transport bar: play button, times, the timeline and the speed and view
+// buttons, in one card along the bottom.
+
+/// Height of the bar card, logical pixels.
+const BAR_H: f32 = 56.0;
+const RAIL: Color = Color::srgba(1.0, 1.0, 1.0, 0.16);
+const PLAYED: Color = Color::srgba(1.0, 1.0, 1.0, 0.82);
+const BUTTON: Color = Color::srgba(1.0, 1.0, 1.0, 0.07);
+const BUTTON_HOVER: Color = Color::srgba(1.0, 1.0, 1.0, 0.16);
+
+/// What a clickable overlay element does.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Play,
+    Speed,
+    View,
+    Camera,
+}
+
+#[derive(Component)]
+struct PlayIcon;
+#[derive(Component)]
+struct PauseIcon;
+#[derive(Component)]
+struct Elapsed;
+#[derive(Component)]
+struct Total;
+#[derive(Component)]
+struct SpeedLabel;
+#[derive(Component)]
+struct ViewLabel;
+/// The timeline's hit area: taller than the rail so it is easy to grab.
+#[derive(Component)]
+struct Track;
+#[derive(Component)]
+struct Rail;
+#[derive(Component)]
+struct Played;
+#[derive(Component)]
+struct Knob;
+#[derive(Component)]
+struct Tip;
+#[derive(Component)]
+struct TipText;
+
+/// Assisted stretches of the drive, as drive times.
+#[derive(Resource)]
+struct Assisted(Vec<(f64, f64)>);
+
+/// Timeline drag state.
+#[derive(Resource, Default)]
+struct Scrub {
+    active: bool,
+    /// Last time sought to, and when (real seconds), to limit decoder restarts.
+    sought: f64,
+    at: f64,
+    /// Eased hover amount, 0 to 1, for the rail and knob size.
+    hover: f32,
+}
+
+fn transport_bar(commands: &mut Commands, f: &Fonts, replay: &Replay, images: &mut Assets<Image>) {
+    let mut assisted: Vec<(f64, f64)> = Vec::new();
+    for s in &replay.samples {
+        if s.autopilot == Autopilot::None {
+            continue;
+        }
+        match assisted.last_mut() {
+            Some(last) if s.t_s - last.1 < 0.5 => last.1 = s.t_s,
+            _ => assisted.push((s.t_s, s.t_s)),
+        }
+    }
+    let span = (replay.end - replay.start).max(1e-9);
+    let play = images.add(play_icon(48));
+
+    let pill = |w: f32| Node {
+        min_width: px(w),
+        height: px(32),
+        padding: UiRect::axes(px(12), px(0)),
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        border_radius: BorderRadius::all(px(16)),
+        ..default()
+    };
+
+    commands
+        .spawn((
+            BackgroundColor(CARD),
+            RelativeCursorPosition::default(),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(18),
+                right: px(18),
+                bottom: px(18),
+                height: px(BAR_H),
+                padding: UiRect::axes(px(10), px(0)),
+                align_items: AlignItems::Center,
+                column_gap: px(14),
+                border_radius: BorderRadius::all(px(BAR_H / 2.0)),
+                ..default()
+            },
+        ))
+        .with_children(|bar| {
+            // Play / pause.
+            bar.spawn((
+                Button,
+                Hovered::default(),
+                Act::Play,
+                BackgroundColor(BUTTON),
+                Node {
+                    width: px(38),
+                    height: px(38),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                    border_radius: BorderRadius::all(px(19)),
+                    ..default()
+                },
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    PlayIcon,
+                    ImageNode::new(play),
+                    Node {
+                        width: px(16),
+                        height: px(16),
+                        margin: UiRect::left(px(2)),
+                        ..default()
+                    },
+                ));
+                for _ in 0..2 {
+                    b.spawn((
+                        PauseIcon,
+                        BackgroundColor(TEXT),
+                        Node {
+                            width: px(4),
+                            height: px(14),
+                            border_radius: BorderRadius::all(px(1)),
+                            ..default()
+                        },
+                    ));
+                }
+            });
+
+            bar.spawn((
+                Elapsed,
+                Text::new("0:00"),
+                f.regular(14.0),
+                TextColor(TEXT),
+                Node {
+                    min_width: px(40),
+                    ..default()
+                },
+            ));
+
+            // Timeline.
+            bar.spawn((
+                Track,
+                RelativeCursorPosition::default(),
+                Node {
+                    flex_grow: 1.0,
+                    height: px(BAR_H),
+                    ..default()
+                },
+            ))
+            .with_children(|t| {
+                t.spawn((
+                    Rail,
+                    BackgroundColor(RAIL),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        right: px(0),
+                        top: percent(50),
+                        height: px(4),
+                        margin: UiRect::top(px(-2)),
+                        border_radius: BorderRadius::all(px(3)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                ))
+                .with_children(|rail| {
+                    for &(a, b) in &assisted {
+                        rail.spawn((
+                            BackgroundColor(ASSIST_BLUE.with_alpha(0.6)),
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: percent(((a - replay.start) / span * 100.0) as f32),
+                                width: percent(((b - a) / span * 100.0) as f32),
+                                height: percent(100),
+                                ..default()
+                            },
+                        ));
+                    }
+                    rail.spawn((
+                        Played,
+                        BackgroundColor(PLAYED),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            width: percent(0),
+                            height: percent(100),
+                            ..default()
+                        },
+                    ));
+                });
+                t.spawn((
+                    Knob,
+                    BackgroundColor(Color::WHITE),
+                    BoxShadow::new(Color::BLACK.with_alpha(0.4), px(0), px(1), px(0), px(4)),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: percent(50),
+                        width: px(12),
+                        height: px(12),
+                        margin: UiRect::new(px(-6), px(0), px(-6), px(0)),
+                        border_radius: BorderRadius::all(px(8)),
+                        ..default()
+                    },
+                ));
+                t.spawn((
+                    Tip,
+                    Visibility::Hidden,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        bottom: percent(78),
+                        width: px(160),
+                        margin: UiRect::left(px(-80)),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                ))
+                .with_children(|tip| {
+                    tip.spawn((
+                        BackgroundColor(Color::srgba(0.05, 0.06, 0.075, 0.92)),
+                        Node {
+                            padding: UiRect::axes(px(9), px(4)),
+                            border_radius: BorderRadius::all(px(7)),
+                            ..default()
+                        },
+                    ))
+                    .with_children(|b| {
+                        b.spawn((TipText, Text::new(""), f.regular(12.0), TextColor(TEXT)));
+                    });
+                });
+            });
+
+            bar.spawn((
+                Total,
+                Text::new(mmss(span)),
+                f.regular(14.0),
+                TextColor(DIM),
+                Node {
+                    min_width: px(40),
+                    ..default()
+                },
+            ));
+            bar.spawn((
+                Button,
+                Hovered::default(),
+                Act::Speed,
+                BackgroundColor(BUTTON),
+                pill(52.0),
+            ))
+            .with_children(|b| {
+                b.spawn((SpeedLabel, Text::new("1×"), f.bold(13.0), TextColor(TEXT)));
+            });
+            bar.spawn((
+                Button,
+                Hovered::default(),
+                Act::View,
+                BackgroundColor(BUTTON),
+                pill(76.0),
+            ))
+            .with_children(|b| {
+                b.spawn((ViewLabel, Text::new(""), f.bold(13.0), TextColor(TEXT)));
+            });
+        });
+    commands.insert_resource(Assisted(assisted));
+}
+
+/// A rounded play triangle, white on transparent, anti-aliased.
+fn play_icon(n: u32) -> Image {
+    let s = n as f32;
+    let pts = [
+        Vec2::new(0.2, 0.1) * s,
+        Vec2::new(0.2, 0.9) * s,
+        Vec2::new(0.9, 0.5) * s,
+    ];
+    let mut data = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            // Signed distance to the triangle (inside is positive), with
+            // a small inset so the corners read as rounded.
+            let mut d = f32::MAX;
+            for i in 0..3 {
+                let (a, b) = (pts[i], pts[(i + 1) % 3]);
+                let e = (b - a).normalize();
+                let inward = Vec2::new(-e.y, e.x);
+                d = d.min((p - a).dot(inward));
+            }
+            let alpha = (d - 1.0).clamp(0.0, 1.0);
+            let i = ((y * n + x) * 4) as usize;
+            data[i..i + 4].copy_from_slice(&[255, 255, 255, (alpha * 255.0) as u8]);
+        }
+    }
+    let mut img = blank(n, n);
+    img.data = Some(data);
+    img
+}
+
+fn activate(ev: On<Activate>, acts: Query<&Act>, mut replay: ResMut<Replay>, mut rig: ResMut<Rig>) {
+    let Ok(act) = acts.get(ev.entity) else {
+        return;
+    };
+    match act {
+        Act::Play => replay.toggle_play(),
+        Act::Speed => replay.cycle_speed(),
+        Act::View => rig.cycle = true,
+        Act::Camera => {
+            let cams = &replay.drive.cameras;
+            let k = cams.iter().position(|&c| c == replay.camera).unwrap_or(0);
+            replay.camera = cams[(k + 1) % cams.len()];
+        }
+    }
+}
+
+fn hover(mut q: Query<(&Hovered, &Act, &mut BackgroundColor), Changed<Hovered>>) {
+    for (h, act, mut bg) in &mut q {
+        if *act != Act::Camera {
+            bg.0 = if h.get() { BUTTON_HOVER } else { BUTTON };
+        }
+    }
+}
+
+/// Drag on the timeline to seek. Decoders restart on every seek, so while
+/// dragging seek at most every 60 ms.
+fn scrub(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    track: Single<&RelativeCursorPosition, With<Track>>,
+    mut replay: ResMut<Replay>,
+    mut s: ResMut<Scrub>,
+) {
+    let x = track.normalized.map(|p| (p.x + 0.5).clamp(0.0, 1.0) as f64);
+    if mouse.just_pressed(MouseButton::Left) && track.cursor_over() {
+        s.active = true;
+    }
+    if !s.active {
+        return;
+    }
+    let released = !mouse.pressed(MouseButton::Left);
+    if let Some(x) = x {
+        let t = replay.start + x * (replay.end - replay.start);
+        let now = time.elapsed_secs_f64();
+        if released || ((t - s.sought).abs() > 0.05 && now - s.at > 0.06) {
+            replay.seek(t);
+            s.sought = t;
+            s.at = now;
+        }
+    }
+    if released {
+        s.active = false;
+    }
+}
+
+fn transport(
+    time: Res<Time>,
+    replay: Res<Replay>,
+    rig: Res<Rig>,
+    assisted: Res<Assisted>,
+    mut s: ResMut<Scrub>,
+    track: Single<&RelativeCursorPosition, With<Track>>,
+    mut texts: ParamSet<(
+        Single<&mut Text, With<Elapsed>>,
+        Single<&mut Text, With<SpeedLabel>>,
+        Single<&mut Text, With<ViewLabel>>,
+        Single<&mut Text, With<TipText>>,
+    )>,
+    mut nodes: ParamSet<(
+        Single<&mut Node, With<Played>>,
+        Single<&mut Node, With<Knob>>,
+        Single<&mut Node, With<Rail>>,
+        Single<(&mut Node, &mut Visibility), With<Tip>>,
+    )>,
+    mut play: Single<&mut Visibility, (With<PlayIcon>, Without<Tip>)>,
+    mut pause: Query<&mut Visibility, (With<PauseIcon>, Without<PlayIcon>, Without<Tip>)>,
+) {
+    let span = (replay.end - replay.start).max(1e-9);
+    let f = ((replay.t - replay.start) / span).clamp(0.0, 1.0) as f32;
+    let hovering = track.cursor_over() || s.active;
+    let k = 1.0 - (-time.delta_secs() * 14.0).exp();
+    s.hover += (f32::from(u8::from(hovering)) - s.hover) * k;
+    let h = s.hover;
+
+    nodes.p0().width = percent(f * 100.0);
+    {
+        let mut knob = nodes.p1();
+        let d = 12.0 + 4.0 * h;
+        knob.left = percent(f * 100.0);
+        knob.width = px(d);
+        knob.height = px(d);
+        knob.margin = UiRect::new(px(-d / 2.0), px(0), px(-d / 2.0), px(0));
+    }
+    {
+        let mut rail = nodes.p2();
+        let t = 4.0 + 3.0 * h;
+        rail.height = px(t);
+        rail.margin = UiRect::top(px(-t / 2.0));
+    }
+
+    // Hover tip: the time under the cursor, and the assist state there.
+    let x = track.normalized.map(|p| (p.x + 0.5).clamp(0.0, 1.0));
+    match x.filter(|_| hovering) {
+        Some(x) => {
+            let t = replay.start + f64::from(x) * span;
+            let on = assisted.0.iter().any(|&(a, b)| t >= a && t <= b);
+            let tag = if on { "  ·  assisted" } else { "" };
+            texts.p3().0 = format!("{}{tag}", mmss(t - replay.start));
+            let mut tip = nodes.p3();
+            tip.0.left = percent(x * 100.0);
+            *tip.1 = Visibility::Inherited;
+        }
+        None => *nodes.p3().1 = Visibility::Hidden,
+    }
+
+    texts.p0().0 = mmss(replay.t - replay.start);
+    texts.p1().0 = match replay.speed {
+        s if s < 1.0 => format!("{s}×"),
+        s => format!("{s:.0}×"),
+    };
+    texts.p2().0 = rig.view.name().into();
+    **play = if replay.playing {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut v in &mut pause {
+        *v = if replay.playing {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
     }
 }

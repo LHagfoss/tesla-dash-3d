@@ -1,14 +1,13 @@
 //! The 3D world: ground and road along the path, lane paint, the planned
-//! path ahead, the ego car, sky and light, and the camera rig.
+//! path ahead, the ego car, and sky and light.
 //!
 //! World axes: +X east, -Z north, +Y up (Bevy's forward is -Z).
 
+use crate::Replay;
 use crate::car::{self, CarLamps, Spin, Steer};
-use crate::{Replay, Scrubbing, mouse_look};
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::light::atmosphere::ScatteringMedium;
 use bevy::light::{
     Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, NotShadowCaster,
@@ -19,7 +18,6 @@ use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::Msaa;
-use bevy::window::PrimaryWindow;
 use tdash_core::Autopilot;
 use tdash_core::track::Pose;
 
@@ -37,12 +35,10 @@ pub struct ScenePlugin;
 
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Rig>()
-            .add_systems(Startup, setup)
-            .add_systems(
-                Update,
-                (move_car, camera_rig, path_ahead, lane_paint).after(crate::advance_clock),
-            );
+        app.add_systems(Startup, setup).add_systems(
+            Update,
+            (move_car, path_ahead, lane_paint).after(crate::advance_clock),
+        );
     }
 }
 
@@ -101,35 +97,6 @@ pub struct LanePaint;
 /// Whether drawn lane paint is shown (off while the camera ground is on).
 #[derive(Resource)]
 pub struct ShowPaint(pub bool);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum View {
-    #[default]
-    Chase,
-    Orbit,
-    Top,
-}
-
-#[derive(Resource)]
-pub struct Rig {
-    pub view: View,
-    yaw: f32,
-    pitch: f32,
-    dist: f32,
-    focus: Vec3,
-}
-
-impl Default for Rig {
-    fn default() -> Self {
-        Rig {
-            view: View::Chase,
-            yaw: 0.0,
-            pitch: 0.35,
-            dist: 14.0,
-            focus: Vec3::ZERO,
-        }
-    }
-}
 
 pub fn world(p: &Pose) -> Vec3 {
     Vec3::new(p.east as f32, 0.0, -(p.north as f32))
@@ -284,7 +251,7 @@ pub fn setup(
         commands.insert_resource(ClearColor(NIGHT_SKY));
         commands.insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.6, 0.7, 1.0),
-            brightness: 60.0,
+            brightness: 18.0,
             ..default()
         });
         commands.spawn((
@@ -542,76 +509,4 @@ fn lane_paint(show: Res<ShowPaint>, mut paint: Single<&mut Visibility, With<Lane
             Visibility::Hidden
         };
     }
-}
-
-fn camera_rig(
-    replay: Res<Replay>,
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
-    scroll: Res<AccumulatedMouseScroll>,
-    scrubbing: Res<Scrubbing>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut rig: ResMut<Rig>,
-    mut cam: Single<&mut Transform, With<Camera3d>>,
-) {
-    let pose = replay.track.at(replay.t);
-    let car = world(&pose);
-    let heading = pose.heading as f32;
-    let fwd = Vec3::new(heading.sin(), 0.0, -heading.cos());
-
-    if keys.just_pressed(KeyCode::KeyV) {
-        rig.view = match rig.view {
-            View::Chase => View::Orbit,
-            View::Orbit => View::Top,
-            View::Top => View::Chase,
-        };
-    }
-    let (drag, wheel) = if scrubbing.0 {
-        (Vec2::ZERO, 0.0)
-    } else {
-        mouse_look(&motion, &scroll, &buttons, &window)
-    };
-    if drag != Vec2::ZERO && rig.view == View::Chase {
-        // Dragging leaves the chase view where it is and starts orbiting.
-        rig.view = View::Orbit;
-        rig.yaw = -heading;
-        info!("drag {drag:?}: orbit view");
-    }
-    rig.dist = (rig.dist * (1.0 - wheel * 0.1)).clamp(4.0, 400.0);
-    rig.yaw -= drag.x * 0.005;
-    rig.pitch = (rig.pitch + drag.y * 0.004).clamp(0.05, 1.5);
-
-    let smooth = 1.0 - (-time.delta_secs() * 6.0).exp();
-    let (eye, look) = match rig.view {
-        View::Chase => {
-            let k = rig.dist / 14.0;
-            (
-                car - fwd * 11.0 * k + Vec3::Y * 4.4 * k,
-                car + fwd * 12.0 + Vec3::Y * 0.6,
-            )
-        }
-        View::Orbit => {
-            let off = Vec3::new(
-                rig.yaw.sin() * rig.pitch.cos(),
-                rig.pitch.sin(),
-                rig.yaw.cos() * rig.pitch.cos(),
-            );
-            (car + off * rig.dist, car + Vec3::Y * 0.8)
-        }
-        View::Top => (
-            car + Vec3::Y * rig.dist * 4.0 + fwd * 0.01,
-            car + fwd * rig.dist * 0.6,
-        ),
-    };
-    if replay.jumped {
-        rig.focus = look;
-        cam.translation = eye;
-    } else {
-        rig.focus = rig.focus.lerp(look, smooth);
-        cam.translation = cam.translation.lerp(eye, smooth);
-    }
-    let focus = rig.focus;
-    cam.look_at(focus, Vec3::Y);
 }
