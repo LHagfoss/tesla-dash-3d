@@ -50,15 +50,47 @@ struct Args {
     /// With --shot: press V this many times first (1 orbit, 2 top)
     #[arg(long, default_value_t = 0)]
     shot_view: u32,
+    /// With --shot: hide the overlay (cards, player, video), for frames
+    /// that go on to `tdash enhance`
+    #[arg(long)]
+    shot_clean: bool,
+    /// With --shot: save this many frames, `<stem>-NN.png`, moving the
+    /// replay on by --shot-step seconds between them
+    #[arg(long, default_value_t = 1)]
+    shots: u32,
+    #[arg(long, default_value_t = 0.1)]
+    shot_step: f64,
 }
 
-/// A frame to save without a screen: after `wait` seconds, then quit.
+/// Frames to save without a screen: the first after `wait` seconds, then
+/// one every `gap` seconds with the replay moved on by `step` each; then
+/// quit.
 #[derive(Resource)]
 struct Shot {
     path: PathBuf,
     views: u32,
     wait: f32,
-    taken: bool,
+    gap: f32,
+    count: u32,
+    taken: u32,
+    /// Replay time of the first frame.
+    base: f64,
+    step: f64,
+    clean: bool,
+}
+
+impl Shot {
+    fn path_for(&self, i: u32) -> PathBuf {
+        if self.count <= 1 {
+            return self.path.clone();
+        }
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shot");
+        self.path.with_file_name(format!("{stem}-{i:02}.png"))
+    }
 }
 
 fn shoot(
@@ -66,20 +98,39 @@ fn shoot(
     time: Res<Time>,
     mut shot: ResMut<Shot>,
     mut rig: ResMut<camera::Rig>,
+    mut replay: ResMut<Replay>,
+    mut ui: Query<&mut Visibility, (With<Node>, Without<ChildOf>)>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if shot.clean {
+        for mut v in &mut ui {
+            *v = Visibility::Hidden;
+        }
+    }
     if shot.views > 0 && time.elapsed_secs() > 1.0 {
         shot.views -= 1;
         rig.cycle = true;
         return;
     }
     let t = time.elapsed_secs();
-    if !shot.taken && t > shot.wait {
-        shot.taken = true;
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(shot.path.clone()));
-    } else if shot.taken && t > shot.wait + 2.0 {
+    let k = shot.taken;
+    if k < shot.count {
+        let due = shot.wait + shot.gap * k as f32;
+        // Move the replay on a moment after the last capture, leaving the
+        // rest of the gap for the scene to settle.
+        let want = shot.base + shot.step * f64::from(k);
+        if k > 0 && t > due - shot.gap + 0.3 && replay.t != want {
+            replay.t = want;
+            replay.jumped = true;
+        }
+        if t > due {
+            let path = shot.path_for(k);
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(path));
+            shot.taken += 1;
+        }
+    } else if t > shot.wait + shot.gap * (shot.count - 1) as f32 + 2.0 {
         exit.write(AppExit::Success);
     }
 }
@@ -238,11 +289,17 @@ fn main() -> Result<()> {
     .add_systems(Last, log_frame_time)
     .add_systems(Update, shoot.run_if(resource_exists::<Shot>));
     if let Some(path) = args.shot.clone() {
+        let base = app.world().resource::<Replay>().t;
         app.insert_resource(Shot {
             path,
             views: args.shot_view,
             wait: 6.0,
-            taken: false,
+            gap: 1.0,
+            count: args.shots.max(1),
+            taken: 0,
+            base,
+            step: args.shot_step,
+            clean: args.shot_clean,
         });
     }
     app.run();

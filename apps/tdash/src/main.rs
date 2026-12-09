@@ -69,6 +69,24 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
+    /// Polish rendered frames (PNG) with one step of Difix, into `--out`:
+    /// each result and an input-over-output pair, with timings and flicker
+    Enhance {
+        /// PNG frames, processed in name order
+        #[arg(required = true)]
+        frames: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "data/models/difix")]
+        model: PathBuf,
+        #[arg(long, default_value_t = 1024)]
+        width: u32,
+        #[arg(long, default_value_t = 576)]
+        height: u32,
+        /// Run the UNet in f16
+        #[arg(long)]
+        half: bool,
+    },
     /// Find trees and bushes along the road (Depth Anything V2 Small on the
     /// front and pillar cameras), into `stages/plants/`
     Plants {
@@ -164,6 +182,23 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Enhance {
+            frames,
+            out,
+            model,
+            width,
+            height,
+            half,
+        } => tdash_enhance::polish_files(
+            &frames,
+            &tdash_enhance::Options {
+                model,
+                out,
+                width,
+                height,
+                half,
+            },
+        ),
         Command::Plants {
             drive,
             model,

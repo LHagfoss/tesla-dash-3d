@@ -1,0 +1,181 @@
+//! PNG in and out, and fitting a frame to the model's size.
+
+use anyhow::{Context, Result, bail};
+use candle_core::{Device, Tensor};
+use std::path::Path;
+
+/// An 8-bit RGB image.
+pub struct Rgb {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn read_png(path: &Path) -> Result<Rgb> {
+    let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size().context("png size")?];
+    let info = reader.next_frame(&mut buf)?;
+    let n = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        other => bail!("{}: unexpected colour type {other:?}", path.display()),
+    };
+    let data = buf[..info.buffer_size()]
+        .chunks_exact(n)
+        .flat_map(|p| {
+            if n >= 3 {
+                [p[0], p[1], p[2]]
+            } else {
+                [p[0]; 3]
+            }
+        })
+        .collect();
+    Ok(Rgb {
+        width: info.width,
+        height: info.height,
+        data,
+    })
+}
+
+pub fn write_png(path: &Path, img: &Rgb) -> Result<()> {
+    let file = std::fs::File::create(path).with_context(|| format!("{}", path.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&img.data)?;
+    Ok(())
+}
+
+/// Crops the centre to the aspect of `w` x `h` and resizes to it
+/// (bilinear, area-averaged first when shrinking a lot).
+pub fn fit(img: &Rgb, w: u32, h: u32) -> Rgb {
+    let (sw, sh) = (img.width as f64, img.height as f64);
+    let aspect = w as f64 / h as f64;
+    let (cw, ch) = if sw / sh > aspect {
+        (sh * aspect, sh)
+    } else {
+        (sw, sw / aspect)
+    };
+    let (x0, y0) = ((sw - cw) / 2.0, (sh - ch) / 2.0);
+    let scale = cw / w as f64;
+    // Sample a small grid per output pixel when shrinking, so thin lines
+    // do not alias.
+    let taps = scale.ceil().clamp(1.0, 4.0) as usize;
+    let mut data = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0f64; 3];
+            for ty in 0..taps {
+                for tx in 0..taps {
+                    let fx = x0 + (x as f64 + (tx as f64 + 0.5) / taps as f64) * scale - 0.5;
+                    let fy = y0 + (y as f64 + (ty as f64 + 0.5) / taps as f64) * scale - 0.5;
+                    let p = bilinear(img, fx, fy);
+                    for c in 0..3 {
+                        acc[c] += p[c];
+                    }
+                }
+            }
+            let n = (taps * taps) as f64;
+            data.extend(acc.map(|v| (v / n).round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    Rgb {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+fn bilinear(img: &Rgb, x: f64, y: f64) -> [f64; 3] {
+    let (w, h) = (img.width as i64, img.height as i64);
+    let x = x.clamp(0.0, (w - 1) as f64);
+    let y = y.clamp(0.0, (h - 1) as f64);
+    let (xi, yi) = (x.floor() as i64, y.floor() as i64);
+    let (fx, fy) = (x - xi as f64, y - yi as f64);
+    let at = |xx: i64, yy: i64, c: usize| {
+        let (xx, yy) = (xx.min(w - 1), yy.min(h - 1));
+        f64::from(img.data[((yy * w + xx) * 3) as usize + c])
+    };
+    std::array::from_fn(|c| {
+        let top = at(xi, yi, c) * (1.0 - fx) + at(xi + 1, yi, c) * fx;
+        let bot = at(xi, yi + 1, c) * (1.0 - fx) + at(xi + 1, yi + 1, c) * fx;
+        top * (1.0 - fy) + bot * fy
+    })
+}
+
+/// `[1, 3, h, w]` in -1..1.
+pub fn to_tensor(img: &Rgb, device: &Device) -> Result<Tensor> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let t = Tensor::from_vec(img.data.clone(), (h, w, 3), device)?
+        .permute((2, 0, 1))?
+        .to_dtype(candle_core::DType::F32)?;
+    Ok(((t / 127.5)? - 1.0)?.unsqueeze(0)?)
+}
+
+pub fn from_tensor(t: &Tensor) -> Result<Rgb> {
+    let (_, _, h, w) = t.dims4()?;
+    let data = ((t.squeeze(0)?.permute((1, 2, 0))? + 1.0)? * 127.5)?
+        .clamp(0f32, 255f32)?
+        .round()?
+        .to_dtype(candle_core::DType::U8)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<u8>()?;
+    Ok(Rgb {
+        width: w as u32,
+        height: h as u32,
+        data,
+    })
+}
+
+/// Mean absolute difference per channel value, 0-255.
+pub fn mean_abs_diff(a: &Rgb, b: &Rgb) -> f64 {
+    let n = a.data.len().min(b.data.len()).max(1);
+    a.data
+        .iter()
+        .zip(&b.data)
+        .map(|(x, y)| (i32::from(*x) - i32::from(*y)).unsigned_abs() as f64)
+        .sum::<f64>()
+        / n as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_crops_to_the_centre() {
+        // 4x2 image, left half black, right half white; fit to 1x1 takes the
+        // middle square, half and half.
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            for x in 0..4 {
+                data.extend([if x < 2 { 0 } else { 255 }; 3]);
+            }
+        }
+        let img = Rgb {
+            width: 4,
+            height: 2,
+            data,
+        };
+        let out = fit(&img, 1, 1);
+        assert!((i32::from(out.data[0]) - 128).abs() <= 1, "{:?}", out.data);
+    }
+
+    #[test]
+    fn tensor_round_trip() -> Result<()> {
+        let img = Rgb {
+            width: 2,
+            height: 1,
+            data: vec![0, 128, 255, 10, 20, 30],
+        };
+        let back = from_tensor(&to_tensor(&img, &Device::Cpu)?)?;
+        assert_eq!(back.data, img.data);
+        Ok(())
+    }
+}
