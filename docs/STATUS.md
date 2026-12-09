@@ -120,58 +120,41 @@ Updated: 2026-12-09
 
 ## Graphics pass (2026-12-09), stacked on tracking v3
 
-User asked for: all cameras on the road, better splats, trees and bushes
-as objects, and a diffusion polish (GO given for all, Difix download
-included).
+Direction agreed with the user: photoreal. Layers: photo road atlas +
+splats + terrain fill, then our own 3D objects, then Difix per rendered
+frame (no UI in it; UI drawn on top), output as a rendered video.
 
-- `feat/ground-atlas` (108fa22, pushed): `tdash ground <drive>` lays all
-  six cameras onto a 5 cm photo atlas (whole drive 58 s, 580 tiles,
-  111 MB, `stages/ground/`); viewer streams it (`atlas.rs`), `G` cycles
-  atlas / live front video / painted road. Numbers in
-  `crates/splat/REPORT.md`.
-- `feat/splat-whole-drive` (on the atlas branch, pushed): viewer loads
-  splat windows within 150 m of the car on a worker thread and drops them
-  past 230 m (`splats.rs`); `scripts/splat-drive.sh <drive>` trains every
-  30 s window (prep 5 fps 1448 px, Brush 20k steps mip, clean, delete
-  frames). Experiment running: `w150-30` at 1448 px, 5 fps, 30k steps
-  (10k took 9 min); the old 960 px splat is kept in
-  `stages/splat-old/w150-30-v1` for comparison. Next: clean
-  `export_30000.ply` (`tdash splat-clean`), compare shots, then start
-  `scripts/splat-drive.sh` for the whole drive (about 10 windows, hours;
-  announce it).
-- `feat/perceive-plants` (on the splat branch): `tdash plants <drive>`:
-  Depth Anything V2 Small (Apache-2.0, `data/models/depth/`) on front and
-  pillar cameras at 1 Hz, depth scaled by the flat road, green pixels
-  standing over 0.6 m vote into a 1 m grid, tallest cells become trees
-  (over 3 m) or bushes. 20 s test: 197 trees, 64 bushes, placed on the
-  tree lines 10-25 m out, heights 4-14 m. Viewer draws a trunk and crown
-  or a mound per plant (`plants.rs`), `T` toggles. 1.3 s a frame on the
-  CPU (while Brush trained): try CoreML, then run the whole drive.
-- Diffusion (M6), not started in code: Difix (`nvidia/difix`, SD-Turbo
-  UNet + VAE with skip convs and LoRA; NVIDIA licence, research and
-  evaluation only) downloading to `data/models/difix/` (5.2 GB). Plan: new
-  crate `crates/enhance` (scaffolded, untracked, workspace member added
-  locally) on candle 0.11.1 with Metal: CLIP v2_1 text for the prompt
-  "remove degradation", VAE encode (mean) keeping the four down-block
-  inputs, UNet at t = 199, x0 = (z - sqrt(1 - a) e) / sqrt(a) (scaled
-  linear betas 0.00085-0.012), VAE decode adding skip_conv_1..4 of the
-  reversed skips, LoRA merged as W + B A * (8 / 4). Input 576x1024 in
-  [-1, 1]. Then `tdash enhance` on viewer frames, side by side, timing
-  and flicker measured. Its own branch `feat/enhance-difix`.
+Branch stack (all pushed, none merged): `feat/ground-atlas` ->
+`feat/splat-whole-drive` -> `feat/perceive-plants` -> `feat/enhance-difix`
+-> `feat/scene-surroundings` (current).
+
+- Road atlas (`tdash ground`, `atlas.rs`, `G`): done, whole drive 58 s.
+- Splats: viewer streams windows by distance. Retrain of 150-180 s at
+  1448 px beats the old 960 px one; 20k steps = 30k; 80 % of trained
+  splats were ground, so prep now masks the road corridor and the script
+  caps 1.5 M splats (`crates/splat/REPORT.md`). Speed test running:
+  `scripts/splat-drive.sh data/drives/cfahlgren1 30 20000 180 210`
+  (old config: 26 min for 20k). If quality holds, run the rest of the
+  drive with the script (announce, hours).
+- Plants and terrain (`tdash plants`, all six cameras, depth model):
+  trees/bushes (`T`) and a coloured height surface (`surround.rs`, `Y`).
+  Reads as clay; next: photo texture on it from the cameras like the
+  atlas. 0.75 s a frame; CoreML (`TDASH_COREML`) and release build no
+  faster while Brush ran, retime idle. Whole drive not run yet (~22 min).
+- Difix (`tdash enhance`, `crates/enhance`, candle Metal): works, 12.5 s
+  a frame (VAE 11 s of it; f16 and bigger strips no help), flicker ratio
+  1.47 (`crates/enhance/REPORT.md`). Viewer `--shot-clean --shots N
+  --shot-step s` makes overlay-free frame sequences.
 
 ## Next step
 
-1. Agent: finish the three items above in order (splat compare and
-   whole-drive run, plants whole drive and commit numbers, Difix port).
-2. Agent: add Depth Anything V2 Small and Difix to `THIRD_PARTY.md`.
-3. Agent: merge the stack to `main` when the user agrees:
-   `feat/ingest-sei-telemetry`, `feat/viewer-replay`, `feat/viewer-look`,
-   `feat/perceive-openpilot-lanes`, `feat/scene-props-splats`,
-   `fix/perceive-tracking-v3`, `feat/ground-atlas`,
-   `feat/splat-whole-drive`, `feat/perceive-plants`.
-4. User, when convenient: a few minutes of `TeslaCam/RecentClips` straight
-   off the USB drive into `data/raw/`, to confirm SEI and the lanes on your
-   own car.
+1. Agent: check the 180-210 s speed test (time, kept splats, chase shot vs
+   150-180); then whole-drive splats.
+2. Agent: photo-texture the terrain; run plants/terrain on the whole drive.
+3. Agent: profile the Difix VAE; temporal smoothing for flicker; a
+   `--record` path in the viewer for the final video.
+4. Agent: merge the stack to `main` when the user agrees.
+5. User, when convenient: own `TeslaCam/RecentClips` into `data/raw/`.
 
 ## Blockers
 
