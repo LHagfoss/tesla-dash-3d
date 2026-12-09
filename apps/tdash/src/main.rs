@@ -87,6 +87,17 @@ enum Command {
         #[arg(long, default_value_t = 960)]
         width: u32,
     },
+    /// Lay every camera's view of the road onto one photographic ground
+    /// atlas (5 cm tiles), into `stages/ground/`
+    Ground {
+        drive: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// How many seconds to process (default: to the end)
+        #[arg(long)]
+        secs: Option<f64>,
+    },
     /// Clean a trained splat (faint and huge splats, floaters over our own
     /// road, anything far off the path) into the window's `splat.ply`
     SplatClean {
@@ -157,6 +168,14 @@ fn main() -> Result<()> {
                 width,
             };
             tdash_splat::prep(&drive, &d, &track, &opts)?;
+            Ok(())
+        }
+        Command::Ground { drive, from, secs } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_splat::ground::Options { from, secs };
+            tdash_splat::ground::build(&drive, &d, &track, &opts)?;
             Ok(())
         }
         Command::SplatClean {

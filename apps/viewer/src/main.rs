@@ -5,6 +5,7 @@
 // Bevy systems take their data as many typed parameters by design.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+mod atlas;
 mod camera;
 mod car;
 mod glass;
@@ -221,6 +222,7 @@ fn main() -> Result<()> {
         prefs::PrefsPlugin,
         scene::ScenePlugin,
         road::RoadPlugin::new(args.drive.clone()),
+        atlas::AtlasPlugin::new(&args.drive),
         camera::CameraPlugin,
         glass::GlassPlugin,
         groundcam::GroundCamPlugin,

@@ -28,6 +28,8 @@ use tdash_core::{Camera, Drive};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
+pub mod ground;
+
 pub const STAGE_DIR: &str = "stages/splat";
 /// Where a window sits in the world, next to its `transforms.json`.
 pub const ORIGIN_FILE: &str = "origin.json";

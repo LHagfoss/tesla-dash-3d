@@ -6000,6 +6000,7 @@ dependencies = [
  "bevy",
  "bevy_gaussian_splatting",
  "clap",
+ "png",
  "serde_json",
  "tdash-core",
  "tdash-ingest",

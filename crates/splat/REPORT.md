@@ -71,3 +71,55 @@ fixed flank strip fixed it (back 22 %, the rest 1-8 %).
   camera above, the ground near the car is blotchy.
 - `tdash-viewer --shot <png> [--shot-view n]` saves one frame and quits,
   for checks when the screen is locked.
+
+# Road atlas from all six cameras
+
+`tdash ground <drive>` lays every camera's view of the road onto one
+photographic atlas: 5 cm cells in 25.6 m tiles (`stages/ground/tiles/`,
+RGBA PNG, alpha is how well a cell was seen) and `ground.json`. The viewer
+streams the tiles within 220 m of the car (`apps/viewer/src/atlas.rs`),
+with alpha-weighted mipmaps and 16x anisotropic filtering, unlit (the
+photograph already holds the light). `G` cycles the atlas, the live front
+camera and the plain painted road.
+
+## How
+
+- Frames at 5 Hz, the detection rate, so every frame has its own boxes:
+  road users are masked (boxes grown 12 %, 2 % more downward); our own car
+  by its footprint, dark pixels that never change over the drive's key
+  frames (back 22 %, repeaters 6 % with the flank strip), and the front
+  image below 91 % of its height (the bonnet).
+- Each cell gets a weighted mean of every view: (pixels per metre / 20,
+  capped at 1) cubed, times a fade at the image border, a fade over the last
+  5 m of each camera's reach (front 3-32 m ahead, 18 m to each side; the
+  others 16 m around the lens), and a trust per camera (front 1, sides
+  0.25, back 0.15).
+- The front image's lowest rows above the bonnet fade in over 12 % of the
+  height: they catch the dashboard's reflection, which tinted every fifth
+  metre cyan.
+- Other cameras are matched to the front per channel by a gain from the
+  cells both saw (smoothed per frame, 0.3 a step): x0.84-0.97 red,
+  x0.96-1.15 green, about x1.0-1.1 blue.
+
+## Results (2026-12-09, day drive `cfahlgren1`, 5 min, 5.7 km)
+
+| Check | Result |
+|---|---|
+| Whole drive | 8965 frames, 675 M cell samples, 58 s (2.6 cores, dev build), 580 tiles, 111 MB |
+| 30 s window | 900 frames in 6-7 s |
+| Viewer | tiles stream in within a second of the start; arrows, the turn lane, the median and the far carriageway show at 4:50 |
+
+Tried and dropped:
+
+- Weight by pixels per metre to the fourth with no cap, no trust per
+  camera: bands every 5.6 m (one front frame at 28 m/s) where the front's
+  near rows (cyan, dashboard reflection) met the next frame's far rows,
+  and the side cameras' view of our own shadow right beside the car won.
+- Gain and offset per channel by least squares: the slope shrank to the
+  clamp (0.56) with the offset at its limit, as both sides are noisy.
+  Matching means and spreads instead swung from x0.67 to x1.5 frame to
+  frame: the overlaps mix grass and road a little out of register.
+
+Limits: a flat road (kerbs, verges and anything standing smear outward);
+the ground beside a car driving alongside us is never seen; poses come from
+speed and heading only on this drive (no GPS).

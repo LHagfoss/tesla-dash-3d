@@ -13,6 +13,7 @@
 //! tuned by eye (keys `[` `]` pitch, `;` `'` height, `G` toggles the layer).
 
 use crate::Replay;
+use crate::atlas::RoadAtlas;
 use crate::scene::{EgoCar, ShowPaint, world, yaw_of};
 use crate::video::{Frame, VideoFeed, VideoFile};
 use bevy::asset::RenderAssetUsages;
@@ -466,9 +467,11 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     car: Single<Entity, With<EgoCar>>,
+    atlas: Res<RoadAtlas>,
 ) {
     let files = replay.video_files(Cam::Front);
-    let on = files.iter().any(|f| f.path.is_file());
+    // The all-camera atlas, when there is one, shows the road instead.
+    let on = !atlas.on && files.iter().any(|f| f.path.is_file());
     let src_size = files
         .iter()
         .find(|f| f.path.is_file())
@@ -495,7 +498,7 @@ fn setup(
         .id();
     commands.entity(*car).add_child(live);
     let tile_mesh = meshes.add(Plane3d::default().mesh().size(TILE_M, TILE_M));
-    commands.insert_resource(ShowPaint(!on));
+    commands.insert_resource(ShowPaint(!on && !atlas.on));
     commands.insert_resource(GroundCam {
         feed: VideoFeed::spawn(crate::video::DECODE_WIDTH),
         files,
@@ -538,14 +541,28 @@ fn keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut g: ResMut<GroundCam>,
     mut paint: ResMut<ShowPaint>,
+    mut atlas: ResMut<RoadAtlas>,
     mut commands: Commands,
 ) {
-    if keys.just_pressed(KeyCode::KeyG) && g.files.iter().any(|f| f.path.is_file()) {
-        g.on = !g.on;
-        paint.0 = !g.on;
-        info!("camera ground on: {}", g.on);
-        for (_, (e, _)) in g.tiles.drain() {
-            commands.entity(e).despawn();
+    if keys.just_pressed(KeyCode::KeyG) {
+        let video = g.files.iter().any(|f| f.path.is_file());
+        // Atlas, then the live front camera, then the painted road.
+        if atlas.on {
+            atlas.on = false;
+            g.on = video;
+        } else if g.on {
+            g.on = false;
+        } else if atlas.present {
+            atlas.on = true;
+        } else {
+            g.on = video;
+        }
+        paint.0 = !g.on && !atlas.on;
+        info!("road: atlas {}, camera ground {}", atlas.on, g.on);
+        if !g.on {
+            for (_, (e, _)) in g.tiles.drain() {
+                commands.entity(e).despawn();
+            }
         }
     }
     let Some(mut c) = g.calib else { return };

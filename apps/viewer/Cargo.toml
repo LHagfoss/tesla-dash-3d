@@ -11,6 +11,7 @@ tdash-ingest.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+png = "0.18"
 bevy = { workspace = true, features = ["3d", "ui"] }
 # Splats of the surroundings (M5); only what the viewer needs: PLY input,
 # GPU and CPU sorting, no viewer UI or web assets.

@@ -579,7 +579,7 @@ const KEYS: [(&str, &str); 13] = [
     ("R", "Reset the view"),
     ("V", "Chase, top or free view"),
     ("C", "Next camera (or click the video)"),
-    ("G", "Video on the road"),
+    ("G", "Road: photo, video, paint"),
     ("L", "Lanes and car ahead (model)"),
     ("O", "Cars and people around (model)"),
     ("H", "Hide this"),
