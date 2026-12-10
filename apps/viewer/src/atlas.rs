@@ -32,6 +32,11 @@ const IN_FLIGHT: usize = 6;
 /// Height above the road surface, metres; the coarse ground under it.
 const LIFT_M: f32 = 0.015;
 const WIDE_LIFT_M: f32 = 0.004;
+/// The ground is drawn before the splats, which leave no depth behind: a
+/// tile drawn after them paints over every bush with ground behind it.
+/// Larger than any distance in the scene; as a depth it is millimetres.
+const FIRST: f32 = -5000.0;
+const WIDE_FIRST: f32 = -8000.0;
 
 /// A tile: east, north, and whether it is of the coarse ground.
 type Key = (i32, i32, bool);
@@ -249,6 +254,7 @@ fn stream(
             base_color_texture: Some(image),
             unlit: true,
             alpha_mode: AlphaMode::Blend,
+            depth_bias: if key.2 { WIDE_FIRST } else { FIRST },
             ..default()
         });
         let c = centre(key, tile_m);
