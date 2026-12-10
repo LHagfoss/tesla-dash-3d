@@ -34,6 +34,8 @@ use tdash_perceive::rig::Fitted;
 pub const STAGE_DIR: &str = "stages/relief";
 pub const RELIEF_FILE: &str = "relief.json";
 const VOTES_FILE: &str = "votes.json";
+/// Per cell (east, north): how many frames saw it, and its votes per height.
+type Votes = Vec<(i32, i32, u16, Vec<u32>)>;
 
 pub const CELL_M: f64 = 0.5;
 /// One frame in this many of the detector's 5 a second.
@@ -63,11 +65,17 @@ const BINS: usize = 24;
 const STANDS_M: f64 = 0.4;
 /// A cell counts once this many frames saw it, and stands up when this
 /// share of what they saw does.
-const MIN_FRAMES: u16 = 3;
+/// (At 24 m/s a place beside the road is in one or two.)
+const MIN_FRAMES: u16 = 1;
 const MIN_SHARE: f32 = 0.4;
 
 /// A cell and those around it: this many must stand, or none does.
 const LONE: usize = 3;
+/// Low things (up to this high, metres) filling more than this share of
+/// what lies within this many cells are no things but ground that rises.
+const RISE_M: f64 = 1.5;
+const RISE_SHARE: f32 = 0.35;
+const RISE_CELLS: usize = 6;
 /// Nothing stands this near to our own path, metres.
 const OURS_M: f64 = 2.0;
 
@@ -138,6 +146,7 @@ impl Heights {
         for i in lone {
             out.up[i] = 0;
         }
+        out.level();
         let reach = (OURS_M / CELL_M) as i32;
         for p in &track.poses {
             let (i, j) = cell_of(p.east, p.north);
@@ -150,6 +159,37 @@ impl Heights {
             }
         }
         out
+    }
+
+    /// Takes rising ground for ground.
+    fn level(&mut self) {
+        let low = |h: u8| h > 0 && f64::from(h) / 10.0 <= RISE_M;
+        // How many low things there are to the south-west of each cell.
+        let w = self.cols + 1;
+        let mut sum = vec![0u32; w * (self.rows + 1)];
+        for y in 0..self.rows {
+            for x in 0..self.cols {
+                let here = u32::from(low(self.up[y * self.cols + x]));
+                sum[(y + 1) * w + x + 1] =
+                    here + sum[y * w + x + 1] + sum[(y + 1) * w + x] - sum[y * w + x];
+            }
+        }
+        let r = RISE_CELLS;
+        let full = ((2 * r + 1) * (2 * r + 1)) as f32;
+        for y in 0..self.rows {
+            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(self.rows));
+            for x in 0..self.cols {
+                let h = &mut self.up[y * self.cols + x];
+                if !low(*h) {
+                    continue;
+                }
+                let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(self.cols));
+                let n = sum[y1 * w + x1] + sum[y0 * w + x0] - sum[y0 * w + x1] - sum[y1 * w + x0];
+                if n as f32 > RISE_SHARE * full {
+                    *h = 0;
+                }
+            }
+        }
     }
 
     fn cell(&self, i: i32, j: i32) -> Option<u8> {
@@ -171,13 +211,12 @@ impl Heights {
         self.cell(i, j).map(|h| f64::from(h) / 10.0)
     }
 
-    /// Notes that something this high stands here.
-    pub fn raise(&mut self, e: f64, n: f64, up: f64) {
+    /// Notes how high what stands here is.
+    pub fn set(&mut self, e: f64, n: f64, up: f64) {
         let (i, j) = cell_of(e, n);
         let (x, y) = (i - self.east, j - self.north);
         if x >= 0 && y >= 0 && (x as usize) < self.cols && (y as usize) < self.rows {
-            let h = &mut self.up[y as usize * self.cols + x as usize];
-            *h = (*h % UNSEEN).max((up * 10.0) as u8);
+            self.up[y as usize * self.cols + x as usize] = (up * 10.0) as u8;
         }
     }
 
@@ -393,7 +432,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     let out = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&out)?;
     // What was seen of every cell, for choosing the limits above anew.
-    let votes: Vec<(i32, i32, u16, Vec<u32>)> = grid
+    let votes: Votes = grid
         .iter()
         .map(|(&(i, j), c)| {
             let votes = c.votes.iter().map(|v| (v * 10.0).round() as u32);
@@ -401,6 +440,48 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
         })
         .collect();
     save::write(&out.join(VOTES_FILE), serde_json::to_vec(&votes)?)?;
+    eprintln!(
+        "relief: {scaled} of {frames} frames, {:.0} s",
+        started.elapsed().as_secs_f64()
+    );
+    let relief = count(&out, &grid)?;
+    if let Some(path) = std::env::var_os("TDASH_RELIEF_MAP") {
+        map(&relief, track, opts.from, end, Path::new(&path))?;
+    }
+    Ok(())
+}
+
+/// Counts the votes of the last run again, by the limits as they are now.
+pub fn again(drive_dir: &Path, track: &Track) -> Result<()> {
+    let out = drive_dir.join(STAGE_DIR);
+    let votes: Votes = serde_json::from_slice(&fs::read(out.join(VOTES_FILE))?)?;
+    let grid = votes
+        .into_iter()
+        .map(|(i, j, frames, v)| {
+            let mut votes = [0.0; BINS];
+            for (a, b) in votes.iter_mut().zip(v) {
+                *a = b as f32 / 10.0;
+            }
+            let last = 0;
+            (
+                (i, j),
+                Cell {
+                    votes,
+                    frames,
+                    last,
+                },
+            )
+        })
+        .collect();
+    let relief = count(&out, &grid)?;
+    if let Some(path) = std::env::var_os("TDASH_RELIEF_MAP") {
+        map(&relief, track, 0.0, f64::INFINITY, Path::new(&path))?;
+    }
+    Ok(())
+}
+
+/// What the votes say, written down.
+fn count(out: &Path, grid: &HashMap<(i32, i32), Cell>) -> Result<Relief> {
     let mut cells: Vec<[i32; 3]> = grid
         .iter()
         .filter_map(|(&(i, j), c)| Some([i, j, (c.height()? * 10.0).round() as i32]))
@@ -408,19 +489,15 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     cells.sort_unstable();
     let stand = cells.iter().filter(|c| c[2] > 0).count();
     eprintln!(
-        "relief: {scaled} of {frames} frames, {} cells, {stand} with something standing, {:.0} s",
-        cells.len(),
-        started.elapsed().as_secs_f64()
+        "relief: {} cells, {stand} with something standing",
+        cells.len()
     );
     let relief = Relief {
         cell_m: CELL_M,
         cells,
     };
     save::write(&out.join(RELIEF_FILE), serde_json::to_vec(&relief)?)?;
-    if let Some(path) = std::env::var_os("TDASH_RELIEF_MAP") {
-        map(&relief, track, opts.from, end, Path::new(&path))?;
-    }
-    Ok(())
+    Ok(relief)
 }
 
 /// One frame and what the model made of it.
@@ -687,6 +764,30 @@ mod tests {
     }
 
     #[test]
+    fn rising_ground_is_ground() {
+        let mut cells: Vec<[i32; 3]> = Vec::new();
+        for i in 0..80 {
+            for j in 0..40 {
+                // A bank 8 m wide, and a wall two cells thick.
+                let up = match i {
+                    20..36 => 8,
+                    60..62 => 10,
+                    _ => 0,
+                };
+                cells.push([i, j, up]);
+            }
+        }
+        let relief = Relief { cell_m: 0.5, cells };
+        let track = Track {
+            poses: Vec::new(),
+            gps: false,
+        };
+        let h = Heights::new(&relief, &track);
+        assert_eq!(h.at(14.1, 10.1), 0.0);
+        assert_eq!(h.at(30.1, 10.1), 1.0);
+    }
+
+    #[test]
     fn a_wall_stands_and_grass_does_not() {
         let mut c = Cell {
             votes: [0.0; BINS],
@@ -698,7 +799,7 @@ mod tests {
         c.votes[4] = 10.0;
         c.votes[5] = 10.0;
         assert_eq!(c.height(), Some(1.0));
-        c.frames = 1;
+        c.frames = 0;
         assert_eq!(c.height(), None);
     }
 }

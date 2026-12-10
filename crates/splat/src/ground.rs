@@ -94,9 +94,9 @@ const SHARP: Grid = Grid {
 /// colours where the sharp road ends, for the splats to stand on.
 const WIDE: Grid = Grid {
     px: 128,
-    front_far_m: 45.0,
-    front_half_w_m: 24.0,
-    side_far_m: 24.0,
+    front_far_m: 50.0,
+    front_half_w_m: 36.0,
+    side_far_m: 36.0,
     sharp_ppm: 6.0,
     min_ppm: 0.4,
     fade_m: 10.0,
@@ -116,6 +116,9 @@ const NEAR_WEIGHT: f32 = 0.3;
 /// much of that it fades, metres.
 const WIDE_GROW_M: f32 = 24.0;
 const WIDE_FADE_M: f32 = 14.0;
+
+/// Ground is hidden by a wall from this far behind its line on, metres.
+const WALL_BACK_M: f64 = 0.35;
 
 /// Sharper views win this steeply (power of the pixels per metre, which
 /// counts only up to `Grid::sharp_ppm`: more pixels than cells add nothing, and
@@ -156,6 +159,8 @@ const GAIN_RATE: f32 = 0.3;
 const GAIN_MAX: f32 = 1.5;
 /// Alpha reaches 1 at this total weight.
 const FULL_WEIGHT: f32 = 0.03;
+/// Over this many cells what was seen fades out at its edge.
+const SOFT_CELLS: f32 = 14.0;
 /// Colour weaker than this (strongest less weakest channel) is tint.
 const TINT_MAX: f32 = 18.0;
 /// Tiles this far from the car, and not touched for a while, are written.
@@ -276,8 +281,19 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
     let mut canvases = Vec::new();
     if let (Some(s), Some((_, poses))) = (&mut stands, &found) {
         for w in walls::find(s, track, poses, opts.from, end) {
-            w.spots().for_each(|[e, n, up]| s.raise(e, n, up));
             canvases.push(Canvas::new(w));
+        }
+        // Their line is finer than the cells: what those have around it
+        // gives way to it, set back so that no cell of it lies before it.
+        for c in &canvases {
+            for k in -4..=4 {
+                let spots = c.wall.spots(f64::from(k) * 0.25);
+                spots.for_each(|[e, n, _]| s.set(e, n, 0.0));
+            }
+        }
+        for c in &canvases {
+            let spots = c.wall.spots(WALL_BACK_M);
+            spots.for_each(|[e, n, up]| s.set(e, n, up));
         }
         eprintln!("ground: {} stretches of wall", canvases.len());
     }
@@ -1126,6 +1142,44 @@ fn ground_like(c: [f32; 3]) -> f32 {
     ((luma - SMEAR_LUMA[0]) / (SMEAR_LUMA[1] - SMEAR_LUMA[0])).clamp(0.0, 1.0)
 }
 
+/// How many cells each is from the nearest that was not seen.
+fn from_hole(have: &[bool], n: usize) -> Vec<f32> {
+    let mut d: Vec<f32> = have.iter().map(|&h| if h { 1e9 } else { 0.0 }).collect();
+    let mut pass = |i: usize, near: [(bool, isize, f32); 4]| {
+        for (ok, off, far) in near {
+            if ok {
+                d[i] = d[i].min(d[i.wrapping_add_signed(off)] + far);
+            }
+        }
+    };
+    let (s, diag) = (n as isize, std::f32::consts::SQRT_2);
+    for i in 0..n * n {
+        let (x, y) = (i % n, i / n);
+        pass(
+            i,
+            [
+                (x > 0, -1, 1.0),
+                (y > 0, -s, 1.0),
+                (x > 0 && y > 0, -s - 1, diag),
+                (x + 1 < n && y > 0, -s + 1, diag),
+            ],
+        );
+    }
+    for i in (0..n * n).rev() {
+        let (x, y) = (i % n, i / n);
+        pass(
+            i,
+            [
+                (x + 1 < n, 1, 1.0),
+                (y + 1 < n, s, 1.0),
+                (x + 1 < n && y + 1 < n, s + 1, diag),
+                (x > 0 && y + 1 < n, s - 1, diag),
+            ],
+        );
+    }
+    d
+}
+
 fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
     let n = TILE_PX;
     let mut out = vec![0u8; n * n * 4];
@@ -1143,6 +1197,11 @@ fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
         }
         out[i * 4 + 3] = ((a[3] / FULL_WEIGHT).min(1.0) * ground * 255.0).round() as u8;
         have[i] = true;
+    }
+    let edge = from_hole(&have, n);
+    for (p, d) in out.as_chunks_mut::<4>().0.iter_mut().zip(edge) {
+        let a = (d / SOFT_CELLS).min(1.0);
+        p[3] = (f32::from(p[3]) * a * a * (3.0 - 2.0 * a)) as u8;
     }
     for _ in 0..4 {
         let prev = have.clone();
@@ -1235,8 +1294,24 @@ mod tests {
         let mut acc = vec![[0.0f32; 4]; TILE_PX * TILE_PX];
         acc[0] = [100.0, 50.0, 25.0, 1.0];
         let rgba = to_rgba(&acc);
-        assert_eq!(&rgba[0..4], &[100, 50, 25, 255]);
+        assert_eq!(&rgba[0..3], &[100, 50, 25]);
         assert_eq!(&rgba[4..8], &[100, 50, 25, 0]);
+    }
+
+    #[test]
+    fn what_was_seen_fades_out_at_its_edge() {
+        // The left half of the tile was seen.
+        let seen = |i: usize| i % TILE_PX < TILE_PX / 2;
+        let acc: Vec<[f32; 4]> = (0..TILE_PX * TILE_PX)
+            .map(|i| [100.0, 50.0, 25.0, if seen(i) { 1.0 } else { 0.0 }])
+            .collect();
+        let rgba = to_rgba(&acc);
+        let alpha = |x: usize| rgba[(TILE_PX * 9 + x) * 4 + 3];
+        assert_eq!(alpha(0), 255);
+        assert_eq!(alpha(TILE_PX / 2), 0);
+        let edge: Vec<u8> = (TILE_PX / 2 - 14..TILE_PX / 2).map(alpha).collect();
+        assert!(edge.is_sorted_by(|a, b| a >= b), "{edge:?}");
+        assert!(edge[13] < 20, "{edge:?}");
     }
 
     #[test]

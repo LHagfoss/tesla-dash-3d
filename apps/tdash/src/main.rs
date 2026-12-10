@@ -203,6 +203,9 @@ enum Command {
         /// How many seconds to process (default: to the end)
         #[arg(long)]
         secs: Option<f64>,
+        /// Only count what the last run saw again, by other limits
+        #[arg(long)]
+        again: bool,
     },
     /// Lay every camera's view of the road onto one photographic ground
     /// atlas (5 cm tiles), into `stages/ground/`
@@ -452,10 +455,14 @@ fn main() -> Result<()> {
             model,
             from,
             secs,
+            again,
         } => {
             let d = ingest::read_drive(&drive)?;
             let samples = ingest::read_telemetry(&drive)?;
             let track = tdash_core::track::Track::from_samples(&samples);
+            if again {
+                return tdash_splat::relief::again(&drive, &track);
+            }
             let opts = tdash_splat::relief::Options { model, from, secs };
             tdash_splat::relief::run(&drive, &d, &track, &opts)
         }

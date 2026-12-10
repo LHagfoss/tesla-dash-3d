@@ -35,11 +35,13 @@ const BARE: f32 = 2.0;
 const NONE: f32 = 0.7;
 const TURN: f32 = 8.0;
 const ASIDE: f32 = 0.35;
-/// A wall is at least this long, and seen along this share of it.
+/// A wall is at least this long, with a clean face along this share of it
+/// (bushes: two thirds), and no higher than this for the most of it.
 const LONG_M: usize = 24;
-const SEEN: f64 = 0.65;
+const SEEN: f64 = 0.78;
+const WALL_M: f64 = 1.2;
 /// Its line and height are evened out over this far to either side, metres.
-const EVEN: usize = 4;
+const EVEN: usize = 6;
 
 /// A picture's size: columns along the wall (10 cm each), rows up it. Saved
 /// with every row several times over, to be square.
@@ -51,6 +53,8 @@ const POST: usize = 16;
 /// Laid on from this near to this far, metres.
 const NEAR_M: f64 = 1.5;
 const FAR_M: f64 = 28.0;
+/// A wall's top is where its brightness changes by this much, 0-255.
+const EDGE: f32 = 6.0;
 /// Pixels per metre for full weight.
 const SHARP_PPM: f64 = 50.0;
 
@@ -204,12 +208,12 @@ fn follow(heights: &Heights, run: &[Metre], left: bool, out: &mut Vec<Wall>) {
         }
         let part: Vec<usize> = line[s..s + len].iter().flatten().copied().collect();
         let here = &run[s..s + len];
-        let ok = part
+        let faces = part
             .iter()
             .zip(&cost[s..s + len])
-            .filter(|(k, c)| c[**k] < MISS)
+            .filter(|(k, c)| c[**k] == 0.0)
             .count();
-        if len >= LONG_M && ok as f64 >= SEEN * len as f64 {
+        if len >= LONG_M && faces as f64 >= SEEN * len as f64 {
             let tall: Vec<f64> = here
                 .iter()
                 .zip(&part)
@@ -221,11 +225,17 @@ fn follow(heights: &Heights, run: &[Metre], left: bool, out: &mut Vec<Wall>) {
                         .fold(f64::NAN, f64::max)
                 })
                 .collect();
+            let mut all: Vec<f64> = tall.iter().copied().filter(|h| h.is_finite()).collect();
+            all.sort_by(f64::total_cmp);
+            if all.get(all.len() / 2).is_none_or(|&h| h > WALL_M) {
+                s += len;
+                continue;
+            }
             let spots: Vec<[f64; 3]> = (0..len)
                 .map(|i| {
                     let near = i.saturating_sub(EVEN)..(i + EVEN + 1).min(len);
                     let d = near.clone().map(|j| side(part[j])).sum::<f64>() / near.len() as f64;
-                    let wide = i.saturating_sub(3 * EVEN)..(i + 3 * EVEN + 1).min(len);
+                    let wide = i.saturating_sub(2 * EVEN)..(i + 2 * EVEN + 1).min(len);
                     let mut hs: Vec<f64> = tall[wide]
                         .iter()
                         .copied()
@@ -293,9 +303,14 @@ impl Wall {
         ((self.posts.len() - 1) * POST).min(COLS)
     }
 
-    /// Every so often along it: where, and how high.
-    pub(crate) fn spots(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
-        (0..self.cols()).step_by(2).map(|c| self.at(c as f64).0)
+    /// Every so often along it, this far behind it (before it, if less than
+    /// zero): where, and how high it is.
+    pub(crate) fn spots(&self, back: f64) -> impl Iterator<Item = [f64; 3]> + '_ {
+        let back = if self.left { back } else { -back };
+        (0..self.cols()).step_by(2).map(move |c| {
+            let (p, run) = self.at(c as f64);
+            [p[0] - run[1] * back, p[1] + run[0] * back, p[2]]
+        })
     }
 }
 
@@ -352,10 +367,40 @@ impl Canvas {
         }
     }
 
-    /// Its picture, if it was seen at all.
-    fn picture(&self) -> Option<Vec<u8>> {
+    /// Which share of its height, from the top, shows what is behind it:
+    /// above the sharpest edge all along the wall.
+    fn over(&self) -> Option<f64> {
         let cols = self.wall.cols();
-        // A row of the nearest column seen stands in for one that was not.
+        let row = |r: usize, c: usize| {
+            let cell = self.acc[r * COLS + c];
+            (cell[3] > 0.0).then(|| (cell[0] + cell[1] + cell[2]) / (3.0 * cell[3]))
+        };
+        let step = |r: usize| {
+            let (mut sum, mut n) = (0.0f32, 0);
+            for c in 0..cols {
+                if let (Some(a), Some(b)) = (row(r - 2, c), row(r + 1, c)) {
+                    sum += a - b;
+                    n += 1;
+                }
+            }
+            if n * 2 > cols {
+                (sum / n as f32).abs()
+            } else {
+                0.0
+            }
+        };
+        (2..ROWS * 9 / 20)
+            .map(|r| (r, step(r)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|s| s.1 > EDGE)
+            .map(|(r, _)| (r as f64 + 1.0) / ROWS as f64)
+    }
+
+    /// Its picture without those shares of its height at either end, if it
+    /// was seen at all.
+    fn picture(&self, over: [f64; 2]) -> Option<Vec<u8>> {
+        let cols = self.wall.cols();
+        // The nearest column seen stands in for one that was not.
         let seen: Vec<usize> = (0..cols)
             .filter(|c| {
                 (0..ROWS)
@@ -371,11 +416,13 @@ impl Canvas {
         for c in 0..COLS {
             let from = *seen.iter().min_by_key(|s| s.abs_diff(c))?;
             let column: Vec<[f32; 4]> = (0..ROWS).map(|r| self.acc[r * COLS + from]).collect();
+            let a = (c as f64 / cols as f64).min(1.0);
+            let top = over[0] + (over[1] - over[0]) * a;
             for y in 0..COLS {
-                let r = y * ROWS / COLS;
+                let r = (top + (1.0 - top) * y as f64 / COLS as f64) * ROWS as f64;
                 let cell = (0..ROWS)
                     .filter(|&q| column[q][3] > 0.0)
-                    .min_by_key(|q| q.abs_diff(r))
+                    .min_by_key(|q| q.abs_diff(r as usize))
                     .map(|q| column[q])?;
                 for k in 0..3 {
                     out[(y * COLS + c) * 4 + k] = (cell[k] / cell[3]).round() as u8;
@@ -389,13 +436,43 @@ impl Canvas {
 /// Writes the pictures, `<n>.png`, and returns the walls they are of.
 pub(crate) fn write(all: &[Canvas], dir: &Path) -> Result<Vec<Wall>> {
     fs::create_dir_all(dir)?;
+    // How much of each to cut off the top: what most of those around it
+    // say.
+    let next_to = |i: usize, j: usize| {
+        let (a, b) = (i.min(j), i.max(j));
+        (a..b).all(|k| all[k].wall.posts.last() == all[k + 1].wall.posts.first())
+    };
+    let edges: Vec<Option<f64>> = all.iter().map(Canvas::over).collect();
+    let over: Vec<f64> = (0..all.len())
+        .map(|i| {
+            let mut near: Vec<f64> = (i.saturating_sub(4)..(i + 5).min(all.len()))
+                .filter(|&j| next_to(i, j))
+                .filter_map(|j| edges[j])
+                .collect();
+            near.sort_by(f64::total_cmp);
+            near.get(near.len() / 2).copied().unwrap_or(0.0)
+        })
+        .collect();
     let mut out = Vec::new();
-    for c in all {
-        let Some(rgba) = c.picture() else { continue };
+    for (i, c) in all.iter().enumerate() {
+        let end = |j: Option<usize>| match j.filter(|&j| j < all.len() && next_to(i, j)) {
+            Some(j) => (over[i] + over[j]) / 2.0,
+            None => over[i],
+        };
+        let ends = [end(i.checked_sub(1)), end(Some(i + 1))];
+        let Some(rgba) = c.picture(ends) else {
+            continue;
+        };
         let side = COLS as u32;
         let path = dir.join(format!("{}.png", out.len()));
         write_png(&path, side, side, png::ColorType::Rgba, &rgba)?;
-        out.push(c.wall.clone());
+        let mut wall = c.wall.clone();
+        let last = wall.posts.len() as f64 - 1.0;
+        for (k, p) in wall.posts.iter_mut().enumerate() {
+            let top = ends[0] + (ends[1] - ends[0]) * k as f64 / last;
+            p[2] *= (1.0 - top) as f32;
+        }
+        out.push(wall);
     }
     Ok(out)
 }
