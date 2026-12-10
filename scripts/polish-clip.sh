@@ -7,10 +7,10 @@
 # Out: <drive>/clips/<start>-<secs>.mp4 (frames in the folder of that name).
 # VIEWER and TDASH: the programs, if not the ones in target/. GAP: seconds
 # the viewer gets per frame (0.1 is enough on an L4). KEEP=1 keeps the
-# frames. Re-running skips the steps whose output is there. On the
-# M5 Pro polishing takes 12-22 s a frame and peaks near 17 GB: run it alone
-# (QUIET_DUTY, percent, is the share of the time it works); on a rented L4
-# 0.6 s.
+# frames. STEP=render stops before the polish. Re-running skips the steps
+# whose output is there. On the M5 Pro polishing takes 12-22 s a frame and
+# peaks near 17 GB: run it alone (QUIET_DUTY, percent, is the share of the
+# time it works); on a rented L4 0.6 s.
 set -eu
 drive=$1
 start=$2
@@ -25,6 +25,7 @@ run=$((fps / 2))
 count=$((secs * fps + run))
 step=$(echo "scale=7; 1 / $fps" | bc)
 from=$(echo "scale=4; $start - 0.5" | bc)
+case $from in -*) from=0 run=0 count=$((secs * fps)) ;; esac
 
 [ -x "$viewer" ] || cargo build -p tdash-viewer
 [ -x "$tdash" ] || cargo build --release -p tdash
@@ -41,6 +42,7 @@ for layer in street cars all; do
 	has $layer || { echo "polish-clip: rendering $layer failed"; exit 1; }
 done
 echo "polish-clip: $clip rendered $(date +%T)"
+[ "${STEP:-}" = render ] && exit 0
 has polished || QUIET_DUTY=${QUIET_DUTY:-65} $polish enhance "$clip"/street/f-*.png \
 	--out "$clip/polished" --carry "$carry" >"$clip/polish.log" 2>&1
 grep flicker "$clip/polish.log"
