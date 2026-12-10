@@ -23,11 +23,17 @@ mod surround;
 mod video;
 
 use anyhow::{Result, anyhow, bail};
+use bevy::app::ScheduleRunnerPlugin;
+use bevy::camera::RenderTarget;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::window::PrimaryWindow;
+use bevy::winit::WinitPlugin;
 use clap::Parser;
 use std::path::PathBuf;
+use std::time::Duration;
 use tdash_core::track::Track;
 use tdash_core::{Camera as Cam, Drive, Sample};
 
@@ -62,6 +68,36 @@ struct Args {
     shots: u32,
     #[arg(long, default_value_t = 0.1)]
     shot_step: f64,
+    /// With --shot: real seconds between frames, for the scene to settle
+    #[arg(long, default_value_t = 1.0)]
+    shot_gap: f32,
+    /// With --shot: draw without a window (a machine with no display)
+    #[arg(long, requires = "shot")]
+    offscreen: bool,
+}
+
+/// Where `--offscreen` draws.
+#[derive(Resource)]
+struct Offscreen(Handle<Image>);
+
+/// Points the main camera at an image as big as the window would be.
+fn draw_offscreen(
+    mut commands: Commands,
+    window: Single<&Window, With<PrimaryWindow>>,
+    cam: Single<Entity, (With<Camera3d>, With<IsDefaultUiCamera>)>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let size = window.physical_size();
+    let image = images.add(Image::new_target_texture(
+        size.x,
+        size.y,
+        TextureFormat::Rgba8UnormSrgb,
+        None,
+    ));
+    commands
+        .entity(*cam)
+        .insert(RenderTarget::Image(image.clone().into()));
+    commands.insert_resource(Offscreen(image));
 }
 
 /// Frames to save without a screen: the first after `wait` seconds, then
@@ -106,6 +142,7 @@ fn shoot(
     mut ui: Query<&mut Visibility, (With<Node>, Without<ChildOf>)>,
     mut exit: MessageWriter<AppExit>,
     splats: Option<Res<splats::SplatsBusy>>,
+    offscreen: Option<Res<Offscreen>>,
 ) {
     if shot.clean {
         for mut v in &mut ui {
@@ -129,14 +166,17 @@ fn shoot(
         // Move the replay on a moment after the last capture, leaving the
         // rest of the gap for the scene to settle.
         let want = shot.base + shot.step * f64::from(k);
-        if k > 0 && t > due - shot.gap + 0.3 && replay.t != want {
+        if k > 0 && t > due - shot.gap * 0.7 && replay.t != want {
             replay.t = want;
             replay.jumped = true;
         }
         if t > due {
             let path = shot.path_for(k);
             commands
-                .spawn(Screenshot::primary_window())
+                .spawn(match &offscreen {
+                    Some(o) => Screenshot::image(o.0.clone()),
+                    None => Screenshot::primary_window(),
+                })
                 .observe(save_to_disk(path));
             shot.taken += 1;
         }
@@ -265,7 +305,7 @@ fn main() -> Result<()> {
     objects.drop_props(&real, &replay.track);
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    let plugins = DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title,
             resolution: (1600, 900).into(),
@@ -277,43 +317,51 @@ fn main() -> Result<()> {
             ..default()
         }),
         ..default()
-    }))
-    .add_plugins(FrameTimeDiagnosticsPlugin::default())
-    .insert_resource(replay)
-    .insert_resource(scene::Look {
-        night,
-        overcast: !night && real.any(),
-    })
-    .insert_resource(lanes::ModelLanes::load(&args.drive))
-    .insert_resource(objects)
-    .insert_resource(real)
-    .insert_resource(groundcam::FrontMasks::load(&args.drive))
-    .add_plugins((
-        prefs::PrefsPlugin,
-        scene::ScenePlugin,
-        road::RoadPlugin::new(args.drive.clone()),
-        atlas::AtlasPlugin::new(&args.drive),
-        camera::CameraPlugin,
-        glass::GlassPlugin,
-        groundcam::GroundCamPlugin,
-        lanes::LanesPlugin,
-        objects::ObjectsPlugin,
-        splats::SplatsPlugin::new(&args.drive),
-        plants::PlantsPlugin::new(&args.drive),
-        surround::SurroundPlugin::new(&args.drive),
-        hud::HudPlugin,
-    ))
-    .add_systems(Update, (keys, advance_clock).chain())
-    .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
-    .add_systems(Last, log_frame_time)
-    .add_systems(Update, shoot.run_if(resource_exists::<Shot>));
+    });
+    if args.offscreen {
+        // The window entity stays, for its size, but nothing opens it.
+        app.add_plugins(plugins.disable::<WinitPlugin>())
+            .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO))
+            .add_systems(PostStartup, draw_offscreen);
+    } else {
+        app.add_plugins(plugins);
+    }
+    app.add_plugins(FrameTimeDiagnosticsPlugin::default())
+        .insert_resource(replay)
+        .insert_resource(scene::Look {
+            night,
+            overcast: !night && real.any(),
+        })
+        .insert_resource(lanes::ModelLanes::load(&args.drive))
+        .insert_resource(objects)
+        .insert_resource(real)
+        .insert_resource(groundcam::FrontMasks::load(&args.drive))
+        .add_plugins((
+            prefs::PrefsPlugin,
+            scene::ScenePlugin,
+            road::RoadPlugin::new(args.drive.clone()),
+            atlas::AtlasPlugin::new(&args.drive),
+            camera::CameraPlugin,
+            glass::GlassPlugin,
+            groundcam::GroundCamPlugin,
+            lanes::LanesPlugin,
+            objects::ObjectsPlugin,
+            splats::SplatsPlugin::new(&args.drive),
+            plants::PlantsPlugin::new(&args.drive),
+            surround::SurroundPlugin::new(&args.drive),
+            hud::HudPlugin,
+        ))
+        .add_systems(Update, (keys, advance_clock).chain())
+        .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
+        .add_systems(Last, log_frame_time)
+        .add_systems(Update, shoot.run_if(resource_exists::<Shot>));
     if let Some(path) = args.shot.clone() {
         let base = app.world().resource::<Replay>().t;
         app.insert_resource(Shot {
             path,
             views: args.shot_view,
             wait: 6.0,
-            gap: 1.0,
+            gap: args.shot_gap,
             count: args.shots.max(1),
             taken: 0,
             base,
