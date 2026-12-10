@@ -198,6 +198,7 @@ fn rig(
     mut pinch: MessageReader<PinchGesture>,
     ui: Query<&RelativeCursorPosition>,
     window: Single<&Window, With<PrimaryWindow>>,
+    shot: Option<Res<crate::Shot>>,
     mut rig: ResMut<Rig>,
     cam: Single<
         (&Camera, &GlobalTransform, &mut Transform),
@@ -209,7 +210,8 @@ fn rig(
     let pose = replay.track.at(replay.t);
     let car = world(&pose);
     let heading = pose.heading as f32;
-    let on_ui = ui.iter().any(|r| r.cursor_over());
+    // Nobody steers a saved frame: the mouse may rest on its window.
+    let on_ui = shot.is_some() || ui.iter().any(|r| r.cursor_over());
     let mut input = false;
 
     if keys.just_pressed(KeyCode::KeyV) || std::mem::take(&mut rig.cycle) {
