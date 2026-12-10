@@ -277,9 +277,11 @@ fn load(path: &Path) -> Result<Session> {
         .with_name("tdash")
         .build()
         .context("starting ONNX Runtime")?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut builder = Session::builder(&env)?
         .with_intra_threads(6)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    #[cfg(target_os = "macos")]
     if std::env::var_os("TDASH_COREML").is_some() {
         // GPU and Neural Engine through CoreML, compiled model cached next
         // to the weights (see crates/perceive/REPORT.md for the timing).

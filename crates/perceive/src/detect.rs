@@ -71,6 +71,7 @@ impl Detector {
         let mut builder = Session::builder(&env)?
             .with_intra_threads(6)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        #[cfg(target_os = "macos")]
         if std::env::var_os("TDASH_COREML").is_some() {
             // GPU and Neural Engine through CoreML; compiled models are
             // cached next to the weights. Slower than the CPU for RF-DETR

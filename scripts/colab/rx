@@ -1,0 +1,11 @@
+#!/bin/bash
+# rx [-t secs] <<< shell script: run it on the Colab machine through the VPS.
+t=60; [ "$1" = -t ] && { t=$2; shift 2; }
+f=/tmp/tdash_up/rx-$$.ipy
+body=$(echo '%%bash'; cat; echo; echo 'exit 0')
+for i in 1 2 3; do
+  out=$(ssh -o BatchMode=yes LagosVPS "cat > $f; timeout $((t+20)) ~/.local/bin/colab exec -s tdash --timeout $t -f $f 2>&1; rm -f $f" <<< "$body")
+  grep -q 'Connection was lost' <<< "$out" || break
+  sleep 4
+done
+grep -vE 'new version|colab update|enable_update_check|^[╭│╰]' <<< "$out"

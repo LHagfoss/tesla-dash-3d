@@ -50,11 +50,11 @@ into the street, laid on the road and missing from the view); `calibrate`
 found no motion in windows starting at a clip's end (60, 120, 180, 240 s);
 specks 0.3-0.4 m over our path; repeated frames from red lights.
 
-1. Frozen on 2026-12-10 at 07:56, `tdash objects` at 20 of 300 s. Go on
-   with `sh data/jobs/freeze.sh CONT` (and `caffeinate -is` beside it), or
-   after a restart `sh data/jobs/post2.sh > /tmp/post2.log` and then
-   `sh data/jobs/blast.sh > /tmp/blast.log`: boxes (35 min), poses, road,
-   then all ten windows again, worst first (about 20 min each, full speed).
+1. Since 2026-12-10 09:00 the heavy work runs on a rented Colab GPU (L4,
+   session `tdash`, 2.73 credits an hour; the user allows 40 in all, from
+   189), nothing on the Mac: `scripts/colab/README.md`. First boxes and
+   window 60, look at it, then 120 180 240 30 90 150 210 270 0, the road,
+   then Difix on a short clip there. **Stop the session when done.**
 2. Compare the new tracks in `data/drives/.dev-obj` with the drive's, then
    install them.
 3. Copy `.dev-calib`'s `stages/ground` and `stages/calib/poses.json` to the
