@@ -138,6 +138,8 @@ fn setup(
         })
     };
 
+    // Under a photographed road, ground no camera saw takes its colour.
+    let photo = photo_asphalt(&drive_dir.0);
     commands.spawn((
         Mesh3d(meshes.add(shoulder_mesh)),
         MeshMaterial3d(surface(
@@ -150,16 +152,18 @@ fn setup(
     if median_mesh.count_vertices() > 0 {
         commands.spawn((
             Mesh3d(meshes.add(median_mesh)),
-            MeshMaterial3d(surface(
-                &mut materials,
-                Color::srgb(0.19, 0.20, 0.19),
-                0.98,
-                0.2,
-            )),
+            MeshMaterial3d(match photo {
+                // Nearer the road's colour than the dark: what a camera
+                // missed should not stand out.
+                Some([r, g, b]) => materials.add(StandardMaterial {
+                    base_color: Color::srgb_u8(r, g, b).darker(0.04),
+                    unlit: true,
+                    ..default()
+                }),
+                None => surface(&mut materials, Color::srgb(0.19, 0.20, 0.19), 0.98, 0.2),
+            }),
         ));
     }
-    // Under a photographed road, asphalt no camera saw takes its colour.
-    let photo = photo_asphalt(&drive_dir.0);
     let asphalt = match photo {
         Some([r, g, b]) => materials.add(StandardMaterial {
             base_color: Color::srgb_u8(r, g, b),

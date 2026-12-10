@@ -9,6 +9,7 @@
 
 use crate::Replay;
 use crate::car;
+use crate::models;
 use crate::scene::{world, yaw_of};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -57,8 +58,34 @@ impl Plugin for ObjectsPlugin {
     }
 }
 
+/// The downloaded models (see [`models`]) and how many of each stand by.
+const MODELS: [(&str, usize); 6] = [
+    ("sedan", 28),
+    ("coupe", 12),
+    ("suv", 28),
+    ("pickup", 14),
+    ("van", 12),
+    ("box", 10),
+];
+
+/// Which of [`MODELS`] a vehicle is drawn as, by its class and height.
+fn model_for(t: &ObjectTrack) -> Option<usize> {
+    let h = t.size_or_default().2;
+    Some(match t.class {
+        Class::Car if h < 1.53 || (h < 1.6 && t.id % 2 == 0) => usize::from(t.id % 5 == 0),
+        Class::Car if h < 1.85 => 2,
+        Class::Car if t.id % 2 == 0 => 3,
+        Class::Car => 4,
+        Class::Truck if h < 2.6 => 4,
+        Class::Truck | Class::Bus => 5,
+        _ => return None,
+    })
+}
+
 #[derive(Resource)]
 pub struct Objects {
+    /// Lengths of the downloaded models, when they are there.
+    models: Vec<f32>,
     tracks: Vec<ObjectTrack>,
     pub on: bool,
     /// Track id to the pooled entity showing it.
@@ -78,6 +105,7 @@ impl Objects {
         }
         let on = !tracks.is_empty();
         Objects {
+            models: Vec::new(),
             tracks,
             on,
             shown: HashMap::new(),
@@ -91,6 +119,8 @@ impl Objects {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// One of [`MODELS`].
+    Model(usize),
     Car,
     Big,
     Small,
@@ -146,13 +176,51 @@ const STAND_IN: car::Paint = car::Paint {
 
 fn setup(
     mut commands: Commands,
-    objects: Res<Objects>,
+    mut objects: ResMut<Objects>,
+    mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     if objects.tracks.is_empty() {
         return;
     }
+    let names = MODELS.map(|m| m.0);
+    let found = models::load(&names, &mut meshes, &mut images, &mut materials).unwrap_or_default();
+    for (i, model) in found.iter().enumerate() {
+        for _ in 0..MODELS[i].1 {
+            let paint = materials.add(StandardMaterial {
+                base_color: PLAIN,
+                perceptual_roughness: 0.35,
+                clearcoat: 0.6,
+                clearcoat_perceptual_roughness: 0.08,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            commands
+                .spawn((
+                    Pooled(Kind::Model(i)),
+                    Bodywork(paint.clone()),
+                    Transform::default(),
+                    Visibility::Hidden,
+                ))
+                .with_children(|c| {
+                    model.spawn(c, &paint);
+                    c.spawn((
+                        Transform::from_scale(Vec3::new(
+                            model.width / SALOON_SIZE.1,
+                            1.0,
+                            model.length / SALOON_SIZE.0,
+                        )),
+                        Visibility::Inherited,
+                    ))
+                    .with_children(|c| {
+                        car::spawn_shadow(c, &car::SALOON, &mut meshes, &mut materials);
+                    });
+                });
+        }
+    }
+    objects.models = found.iter().map(|m| m.length).collect();
     for _ in 0..CARS {
         let mut paint = None;
         let mut car = commands.spawn((Pooled(Kind::Car), Transform::default(), Visibility::Hidden));
@@ -541,7 +609,10 @@ fn draw(
                 sample(tr, t).map(|(p, ease)| {
                     (
                         tr.id,
-                        kind_of(tr.class),
+                        match model_for(tr) {
+                            Some(m) if m < objects.models.len() => Kind::Model(m),
+                            _ => kind_of(tr.class),
+                        },
                         tr.class,
                         tr.size_or_default(),
                         p,
@@ -587,7 +658,7 @@ fn draw(
     for (_, _, _, mut vis) in &mut pool {
         *vis = Visibility::Hidden;
     }
-    for (id, _, class, size, pose, ease, elev) in &visible {
+    for (id, kind, class, size, pose, ease, elev) in &visible {
         let Some(&e) = objects.shown.get(id) else {
             continue;
         };
@@ -596,7 +667,11 @@ fn draw(
         };
         tf.translation = world(pose) + Vec3::Y * crate::scene::ON_ROAD_M;
         tf.rotation = yaw_of(pose);
-        tf.scale = stand_in_scale(*class, *size, *ease);
+        tf.scale = match kind {
+            // The same shape all over, only so much bigger or smaller.
+            Kind::Model(m) => Vec3::splat((size.0 / objects.models[*m]).clamp(0.9, 1.15) * ease),
+            _ => stand_in_scale(*class, *size, *ease),
+        };
         *vis = Visibility::Inherited;
         let Ok(parts) = props.get(e) else {
             continue;

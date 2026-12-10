@@ -229,6 +229,65 @@ pub const PEARL: Paint = Paint {
     clearcoat: 1.0,
 };
 
+/// The photographed road takes no shadows: a soft dark patch under the car
+/// keeps it on the ground.
+pub fn spawn_shadow(
+    parent: &mut ChildSpawnerCommands,
+    shape: &Shape,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let under = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        depth_bias: 50.0,
+        ..default()
+    });
+    parent.spawn((
+        Mesh3d(meshes.add(contact_shadow(shape))),
+        MeshMaterial3d(under),
+        Transform::from_xyz(0.0, 0.06, 0.0),
+        NotShadowCaster,
+    ));
+}
+
+/// Lamps in the place of a downloaded model's own, so ours can light up.
+pub fn spawn_tail_lamps(
+    parent: &mut ChildSpawnerCommands,
+    at: Vec3,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> CarLamps {
+    let mut lamp = |c: Color| {
+        materials.add(StandardMaterial {
+            base_color: c,
+            perceptual_roughness: 0.2,
+            ..default()
+        })
+    };
+    let lamps = CarLamps {
+        paint: lamp(PEARL.color),
+        brake: lamp(Color::srgb(0.3, 0.015, 0.02)),
+        blink_left: lamp(Color::srgb(0.3, 0.16, 0.02)),
+        blink_right: lamp(Color::srgb(0.3, 0.16, 0.02)),
+        head: lamp(Color::srgb(0.75, 0.78, 0.8)),
+    };
+    let tail = meshes.add(Cuboid::new(0.3, 0.05, 0.04));
+    let blink = meshes.add(Cuboid::new(0.1, 0.05, 0.04));
+    for (sx, blinker) in [(-1.0, &lamps.blink_left), (1.0, &lamps.blink_right)] {
+        for (mesh, lamp, x) in [(&tail, &lamps.brake, at.x), (&blink, blinker, at.x + 0.2)] {
+            parent.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(lamp.clone()),
+                Transform::from_xyz(sx * x, at.y, at.z),
+                NotShadowCaster,
+            ));
+        }
+    }
+    lamps
+}
+
 /// Spawn a car with `shape` as a child of `parent`; returns its lamps.
 pub fn spawn(
     parent: &mut ChildSpawnerCommands,
@@ -253,21 +312,7 @@ pub fn spawn(
         ..default()
     });
     parent.spawn((Mesh3d(meshes.add(body)), MeshMaterial3d(paint.clone())));
-    // The photographed road takes no shadows: a soft dark patch under the
-    // car keeps it on the ground.
-    let under = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        unlit: true,
-        alpha_mode: AlphaMode::Blend,
-        depth_bias: 50.0,
-        ..default()
-    });
-    parent.spawn((
-        Mesh3d(meshes.add(contact_shadow(shape))),
-        MeshMaterial3d(under),
-        Transform::from_xyz(0.0, 0.06, 0.0),
-        NotShadowCaster,
-    ));
+    spawn_shadow(parent, shape, meshes, materials);
     parent.spawn((Mesh3d(meshes.add(glass)), MeshMaterial3d(glass_mat)));
 
     let tyre = materials.add(StandardMaterial {

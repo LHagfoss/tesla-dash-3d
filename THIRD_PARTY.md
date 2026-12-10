@@ -13,6 +13,7 @@ Kept out of git unless noted; fetched or built locally.
 | `bevy_gaussian_splatting` 9.0.1 | crates.io | MIT OR Apache-2.0 | Draws the splats in the viewer |
 | ONNX Runtime 1.31 | downloaded by the `ort` crate at build time | MIT | Runs the model |
 | Inter (Light, Regular, SemiBold) | `apps/viewer/assets/fonts/` (in git) | SIL Open Font License 1.1 (`OFL.txt` alongside) | Overlay font |
+| Six vehicle models by [DanielZhabotinsky](https://sketchfab.com/DanielZhabotinsky): Generic sedan 2010, '07 Generic Coupe, Generic SUV, High performance truck, Light Commercial Truck '07, Light Box Truck | `data/models/cars/` (not in git), from the Objaverse dataset (`allenai/objaverse`, ids `7fd6e15785fa`, `22abe5284d4c`, `2866efdfa943`, `91c3814711da`, `3be03b6a43aa`, `cbc508a5ad42`), baked with `scripts/bake-car.py` | CC BY 4.0 | Changed: one mesh per car, interior left out, repainted. Credit the artist wherever the result is shown |
 | Public drive `cfahlgren1/tesla-fsd-drive-5min` | `data/samples/public/` (not in git) | CC BY 4.0 | Test footage |
 | Public drive `TayZak/TeslaClip` | `data/samples/public/` (not in git) | none stated | Local testing only, never redistributed |
 

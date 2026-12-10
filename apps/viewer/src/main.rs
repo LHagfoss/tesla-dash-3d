@@ -12,6 +12,7 @@ mod glass;
 mod groundcam;
 mod hud;
 mod lanes;
+mod models;
 mod objects;
 mod plants;
 mod prefs;

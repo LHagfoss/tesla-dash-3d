@@ -266,7 +266,7 @@ fn show(atlas: Res<RoadAtlas>, mut root: Single<&mut Visibility, With<AtlasRoot>
     }
 }
 
-fn tile_image(size: u32, data: Vec<u8>, levels: u32) -> Image {
+pub fn tile_image(size: u32, data: Vec<u8>, levels: u32) -> Image {
     let mut img = Image::new_uninit(
         Extent3d {
             width: size,
@@ -294,7 +294,12 @@ fn decode(path: &Path) -> anyhow::Result<(u32, Vec<u8>, u32)> {
 
 /// The side and the pixels of a square RGBA PNG.
 pub fn read_tile(path: &Path) -> anyhow::Result<(u32, Vec<u8>)> {
-    let mut reader = png::Decoder::new(BufReader::new(File::open(path)?)).read_info()?;
+    read_png(BufReader::new(File::open(path)?))
+}
+
+/// [`read_tile`] from any reader.
+pub fn read_png(r: impl std::io::BufRead + std::io::Seek) -> anyhow::Result<(u32, Vec<u8>)> {
+    let mut reader = png::Decoder::new(r).read_info()?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf)?;
     buf.truncate(info.buffer_size());
@@ -306,7 +311,7 @@ pub fn read_tile(path: &Path) -> anyhow::Result<(u32, Vec<u8>)> {
 }
 
 /// `level0` followed by every smaller level down to 1x1.
-fn with_mips(level0: Vec<u8>, size: u32) -> (u32, Vec<u8>, u32) {
+pub fn with_mips(level0: Vec<u8>, size: u32) -> (u32, Vec<u8>, u32) {
     let mut out = level0;
     let mut start = 0usize;
     let mut s = size as usize;

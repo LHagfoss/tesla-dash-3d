@@ -6,6 +6,7 @@
 use crate::Replay;
 use crate::car::{self, CarLamps, Spin, Steer};
 use crate::glass::{self, GlassMaterial};
+use crate::models;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
@@ -201,13 +202,26 @@ pub fn setup(
     commands
         .spawn((EgoCar, Transform::default(), Visibility::default()))
         .with_children(|c| {
-            lamps = Some(car::spawn(
-                c,
-                &car::SALOON,
-                &car::PEARL,
-                &mut meshes,
-                &mut materials,
-            ));
+            let model = models::load(&["sedan"], &mut meshes, &mut images, &mut materials);
+            lamps = Some(match model.as_ref().and_then(|m| m.first()) {
+                Some(m) => {
+                    let paint = materials.add(StandardMaterial {
+                        base_color: car::PEARL.color,
+                        metallic: 0.1,
+                        perceptual_roughness: 0.32,
+                        clearcoat: 1.0,
+                        clearcoat_perceptual_roughness: 0.08,
+                        double_sided: true,
+                        cull_mode: None,
+                        ..default()
+                    });
+                    m.spawn(c, &paint);
+                    car::spawn_shadow(c, &car::SALOON, &mut meshes, &mut materials);
+                    let at = Vec3::new(0.55, 0.95, m.length / 2.0 - 0.06);
+                    car::spawn_tail_lamps(c, at, &mut meshes, &mut materials)
+                }
+                None => car::spawn(c, &car::SALOON, &car::PEARL, &mut meshes, &mut materials),
+            });
             if night {
                 for sx in [-0.6, 0.6] {
                     c.spawn((
