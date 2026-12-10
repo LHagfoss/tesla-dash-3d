@@ -207,7 +207,7 @@ pub(crate) struct Cam {
     /// was turned for the frame at hand.
     exact: Option<Calibrated>,
     pub(crate) view: Option<([f64; 3], [[f64; 3]; 3])>,
-    /// The ground hidden from it in that frame.
+    /// How well it sees the ground in that frame.
     shadow: Option<Shadow>,
     /// Gain per channel that takes this camera's own tint out, once enough
     /// grey sky was seen.
@@ -283,17 +283,18 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         for w in walls::find(s, track, poses, opts.from, end) {
             canvases.push(Canvas::new(w));
         }
+        s.level();
         // Their line is finer than the cells: what those have around it
         // gives way to it, set back so that no cell of it lies before it.
         for c in &canvases {
             for k in -4..=4 {
                 let spots = c.wall.spots(f64::from(k) * 0.25);
-                spots.for_each(|[e, n, _]| s.set(e, n, 0.0));
+                spots.for_each(|[e, n, _]| s.set(e, n, None));
             }
         }
         for c in &canvases {
             let spots = c.wall.spots(WALL_BACK_M);
-            spots.for_each(|[e, n, up]| s.set(e, n, up));
+            spots.for_each(|[e, n, up]| s.set(e, n, Some(up)));
         }
         eprintln!("ground: {} stretches of wall", canvases.len());
     }
@@ -875,7 +876,8 @@ fn observe(
             if dist > far {
                 continue;
             }
-            if cam.shadow.as_ref().is_some_and(|s| s.hides(e, n)) {
+            let clear = cam.shadow.as_ref().map_or(1.0, |s| s.clear(e, n));
+            if clear == 0.0 {
                 continue;
             }
             let fade = ((far - dist) / grid.fade_m).min(1.0) as f32;
@@ -905,7 +907,7 @@ fn observe(
             if weight < grid.min_weight {
                 continue;
             }
-            out.push(((r * px + c) as u32, bilinear(rgb, w, u, v), weight));
+            out.push(((r * px + c) as u32, bilinear(rgb, w, u, v), weight * clear));
         }
     }
     out

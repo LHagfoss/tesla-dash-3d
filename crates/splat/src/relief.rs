@@ -100,6 +100,8 @@ pub struct Heights {
     rows: usize,
     /// Decimetres; [`UNSEEN`] where nothing was seen.
     up: Vec<u8>,
+    /// Where a wall stands for certain.
+    wall: Vec<bool>,
 }
 
 const UNSEEN: u8 = 255;
@@ -108,6 +110,9 @@ const UNSEEN: u8 = 255;
 const TURNS: usize = 1440;
 const OUT_M: f64 = 0.25;
 const OUT_STEPS: usize = 240;
+/// How much is made of ground behind what only may stand there: it counts
+/// where no other look at it was any better.
+const MAYBE: f32 = 0.02;
 
 impl Heights {
     /// Lone cells, and any on the road right under our own path, are left
@@ -129,6 +134,7 @@ impl Heights {
             north,
             cols,
             rows,
+            wall: vec![false; up.len()],
             up,
         };
         let lone: Vec<usize> = relief
@@ -146,7 +152,6 @@ impl Heights {
         for i in lone {
             out.up[i] = 0;
         }
-        out.level();
         let reach = (OURS_M / CELL_M) as i32;
         for p in &track.poses {
             let (i, j) = cell_of(p.east, p.north);
@@ -162,7 +167,7 @@ impl Heights {
     }
 
     /// Takes rising ground for ground.
-    fn level(&mut self) {
+    pub fn level(&mut self) {
         let low = |h: u8| h > 0 && f64::from(h) / 10.0 <= RISE_M;
         // How many low things there are to the south-west of each cell.
         let w = self.cols + 1;
@@ -211,38 +216,55 @@ impl Heights {
         self.cell(i, j).map(|h| f64::from(h) / 10.0)
     }
 
-    /// Notes how high what stands here is.
-    pub fn set(&mut self, e: f64, n: f64, up: f64) {
+    /// Takes what stands here away, or stands a wall there.
+    pub fn set(&mut self, e: f64, n: f64, wall: Option<f64>) {
         let (i, j) = cell_of(e, n);
         let (x, y) = (i - self.east, j - self.north);
         if x >= 0 && y >= 0 && (x as usize) < self.cols && (y as usize) < self.rows {
-            self.up[y as usize * self.cols + x as usize] = (up * 10.0) as u8;
+            let k = y as usize * self.cols + x as usize;
+            self.up[k] = (wall.unwrap_or(0.0) * 10.0) as u8;
+            self.wall[k] = wall.is_some();
         }
+    }
+
+    fn is_wall(&self, e: f64, n: f64) -> bool {
+        let (i, j) = cell_of(e, n);
+        self.cell(i, j).is_some()
+            && self.wall[(j - self.north) as usize * self.cols + (i - self.east) as usize]
     }
 
     /// What a camera this high over the road at a spot cannot see.
     pub fn shadow(&self, e: f64, n: f64, over: f64) -> Shadow {
-        let mut hidden = vec![false; TURNS * OUT_STEPS];
-        for (k, row) in hidden.chunks_mut(OUT_STEPS).enumerate() {
+        let mut clear = vec![1.0; TURNS * OUT_STEPS];
+        for (k, row) in clear.chunks_mut(OUT_STEPS).enumerate() {
             let (s, c) = (k as f64 / TURNS as f64 * std::f64::consts::TAU).sin_cos();
-            let mut until = 0.0f64;
-            for (o, h) in row.iter_mut().enumerate() {
+            let (mut until, mut walled) = (0.0f64, 0.0f64);
+            for (o, clear) in row.iter_mut().enumerate() {
                 let r = (o as f64 + 0.5) * OUT_M;
-                let up = self.at(e + r * s, n + r * c);
+                let (here_e, here_n) = (e + r * s, n + r * c);
+                let up = self.at(here_e, here_n);
                 if up > 0.0 {
-                    until = until.max(if up < over - 0.05 {
+                    let to = if up < over - 0.05 {
                         r * over / (over - up)
                     } else {
                         f64::MAX
-                    });
+                    };
+                    until = until.max(to);
+                    if self.is_wall(here_e, here_n) {
+                        walled = walled.max(to);
+                    }
                 }
-                *h = r <= until;
+                if r <= walled {
+                    *clear = 0.0;
+                } else if r <= until {
+                    *clear = MAYBE;
+                }
             }
         }
         Shadow {
             east: e,
             north: n,
-            hidden,
+            clear,
         }
     }
 }
@@ -251,20 +273,25 @@ fn cell_of(e: f64, n: f64) -> (i32, i32) {
     ((e / CELL_M).floor() as i32, (n / CELL_M).floor() as i32)
 }
 
-/// The ground one camera cannot see in one frame.
+/// How well one camera sees the ground around it in one frame.
 pub struct Shadow {
     east: f64,
     north: f64,
-    hidden: Vec<bool>,
+    clear: Vec<f32>,
 }
 
 impl Shadow {
-    pub fn hides(&self, e: f64, n: f64) -> bool {
+    /// One in the clear, nothing behind a wall, little behind what may stand.
+    pub fn clear(&self, e: f64, n: f64) -> f32 {
         let (de, dn) = (e - self.east, n - self.north);
         let o = (de.hypot(dn) / OUT_M) as usize;
         let turn = de.atan2(dn).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
         let k = (turn * TURNS as f64).round() as usize % TURNS;
-        o < OUT_STEPS && self.hidden[k * OUT_STEPS + o]
+        if o < OUT_STEPS {
+            self.clear[k * OUT_STEPS + o]
+        } else {
+            1.0
+        }
     }
 }
 
@@ -756,11 +783,16 @@ mod tests {
             poses: Vec::new(),
             gps: false,
         };
-        let s = Heights::new(&relief, &track).shadow(0.0, 0.0, 1.4);
-        assert!(!s.hides(5.5, 0.0));
-        assert!(s.hides(8.0, 0.0) && s.hides(11.0, 2.0));
-        assert!(!s.hides(15.0, 0.0), "over the top");
-        assert!(!s.hides(-8.0, 0.0) && !s.hides(0.0, 8.0));
+        let mut heights = Heights::new(&relief, &track);
+        let s = heights.shadow(0.0, 0.0, 1.4);
+        assert_eq!(s.clear(5.5, 0.0), 1.0);
+        assert_eq!(s.clear(8.0, 0.0), MAYBE);
+        assert_eq!(s.clear(11.0, 2.0), MAYBE);
+        assert_eq!(s.clear(15.0, 0.0), 1.0, "over the top");
+        assert_eq!(s.clear(-8.0, 0.0), 1.0);
+        assert_eq!(s.clear(0.0, 8.0), 1.0);
+        heights.set(6.1, 0.0, Some(0.7));
+        assert_eq!(heights.shadow(0.0, 0.0, 1.4).clear(8.0, 0.1), 0.0);
     }
 
     #[test]
@@ -782,7 +814,8 @@ mod tests {
             poses: Vec::new(),
             gps: false,
         };
-        let h = Heights::new(&relief, &track);
+        let mut h = Heights::new(&relief, &track);
+        h.level();
         assert_eq!(h.at(14.1, 10.1), 0.0);
         assert_eq!(h.at(30.1, 10.1), 1.0);
     }
