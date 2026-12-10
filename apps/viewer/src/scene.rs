@@ -472,7 +472,6 @@ fn move_car(
     path: Res<Path>,
     look: Res<Look>,
     lamps: Res<EgoLamps>,
-    time: Res<Time>,
     mut car: Single<&mut Transform, (With<EgoCar>, Without<Steer>, Without<Spin>)>,
     mut steer: Query<&mut Transform, (With<Steer>, Without<Spin>)>,
     mut spin: Query<&mut Transform, (With<Spin>, Without<Steer>)>,
@@ -496,7 +495,8 @@ fn move_car(
         w.rotation = Quat::from_rotation_x(roll);
     }
 
-    let blink_on = (time.elapsed_secs() * 3.0).fract() < 0.55;
+    // By the drive's clock, so every render of a moment shows the same.
+    let blink_on = (replay.t * 3.0).fract() < 0.55;
     let l = &lamps.0;
     let set = |materials: &mut Assets<StandardMaterial>, h: &Handle<StandardMaterial>, c| {
         if let Some(mut m) = materials.get_mut(h) {

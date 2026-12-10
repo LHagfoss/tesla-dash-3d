@@ -12,9 +12,16 @@ use crate::scene::world;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{
+    ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
+};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+    TextureDimension, TextureFormat,
+};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -34,7 +41,7 @@ const LIFT_M: f32 = 0.015;
 const WIDE_LIFT_M: f32 = 0.004;
 /// The ground is drawn before the splats, which leave no depth behind: a
 /// tile drawn after them paints over every bush with ground behind it.
-/// Larger than any distance in the scene; as a depth it is millimetres.
+/// Larger than any distance in the scene. Only for the order ([`InOrder`]).
 const FIRST: f32 = -5000.0;
 const WIDE_FIRST: f32 = -8000.0;
 
@@ -104,6 +111,28 @@ struct Streamer {
 #[derive(Component)]
 struct AtlasRoot;
 
+/// Takes the depth bias back out of the drawing, leaving only its part in
+/// the order. How much a unit of it is depends on the card: on NVIDIA a
+/// tile reaching the camera sank a metre, under the painted ground.
+#[derive(Asset, AsBindGroup, TypePath, Clone, Default)]
+struct InOrder {}
+
+impl MaterialExtension for InOrder {
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(d) = &mut descriptor.depth_stencil {
+            d.bias = default();
+        }
+        Ok(())
+    }
+}
+
+type Ground = ExtendedMaterial<StandardMaterial, InOrder>;
+
 impl Plugin for AtlasPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(RoadAtlas {
@@ -119,7 +148,8 @@ impl Plugin for AtlasPlugin {
             found.tile_m,
             found.dir.display()
         );
-        app.insert_resource(Pending(Some(found)))
+        app.add_plugins(MaterialPlugin::<Ground>::default())
+            .insert_resource(Pending(Some(found)))
             .add_systems(Startup, setup)
             .add_systems(Update, (stream, show).after(crate::advance_clock));
     }
@@ -204,7 +234,7 @@ fn stream(
     atlas: Res<RoadAtlas>,
     mut s: ResMut<Streamer>,
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<Ground>>,
 ) {
     if !atlas.on {
         return;
@@ -250,12 +280,15 @@ fn stream(
             continue;
         }
         let image = images.add(tile_image(size, data, levels));
-        let material = materials.add(StandardMaterial {
-            base_color_texture: Some(image),
-            unlit: true,
-            alpha_mode: AlphaMode::Blend,
-            depth_bias: if key.2 { WIDE_FIRST } else { FIRST },
-            ..default()
+        let material = materials.add(Ground {
+            base: StandardMaterial {
+                base_color_texture: Some(image),
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                depth_bias: if key.2 { WIDE_FIRST } else { FIRST },
+                ..default()
+            },
+            extension: InOrder {},
         });
         let c = centre(key, tile_m);
         let e = commands
