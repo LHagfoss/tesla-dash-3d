@@ -11,6 +11,34 @@ pub struct Rgb {
     pub data: Vec<u8>,
 }
 
+impl Rgb {
+    pub fn copy(&self) -> Rgb {
+        Rgb {
+            width: self.width,
+            height: self.height,
+            data: self.data.clone(),
+        }
+    }
+}
+
+/// `a` with a share of `b`, 0 to 1, by the pixel's place and colour in `a`.
+pub fn mix(a: &Rgb, b: &Rgb, share: impl Fn(usize, &[u8]) -> f32) -> Rgb {
+    let mut out = a.copy();
+    for (i, (p, q)) in out
+        .data
+        .chunks_exact_mut(3)
+        .zip(b.data.chunks_exact(3))
+        .enumerate()
+    {
+        let s = share(i, p);
+        for k in 0..3 {
+            let v = f32::from(p[k]);
+            p[k] = (v + s * (f32::from(q[k]) - v)).round() as u8;
+        }
+    }
+    out
+}
+
 pub fn read_png(path: &Path) -> Result<Rgb> {
     let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
     let mut dec = png::Decoder::new(std::io::BufReader::new(file));

@@ -16,6 +16,7 @@ use candle_core::{DType, Device, Module, Tensor};
 use candle_transformers::models::stable_diffusion as sd;
 use std::path::Path;
 
+pub mod flow;
 pub mod image;
 pub mod over;
 mod tokenizer;
@@ -174,12 +175,29 @@ pub struct Options {
     pub width: u32,
     pub height: u32,
     pub half: bool,
+    /// How much of the last polished frame, moved along with the scene, goes
+    /// into the model and into what comes out: 0 (none) to 1.
+    pub carry: f32,
     /// Temporal smoothing strength, 0 (off) to 1; see [`image::smooth`].
     pub smooth: f32,
     /// Take the model's outputs from this folder (`<name>-difix.png`, or
     /// `<name>.png`) instead of running it, to tune smoothing without the
     /// GPU.
     pub fixed: Option<std::path::PathBuf>,
+}
+
+/// The last frame counts for less the worse it matches, down to nothing
+/// this far off (of 255).
+const CARRY_TAU: f32 = 14.0;
+/// The share of the last frame kept in the sky, where nothing moves.
+const CARRY_SKY: f32 = 0.7;
+
+/// The painted sky of the renders.
+fn like_sky(p: &[u8]) -> bool {
+    [166u8, 171, 174]
+        .iter()
+        .zip(p)
+        .all(|(a, b)| a.abs_diff(*b) < 14)
 }
 
 /// Input change (mean absolute, 0-255) at which smoothing stops.
@@ -215,23 +233,54 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
     for (i, path) in files.iter().enumerate() {
         let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-        let (fix, timing) = match (&difix, &opts.fixed) {
-            (Some(difix), _) => {
-                let (out, timing) = difix.run(&image::to_tensor(&src, difix.device())?)?;
-                (image::from_tensor(&out)?, timing)
-            }
-            (None, Some(dir)) => {
-                let raw = dir.join(format!("{stem}-difix.png"));
-                let file = if raw.is_file() {
-                    raw
-                } else {
-                    dir.join(format!("{stem}.png"))
-                };
-                let img = image::read_png(&file)?;
-                (image::fit(&img, opts.width, opts.height), Timing::default())
-            }
-            (None, None) => unreachable!("the model is loaded unless --fixed is given"),
-        };
+        let (fix, timing) =
+            match (&difix, &opts.fixed) {
+                (Some(difix), _) => {
+                    // The last frame where this one can be matched to it.
+                    let last = match &prev {
+                        Some((ps, po)) if opts.carry > 0.0 => {
+                            let f = flow::flow(ps, &src);
+                            let t = flow::trust(&flow::carry(ps, &f), &src, CARRY_TAU);
+                            Some((flow::carry(po, &f), t))
+                        }
+                        _ => None,
+                    };
+                    let start =
+                        match &last {
+                            // Not the sky: fed back, it grows blobs.
+                            Some((po, t)) => image::mix(&src, po, |i, p| {
+                                if like_sky(p) { 0.0 } else { opts.carry * t[i] }
+                            }),
+                            None => src.copy(),
+                        };
+                    let (out, timing) = difix.run(&image::to_tensor(&start, difix.device())?)?;
+                    let out = image::from_tensor(&out)?;
+                    let out = match &last {
+                        Some((po, t)) => {
+                            let share: Vec<f32> = src
+                                .data
+                                .chunks_exact(3)
+                                .zip(t)
+                                .map(|(p, t)| t * if like_sky(p) { CARRY_SKY } else { opts.carry })
+                                .collect();
+                            image::mix(&out, po, |i, _| share[i])
+                        }
+                        None => out,
+                    };
+                    (out, timing)
+                }
+                (None, Some(dir)) => {
+                    let raw = dir.join(format!("{stem}-difix.png"));
+                    let file = if raw.is_file() {
+                        raw
+                    } else {
+                        dir.join(format!("{stem}.png"))
+                    };
+                    let img = image::read_png(&file)?;
+                    (image::fit(&img, opts.width, opts.height), Timing::default())
+                }
+                (None, None) => unreachable!("the model is loaded unless --fixed is given"),
+            };
         let out = match (&prev, opts.smooth > 0.0) {
             (Some((ps, po)), true) => {
                 image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;

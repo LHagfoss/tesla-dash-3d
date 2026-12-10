@@ -103,6 +103,10 @@ enum Command {
         /// Run the UNet in f16
         #[arg(long)]
         half: bool,
+        /// How much of the last polished frame, moved along with the
+        /// scene, is mixed into the next, 0 (off) to 1: steadier
+        #[arg(long, default_value_t = 0.5)]
+        carry: f32,
         /// Temporal smoothing, 0 (off) to 1: keep more of the last output
         /// where the input did not move
         #[arg(long, default_value_t = 0.0)]
@@ -277,6 +281,7 @@ fn main() -> Result<()> {
             width,
             height,
             half,
+            carry,
             smooth,
             fixed,
         } => tdash_enhance::polish_files(
@@ -287,6 +292,7 @@ fn main() -> Result<()> {
                 width,
                 height,
                 half,
+                carry,
                 smooth,
                 fixed,
             },

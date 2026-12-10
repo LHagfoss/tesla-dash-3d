@@ -20,4 +20,4 @@ candle-transformers = { version = "0.11.1", features = ["metal"] }
 
 [features]
 # NVIDIA GPUs (a rented Linux machine).
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cuda = ["candle-core/cudnn", "candle-nn/cuda", "candle-transformers/cuda"]
