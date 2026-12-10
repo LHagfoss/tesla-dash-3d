@@ -5,6 +5,7 @@ use tdash_core::Camera;
 use tdash_ingest as ingest;
 
 mod check;
+mod make;
 
 #[derive(Parser)]
 #[command(
@@ -214,6 +215,19 @@ enum Command {
         /// How many seconds to process (default: to the end)
         #[arg(long)]
         secs: Option<f64>,
+    },
+    /// Run the stages that are out of date, and only those
+    Make {
+        drive: PathBuf,
+        /// Only say what would run
+        #[arg(long)]
+        dry: bool,
+        /// Run those too that take many minutes
+        #[arg(long)]
+        long: bool,
+        /// Take what is there as good, however old it looks
+        #[arg(long)]
+        keep: bool,
     },
     /// Whether every stage of a drive is there, whole and good enough
     Check { drive: PathBuf },
@@ -465,6 +479,18 @@ fn main() -> Result<()> {
             let track = tdash_core::track::Track::from_samples(&samples);
             let opts = tdash_splat::ground::Options { from, secs };
             tdash_splat::ground::build(&drive, &d, &track, &opts)?;
+            Ok(())
+        }
+        Command::Make {
+            drive,
+            dry,
+            long,
+            keep,
+        } => {
+            let left = make::run(&drive, &make::Options { dry, long, keep })?;
+            if left > 0 {
+                println!("{left} of the stages are out of date");
+            }
             Ok(())
         }
         Command::Check { drive } => match check::run(&drive)? {

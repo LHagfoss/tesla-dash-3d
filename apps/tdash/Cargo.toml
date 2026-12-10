@@ -13,6 +13,7 @@ tdash-splat.workspace = true
 tdash-calib.workspace = true
 tdash-enhance.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 
