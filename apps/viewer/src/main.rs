@@ -262,7 +262,7 @@ fn main() -> Result<()> {
 
     let real = real::Real::load(&args.drive, &replay.track);
     let mut objects = objects::Objects::load(&args.drive);
-    objects.drop_props(&real);
+    objects.drop_props(&real, &replay.track);
 
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {

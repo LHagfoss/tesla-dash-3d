@@ -12,6 +12,11 @@ pub const TRACKS_FILE: &str = "tracks.json";
 /// Every placed detection, one JSON object per line, for checking.
 pub const DETECTIONS_FILE: &str = "detections.jsonl";
 
+/// A parked vehicle is off our path at this distance, metres, looking this
+/// long before and after it was seen, seconds.
+const ASIDE_M: f64 = 8.0;
+const AROUND_S: f64 = 10.0;
+
 /// Road users, and the street furniture next to them, we keep from the
 /// detector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,6 +121,29 @@ pub struct ObjectTrack {
 }
 
 impl ObjectTrack {
+    /// A vehicle that stands in one place all along, off our own path: the
+    /// splats can show it as it is.
+    pub fn parked_aside(&self, path: &crate::track::Track) -> bool {
+        let (Some(a), Some(b)) = (self.points.first(), self.points.last()) else {
+            return false;
+        };
+        if !matches!(self.class, Class::Car | Class::Truck | Class::Bus)
+            || b.t_s - a.t_s < 1.0
+            || self
+                .points
+                .iter()
+                .any(|p| (p.east - a.east).hypot(p.north - a.north) > 0.5)
+        {
+            return false;
+        }
+        // Our path while it was in view, and a while either side.
+        let steps = ((b.t_s - a.t_s + 2.0 * AROUND_S) * 5.0) as usize;
+        (0..=steps).all(|k| {
+            let p = path.at(a.t_s - AROUND_S + k as f64 / 5.0);
+            (p.east - a.east).hypot(p.north - a.north) > ASIDE_M
+        })
+    }
+
     /// Footprint `(length, width)` and `height` in metres, falling back to
     /// the class default when per-track size is absent.
     pub fn size_or_default(&self) -> (f32, f32, f32) {

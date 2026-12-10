@@ -22,7 +22,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
+use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, Track};
 use tdash_core::{Camera, Drive};
 use tdash_perceive::objects::RIG_FILE;
@@ -96,7 +96,26 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         &fs::read(&rig_path)
             .with_context(|| format!("{} (run `tdash objects` first)", rig_path.display()))?,
     )?;
-    let dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
+    let mut dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
+    if opts.whole {
+        // Parked cars are part of the street.
+        let tracks: Option<Tracks> = fs::read(drive_dir.join(OBJECTS_DIR).join(TRACKS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let tracks = tracks.unwrap_or_default().tracks;
+        let parked: std::collections::HashSet<u32> = tracks
+            .iter()
+            .filter(|t| t.parked_aside(track))
+            .map(|t| t.id)
+            .collect();
+        let all = dets.len();
+        dets.retain(|d| {
+            !(paint::vehicle(d.class)
+                && (opts.from - 1.0..opts.from + opts.secs + 1.0).contains(&d.t_s)
+                && paint::owner(&tracks, d).is_some_and(|id| parked.contains(&id)))
+        });
+        eprintln!("splat: {} boxes of parked cars left in", all - dets.len());
+    }
     let out = drive_dir.join(STAGE_DIR).join(
         opts.name
             .clone()

@@ -80,12 +80,12 @@ pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
     Ok(n)
 }
 
-fn vehicle(c: Class) -> bool {
+pub(crate) fn vehicle(c: Class) -> bool {
     matches!(c, Class::Car | Class::Truck | Class::Bus)
 }
 
 /// The track a detection belongs to: the closest one at its time.
-fn owner(tracks: &[ObjectTrack], d: &Placed) -> Option<u32> {
+pub(crate) fn owner(tracks: &[ObjectTrack], d: &Placed) -> Option<u32> {
     tracks
         .iter()
         .filter(|t| vehicle(t.class))

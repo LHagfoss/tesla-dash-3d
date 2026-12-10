@@ -343,10 +343,11 @@ fn layout(class: Class, elev: f32, right: f32) -> Layout {
 }
 
 impl Objects {
-    /// Leaves out the lights and signs the splats already show.
-    pub fn drop_props(&mut self, real: &crate::real::Real) {
+    /// Leaves out the lights, signs and parked cars the splats show.
+    pub fn drop_props(&mut self, real: &crate::real::Real, path: &tdash_core::track::Track) {
         self.tracks.retain(|t| {
-            !(t.class.is_prop() && t.points.iter().any(|p| real.covers(p.east, p.north)))
+            !((t.class.is_prop() || t.parked_aside(path))
+                && t.points.iter().any(|p| real.covers(p.east, p.north)))
         });
     }
 }
