@@ -17,6 +17,7 @@ use candle_transformers::models::stable_diffusion as sd;
 use std::path::Path;
 
 pub mod image;
+pub mod over;
 mod tokenizer;
 mod vae;
 
@@ -243,16 +244,6 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
             _ => fix,
         };
         image::write_png(&opts.out.join(format!("{stem}.png")), &out)?;
-        let mut pair = src.data.clone();
-        pair.extend_from_slice(&out.data);
-        image::write_png(
-            &opts.out.join(format!("{stem}-pair.png")),
-            &image::Rgb {
-                width: src.width,
-                height: src.height * 2,
-                data: pair,
-            },
-        )?;
         let changed = image::mean_abs_diff(&src, &out);
         let mut line = format!(
             "enhance: {stem}: encode {:.0} ms, unet {:.0} ms, decode {:.0} ms, changed {changed:.1}",

@@ -247,6 +247,7 @@ pub fn spawn_shadow(
     parent.spawn((
         Mesh3d(meshes.add(contact_shadow(shape))),
         MeshMaterial3d(under),
+        crate::layers::Shadow,
         Transform::from_xyz(0.0, 0.06, 0.0),
         NotShadowCaster,
     ));

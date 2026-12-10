@@ -12,6 +12,7 @@ mod glass;
 mod groundcam;
 mod hud;
 mod lanes;
+mod layers;
 mod lights;
 mod models;
 mod objects;
@@ -73,6 +74,9 @@ struct Args {
     /// With --shot: real seconds between frames, for the scene to settle
     #[arg(long, default_value_t = 1.0)]
     shot_gap: f32,
+    /// With --shot: which layer of the picture to save (see `layers.rs`)
+    #[arg(long, value_enum, default_value_t = layers::Layer::All)]
+    layer: layers::Layer,
     /// With --shot: draw without a window (a machine with no display)
     #[arg(long, requires = "shot")]
     offscreen: bool,
@@ -364,6 +368,7 @@ fn main() -> Result<()> {
             plants::PlantsPlugin::new(&args.drive),
             surround::SurroundPlugin::new(&args.drive),
             hud::HudPlugin,
+            layers::LayersPlugin(args.layer),
         ))
         .add_systems(Update, (keys, advance_clock).chain())
         .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)

@@ -75,6 +75,17 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
+    /// Lay the cars over the polished street, from three renders of the
+    /// same frames (`tdash-viewer --shot .. --layer all|street|cars`)
+    Over {
+        all: PathBuf,
+        street: PathBuf,
+        cars: PathBuf,
+        /// The street's frames after `tdash enhance`
+        polished: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Polish rendered frames (PNG) with one step of Difix, into `--out`:
     /// each result and an input-over-output pair, with timings and flicker
     Enhance {
@@ -246,6 +257,17 @@ fn main() -> Result<()> {
             } else {
                 tdash_perceive::objects::run(&drive, &d, &track, &opts)?;
             }
+            Ok(())
+        }
+        Command::Over {
+            all,
+            street,
+            cars,
+            polished,
+            out,
+        } => {
+            let n = tdash_enhance::over::run(&all, &street, &cars, &polished, &out)?;
+            println!("{n} frames");
             Ok(())
         }
         Command::Enhance {

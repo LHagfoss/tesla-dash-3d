@@ -98,7 +98,7 @@ pub struct EgoCar;
 struct Headlight;
 
 #[derive(Component)]
-struct PathAhead;
+pub struct PathAhead;
 
 /// The drawn lane paint; hidden while the camera ground shows real paint.
 #[derive(Component)]
