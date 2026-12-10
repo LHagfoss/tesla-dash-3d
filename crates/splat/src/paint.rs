@@ -27,6 +27,9 @@ const CUT_WORTH: f32 = 0.02;
 /// Vehicles seen in fewer boxes than this keep the plain colour.
 const MIN_BOXES: usize = 3;
 
+/// How bright grey paint looks in the footage.
+const GREY: f32 = 110.0;
+
 /// Writes each vehicle's colour into `tracks.json`; returns how many.
 pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
     let dir = drive_dir.join(OBJECTS_DIR);
@@ -144,7 +147,10 @@ fn body(rgb: &[u8], (w, h): (u32, u32), [x0, y0, x1, y1]: [f32; 4]) -> Option<[f
 fn vivid(c: [u8; 3]) -> [u8; 3] {
     let c = c.map(f32::from);
     let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
-    let to = ((luma - 118.0) * 1.9 + 118.0).clamp(24.0, 232.0);
+    // Measured under a grey sky: black paint reads 40 to 60, grey about 100
+    // and white only 135 to 165, so the bright half is stretched harder.
+    let slope = if luma > GREY { 4.0 } else { 1.9 };
+    let to = ((luma - GREY) * slope + GREY).clamp(24.0, 232.0);
     let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
     let violet = c[2] > c[0] && c[0] > c[1];
     let keep = if violet {
