@@ -66,6 +66,11 @@ const STANDS_M: f64 = 0.4;
 const MIN_FRAMES: u16 = 3;
 const MIN_SHARE: f32 = 0.4;
 
+/// A cell and those around it: this many must stand, or none does.
+const LONE: usize = 3;
+/// Nothing stands this near to our own path, metres.
+const OURS_M: f64 = 2.0;
+
 pub struct Options {
     pub model: PathBuf,
     pub from: f64,
@@ -77,6 +82,136 @@ pub struct Relief {
     pub cell_m: f64,
     /// Cell (east, north) and height, in decimetres; zero is bare ground.
     pub cells: Vec<[i32; 3]>,
+}
+
+/// The cells as a picture to look heights up in.
+pub struct Heights {
+    east: i32,
+    north: i32,
+    cols: usize,
+    rows: usize,
+    /// Decimetres; [`UNSEEN`] where nothing was seen.
+    up: Vec<u8>,
+}
+
+const UNSEEN: u8 = 255;
+/// Around a camera, what stands hides the ground behind it: directions, and
+/// steps outward, metres.
+const TURNS: usize = 1440;
+const OUT_M: f64 = 0.25;
+const OUT_STEPS: usize = 240;
+
+impl Heights {
+    /// Lone cells, and any on the road right under our own path, are left
+    /// out: nothing stands there.
+    pub fn new(relief: &Relief, track: &Track) -> Heights {
+        let span = |k: usize| {
+            let v = relief.cells.iter().map(|c| c[k]);
+            let lo = v.clone().min().unwrap_or(0);
+            (lo, (v.max().unwrap_or(0) - lo + 1) as usize)
+        };
+        let ((east, cols), (north, rows)) = (span(0), span(1));
+        let mut up = vec![UNSEEN; cols * rows];
+        let at = |i: i32, j: i32| (j - north) as usize * cols + (i - east) as usize;
+        for c in &relief.cells {
+            up[at(c[0], c[1])] = c[2].clamp(0, 254) as u8;
+        }
+        let mut out = Heights {
+            east,
+            north,
+            cols,
+            rows,
+            up,
+        };
+        let lone: Vec<usize> = relief
+            .cells
+            .iter()
+            .filter(|c| c[2] > 0)
+            .filter(|c| {
+                let near = (-1..=1).flat_map(|a| (-1..=1).map(move |b| (a, b)));
+                near.filter(|&(a, b)| out.cell(c[0] + a, c[1] + b).is_some_and(|h| h > 0))
+                    .count()
+                    < LONE
+            })
+            .map(|c| at(c[0], c[1]))
+            .collect();
+        for i in lone {
+            out.up[i] = 0;
+        }
+        let reach = (OURS_M / CELL_M) as i32;
+        for p in &track.poses {
+            let (i, j) = cell_of(p.east, p.north);
+            for a in -reach..=reach {
+                for b in -reach..=reach {
+                    if out.cell(i + a, j + b).is_some() {
+                        out.up[at(i + a, j + b)] = 0;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn cell(&self, i: i32, j: i32) -> Option<u8> {
+        let (x, y) = (i - self.east, j - self.north);
+        if x < 0 || y < 0 || x as usize >= self.cols || y as usize >= self.rows {
+            return None;
+        }
+        Some(self.up[y as usize * self.cols + x as usize]).filter(|&h| h != UNSEEN)
+    }
+
+    /// How high what stands here is, metres; zero on bare or unseen ground.
+    pub fn at(&self, e: f64, n: f64) -> f64 {
+        let (i, j) = cell_of(e, n);
+        self.cell(i, j).map_or(0.0, |h| f64::from(h) / 10.0)
+    }
+
+    /// What a camera this high over the road at a spot cannot see.
+    pub fn shadow(&self, e: f64, n: f64, over: f64) -> Shadow {
+        let mut hidden = vec![false; TURNS * OUT_STEPS];
+        for (k, row) in hidden.chunks_mut(OUT_STEPS).enumerate() {
+            let (s, c) = (k as f64 / TURNS as f64 * std::f64::consts::TAU).sin_cos();
+            let mut until = 0.0f64;
+            for (o, h) in row.iter_mut().enumerate() {
+                let r = (o as f64 + 0.5) * OUT_M;
+                let up = self.at(e + r * s, n + r * c);
+                if up > 0.0 {
+                    until = until.max(if up < over - 0.05 {
+                        r * over / (over - up)
+                    } else {
+                        f64::MAX
+                    });
+                }
+                *h = r <= until;
+            }
+        }
+        Shadow {
+            east: e,
+            north: n,
+            hidden,
+        }
+    }
+}
+
+fn cell_of(e: f64, n: f64) -> (i32, i32) {
+    ((e / CELL_M).floor() as i32, (n / CELL_M).floor() as i32)
+}
+
+/// The ground one camera cannot see in one frame.
+pub struct Shadow {
+    east: f64,
+    north: f64,
+    hidden: Vec<bool>,
+}
+
+impl Shadow {
+    pub fn hides(&self, e: f64, n: f64) -> bool {
+        let (de, dn) = (e - self.east, n - self.north);
+        let o = (de.hypot(dn) / OUT_M) as usize;
+        let turn = de.atan2(dn).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+        let k = (turn * TURNS as f64).round() as usize % TURNS;
+        o < OUT_STEPS && self.hidden[k * OUT_STEPS + o]
+    }
 }
 
 impl Relief {
@@ -513,6 +648,27 @@ mod tests {
             "{a} {b}"
         );
         assert!(miss < 0.01);
+    }
+
+    #[test]
+    fn a_wall_hides_the_ground_behind_it() {
+        // A wall 0.7 m high 6 m to the east of a camera 1.4 m up.
+        let cells = (-20..20)
+            .flat_map(|j| (0..40).map(move |i| [i, j, if i == 12 { 7 } else { 0 }]))
+            .chain((-20..20).map(|j| [13, j, 7]));
+        let relief = Relief {
+            cell_m: CELL_M,
+            cells: cells.collect(),
+        };
+        let track = Track {
+            poses: Vec::new(),
+            gps: false,
+        };
+        let s = Heights::new(&relief, &track).shadow(0.0, 0.0, 1.4);
+        assert!(!s.hides(5.5, 0.0));
+        assert!(s.hides(8.0, 0.0) && s.hides(11.0, 2.0));
+        assert!(!s.hides(15.0, 0.0), "over the top");
+        assert!(!s.hides(-8.0, 0.0) && !s.hides(0.0, 8.0));
     }
 
     #[test]

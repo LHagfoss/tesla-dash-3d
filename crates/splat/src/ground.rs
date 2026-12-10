@@ -20,6 +20,7 @@
 //! `[i, i+1) * TILE_M` and north `[j, j+1) * TILE_M`; row 0 is its north
 //! edge, column 0 its west edge.
 
+use crate::relief::{Heights, Relief, Shadow};
 use crate::{read_detections, write_png};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,8 @@ pub(crate) struct Cam {
     /// was turned for the frame at hand.
     exact: Option<Calibrated>,
     view: Option<([f64; 3], [[f64; 3]; 3])>,
+    /// The ground hidden from it in that frame.
+    shadow: Option<Shadow>,
     /// Gain per channel that takes this camera's own tint out, once enough
     /// grey sky was seen.
     white: Option<[f32; 3]>,
@@ -262,6 +265,11 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         eprintln!("ground: cameras not calibrated (`tdash calibrate`)");
     }
 
+    let stands = Relief::load(drive_dir).map(|r| Heights::new(&r, track));
+    if stands.is_none() {
+        eprintln!("ground: what stands up is not known (`tdash relief`)");
+    }
+
     let started = Instant::now();
     let mut tiles: HashMap<(i32, i32), Tile> = HashMap::new();
     let mut wide: HashMap<(i32, i32), Tile> = HashMap::new();
@@ -305,6 +313,12 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
                     .as_ref()
                     .and_then(|(_, p)| p.index(t))
                     .map(|i| &roads[i]);
+                cam.shadow = match (&stands, &cam.view, road) {
+                    (Some(s), Some((p, _)), Some(r)) => {
+                        Some(s.shadow(p[0], p[1], p[2] - r.height(p[0], p[1])))
+                    }
+                    _ => None,
+                };
                 cam.untint(&mut rgb);
                 cells += lay(cam, &rgb, &mask, road, &pose, t, &SHARP, &mut tiles);
                 lay(cam, &rgb, &mask, road, &pose, t, &WIDE, &mut wide);
@@ -403,6 +417,7 @@ impl Cam {
         Cam {
             exact: None,
             view: None,
+            shadow: None,
             white: None,
             rise,
             pos: fitted.pos.map(f64::from),
@@ -815,6 +830,9 @@ fn observe(
                 grid.side_far_m
             };
             if dist > far {
+                continue;
+            }
+            if cam.shadow.as_ref().is_some_and(|s| s.hides(e, n)) {
                 continue;
             }
             let fade = ((far - dist) / grid.fade_m).min(1.0) as f32;
