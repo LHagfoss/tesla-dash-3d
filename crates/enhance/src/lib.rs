@@ -46,7 +46,11 @@ impl Difix {
     /// `text_encoder/`, `tokenizer/`) onto the GPU. `half` runs the UNet in
     /// f16 and the VAE too (its config asks for f32: check for banding).
     pub fn load(dir: &Path, half: bool) -> Result<Difix> {
-        let device = Device::new_metal(0).unwrap_or(Device::Cpu);
+        let device = if cfg!(feature = "cuda") {
+            Device::new_cuda(0)?
+        } else {
+            Device::new_metal(0).unwrap_or(Device::Cpu)
+        };
         let ids = tokenizer::encode(&dir.join("tokenizer"), PROMPT, 77)?;
         let clip_cfg = sd::clip::Config::v2_1();
         let clip = sd::build_clip_transformer(

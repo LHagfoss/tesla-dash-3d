@@ -250,7 +250,13 @@ fn decode_size(path: &Path, width: u32) -> (u32, u32) {
 
 fn spawn_ffmpeg(path: &Path, local_s: f64, w: u32, h: u32) -> std::io::Result<Child> {
     Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-hwaccel", "videotoolbox"])
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-hwaccel",
+            tdash_core::video::HWACCEL,
+        ])
         .args(["-ss", &format!("{local_s:.3}")])
         .arg("-i")
         .arg(path)

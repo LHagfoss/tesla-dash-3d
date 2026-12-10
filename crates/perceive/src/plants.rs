@@ -187,7 +187,14 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             let start = set.file_start_s(file);
             let local = (opts.from - start).max(0.0);
             let mut child = Command::new("ffmpeg")
-                .args(["-nostdin", "-v", "error", "-hwaccel", "videotoolbox", "-ss"])
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-hwaccel",
+                    tdash_core::video::HWACCEL,
+                    "-ss",
+                ])
                 .arg(format!("{local:.3}"))
                 .arg("-i")
                 .arg(&file.path)

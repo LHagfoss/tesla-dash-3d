@@ -1,6 +1,13 @@
 //! How the stages sample frames from the clips with ffmpeg, in one place
 //! so every stage labels a frame with the time it was really taken.
 
+/// The video decoding hardware ffmpeg is asked to use.
+pub const HWACCEL: &str = if cfg!(target_os = "macos") {
+    "videotoolbox"
+} else {
+    "auto"
+};
+
 /// The ffmpeg filter that resamples a stream to `rate_hz` frames a second
 /// so that output frame `k` is the source frame at, or just before,
 /// `k / rate_hz` seconds after the stream's start (after `-ss`, the seek

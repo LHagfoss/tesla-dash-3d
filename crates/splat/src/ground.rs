@@ -423,7 +423,14 @@ impl Feed {
         let start = set.file_start_s(file);
         let local = (from - start).max(0.0);
         let mut child = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-hwaccel", "videotoolbox", "-ss"])
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-hwaccel",
+                tdash_core::video::HWACCEL,
+                "-ss",
+            ])
             .arg(format!("{local:.3}"))
             .arg("-i")
             .arg(&path)

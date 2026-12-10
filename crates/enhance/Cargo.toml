@@ -9,6 +9,15 @@ publish.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 png = "0.18"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11.1", features = ["metal"] }
 candle-nn = { version = "0.11.1", features = ["metal"] }
 candle-transformers = { version = "0.11.1", features = ["metal"] }
+
+[features]
+# NVIDIA GPUs (a rented Linux machine).
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]

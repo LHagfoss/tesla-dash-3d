@@ -150,7 +150,14 @@ fn open(drive: &Drive, camera: Camera, from: f64, secs: f64) -> Result<Option<Re
     let start = set.file_start_s(file);
     let first = ((from - start) * SRC_HZ).ceil().max(0.0);
     let mut child = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-hwaccel", "videotoolbox", "-ss"])
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-hwaccel",
+            tdash_core::video::HWACCEL,
+            "-ss",
+        ])
         .arg(format!("{:.4}", (first - 0.5).max(0.0) / SRC_HZ))
         .arg("-i")
         .arg(&file.path)

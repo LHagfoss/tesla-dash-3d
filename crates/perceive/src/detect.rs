@@ -85,6 +85,12 @@ impl Detector {
                     .build()])
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder
+                .with_execution_providers([ort::ep::CUDA::default().build()])
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
         let session = builder
             .commit_from_file(path)
             .with_context(|| format!("loading {}", path.display()))?;
