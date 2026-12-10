@@ -49,8 +49,9 @@ GPU jobs), one at a time: the user's fans must stay quiet at night.
 
 ## Running / next step
 
-Nothing runs. The Colab session is stopped (the user allows 40 credits in
-all, from 189, so stop at 149). The ten trained windows are in
+Since 17:25 a Colab session (`tdash`, L4) trains 180 and 210 s again and the
+`saver` on the VPS runs; stop both after. The user allows 40 credits in all,
+from 189, so stop at 149. The ten trained windows are in
 `data/drives/.before` as they came, and in `.after` with hills taken out and
 the road rebuilt: `.after` is the one to look at.
 
