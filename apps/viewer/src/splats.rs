@@ -18,8 +18,8 @@ use bevy_gaussian_splatting::{
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 /// Brush's export, copied next to the window's `transforms.json`.
 pub const SPLAT_FILE: &str = "splat.ply";
@@ -48,6 +48,59 @@ impl SplatsBusy {
     pub fn busy(&self, now: f32) -> bool {
         self.loading || self.added_at.is_some_and(|t| now < t + SETTLE_S)
     }
+}
+
+/// A spot on the drive's path and when the car first came by.
+struct Step {
+    t: f64,
+    at: Vec3,
+}
+
+/// Distance between [`Step`]s, metres.
+const STEP_M: f32 = 2.0;
+
+/// The path as steps; standing still adds none.
+fn way(replay: &crate::Replay) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::new();
+    let mut t = replay.start;
+    while t < replay.end {
+        let at = crate::scene::world(&replay.track.at(t));
+        if out.last().is_none_or(|s| s.at.distance(at) >= STEP_M) {
+            out.push(Step { t, at });
+        }
+        t += 0.1;
+    }
+    out
+}
+
+/// Leaves out of window `i` what lies along another window's stretch of
+/// the road: that one saw it from close by, and twice the street is a blur.
+fn own_part(cloud: PlanarGaussian3d, i: usize, list: &[Window], way: &[Step]) -> PlanarGaussian3d {
+    let me = &list[i];
+    let within = |w: &Window, t: f64| t >= w.from && t < w.from + w.secs;
+    // Only the steps around the window can be nearest to what it saw.
+    let near: Vec<(Vec2, bool)> = way
+        .iter()
+        .filter(|s| s.t > me.from - 40.0 && s.t < me.from + me.secs + 40.0)
+        .map(|s| {
+            let others = !within(me, s.t) && list.iter().any(|w| within(w, s.t));
+            (Vec2::new(s.at.x, s.at.z), others)
+        })
+        .collect();
+    let (ox, oz) = (me.origin[0] as f32, -(me.origin[1] as f32));
+    cloud
+        .iter()
+        .filter(|g| {
+            let p = g.position_visibility.position;
+            let at = Vec2::new(p[0] + ox, p[2] + oz);
+            near.iter()
+                .min_by(|a, b| {
+                    a.0.distance_squared(at)
+                        .total_cmp(&b.0.distance_squared(at))
+                })
+                .is_none_or(|s| !s.1)
+        })
+        .collect()
 }
 
 /// One trained window: its splat, origin (east, north) and drive times.
@@ -80,6 +133,7 @@ struct Windows {
     shown: Vec<Option<Entity>>,
     loading: Vec<bool>,
     hidden: bool,
+    way: Arc<Vec<Step>>,
     from_worker: Mutex<Receiver<(usize, Option<PlanarGaussian3d>)>>,
     to_main: Sender<(usize, Option<PlanarGaussian3d>)>,
 }
@@ -157,6 +211,7 @@ fn setup(mut commands: Commands, found: Res<Found>, replay: Res<crate::Replay>) 
         list,
         paths,
         hidden: false,
+        way: Arc::new(way(&replay)),
         from_worker: Mutex::new(from_worker),
         to_main,
     });
@@ -186,13 +241,14 @@ fn stream(
         } else if d < LOAD_M && w.shown[i].is_none() && !w.loading[i] {
             w.loading[i] = true;
             let ply = w.list[i].ply.clone();
+            let (list, way) = (w.list.clone(), w.way.clone());
             let tx = w.to_main.clone();
             std::thread::spawn(move || {
                 let cloud = fs::File::open(&ply)
                     .map(BufReader::new)
                     .and_then(|mut r| parse_ply_3d(&mut r));
                 let cloud = match cloud {
-                    Ok(c) => Some(c),
+                    Ok(c) => Some(own_part(c, i, &list, &way)),
                     Err(err) => {
                         warn!("splats: {}: {err}", ply.display());
                         None
