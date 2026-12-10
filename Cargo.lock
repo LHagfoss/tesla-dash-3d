@@ -6722,6 +6722,8 @@ dependencies = [
  "serde_json",
  "tdash-core",
  "tdash-ingest",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

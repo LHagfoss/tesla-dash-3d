@@ -40,14 +40,13 @@ same 20 stills every time) and `tdash road <drive>`.
 
 ## Next
 
-1. **Reprocess less.** Each stage records what it was made from, so a change
-   redoes only what depends on it, and `tdash` runs the stages itself. The
-   user asked for this once the terrain is good.
-2. The bridge (190 to 235 s): its barriers lie flat and weedy ground stands
-   where there is water. The far carriageway (over 14 m from our path) is
-   noisy splats on grey.
-3. Cars: the ones right beside us stand turned 10 to 20 degrees; more body
-   shapes, and colours measured better.
+1. **Cars**: some drive through us or the camera though the video shows
+   nothing; the ones beside us stand turned; oncoming ones stand on the grass.
+2. **Empty places.** The bridge (190 to 235 s): its barriers lie flat and
+   weedy ground stands where there is water. The far carriageway (over 14 m
+   from our path) is noisy splats on grey.
+3. **Reprocess less.** Each stage records what it was made from, so a change
+   redoes only what depends on it, and `tdash` runs the stages itself.
 4. A drive of the user's own (needs their OK and the open questions below).
 
 ## Known issues

@@ -598,8 +598,8 @@ fn feed(time: Res<Time>, replay: Res<Replay>, mut g: ResMut<GroundCam>) {
     let t = replay.t;
     let shown = g.frame.as_ref().map(|f| f.t_s);
     let lagging = shown.is_none_or(|s| s < t - MAX_LAG_S || s > t + 0.25);
-    if replay.jumped || (lagging && now - g.last_seek > MAX_LAG_S) {
-        g.feed.seek(t, &g.files);
+    if replay.jumped || replay.sought || (lagging && now - g.last_seek > MAX_LAG_S) {
+        g.feed.seek(replay.target(), &g.files);
         g.last_seek = now;
     }
     if let Some(f) = g.feed.poll(t + 1.0 / 30.0) {

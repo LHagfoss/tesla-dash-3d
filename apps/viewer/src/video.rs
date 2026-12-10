@@ -232,7 +232,7 @@ fn frame_times(path: &Path) -> Vec<f64> {
 }
 
 /// Decoded size: `width` wide, source aspect, even height.
-fn decode_size(path: &Path, width: u32) -> (u32, u32) {
+pub fn decode_size(path: &Path, width: u32) -> (u32, u32) {
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0"])
         .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])

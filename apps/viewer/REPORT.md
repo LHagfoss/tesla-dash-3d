@@ -80,3 +80,25 @@ time diagnostics when it matters).
   downloaded (`videos/clip_NN/front.mp4`), other cameras say "video not on
   disk".
 - Screenshots were taken locally and are not kept in the repo.
+
+## Jumping back and forth (2026-12-10)
+
+A jump (arrow keys, the timeline) used to move everything at once, then wait
+for ffmpeg to open the video again at the new place. Now the clock glides
+there in about 0.3 s, and the camera card shows small pictures made ahead of
+time, in step with the glide, until the sharp video is back.
+
+- `src/preview.rs` makes one strip per front video file the first time a drive
+  is opened (12 pictures a second, 960 px wide, about 115 MB for five minutes;
+  niced, in the background) in `stages/preview/`.
+- Arrow keys held for over 0.35 s wind at 12 s a second; the timeline is
+  followed as it is dragged. Jumps over 12 s are cut to just short of the goal.
+- Splat windows stay in memory once read and are read ahead, with our own PLY
+  reader (the plugin's looks every property up by name). Colour keeps degree 1
+  only, which also takes the confetti out of the bushes.
+
+| Check (day drive, M5 Pro) | Before | After |
+|---|---|---|
+| Camera card after a jump | old picture about 0.8 s | in step throughout |
+| Splat windows ready, all ten | 62 s | 8 s |
+| Frame rate with splats | 35 | 60 (the cap) |

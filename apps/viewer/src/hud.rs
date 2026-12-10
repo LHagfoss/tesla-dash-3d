@@ -6,6 +6,7 @@ use crate::Replay;
 use crate::camera::{Rig, View};
 use crate::glass::{Glass, GlassMaterial};
 use crate::prefs::{PANEL_MIN_W, Prefs};
+use crate::preview::Preview;
 use crate::scene::ASSIST_BLUE;
 use crate::video::{DECODE_WIDTH, THUMB_WIDTH, VideoFeed, VideoFile};
 use bevy::asset::RenderAssetUsages;
@@ -18,8 +19,14 @@ use bevy::ui_widgets::{Activate, Button};
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use tdash_core::{Autopilot, Camera as Cam, Gear};
 
-/// Restart the decoder when the shown frame lags playback by this much.
+/// Restart the decoder when its frames lag playback by this much, but not
+/// sooner than [`RESTART_S`] after the last time.
 const MAX_LAG_S: f64 = 1.0;
+const RESTART_S: f64 = 1.5;
+/// With a scrubbing preview: start the decoder once seeking has been
+/// quiet for this long, and show its frames only this close to the clock.
+const QUIET_S: f64 = 0.2;
+const SHARP_S: f64 = 0.2;
 /// Gap between the overlay and the window edge.
 const EDGE: f32 = 18.0;
 /// Top of the upper cards: below the see-through title bar, whose area
@@ -93,11 +100,17 @@ struct Stream {
     image: Handle<Image>,
     size: (u32, u32),
     files: Vec<VideoFile>,
-    /// Drive time of the frame on screen.
+    /// Drive time of the decoder's newest frame.
     shown_t: Option<f64>,
     /// Real time of the last restart, so a slow decoder is not restarted
     /// every frame.
     last_seek: f64,
+    /// Real time at which to restart for a jump.
+    seek_at: Option<f64>,
+    /// Small pictures to show while the decoder is on its way, and the one
+    /// on screen.
+    preview: Option<Preview>,
+    on_screen: Option<(usize, usize)>,
 }
 
 impl Stream {
@@ -109,13 +122,18 @@ impl Stream {
             files,
             shown_t: None,
             last_seek: f64::MIN,
+            seek_at: None,
+            preview: None,
+            on_screen: None,
         }
     }
 
-    fn switch(&mut self, files: Vec<VideoFile>) {
+    fn switch(&mut self, files: Vec<VideoFile>, preview: Option<Preview>) {
         self.files = files;
         self.shown_t = None;
         self.last_seek = f64::MIN;
+        self.preview = preview;
+        self.on_screen = None;
     }
 
     fn on_disk(&self) -> bool {
@@ -123,29 +141,56 @@ impl Stream {
     }
 
     /// Restart the decoder after a jump or when it lags, and show the
-    /// frame due at `t`.
-    fn update(&mut self, now: f64, t: f64, jumped: bool, images: &mut Assets<Image>) {
+    /// frame due at the clock, or the preview's until there is one.
+    fn update(&mut self, now: f64, replay: &Replay, images: &mut Assets<Image>) {
+        let t = replay.t;
+        let small = self.preview.as_mut().and_then(|p| p.find(t));
+        if replay.jumped || replay.sought {
+            self.seek_at = Some(if small.is_some() { now + QUIET_S } else { now });
+        }
         let lagging = self
             .shown_t
             .is_none_or(|s| s < t - MAX_LAG_S || s > t + 0.25);
-        if jumped || (lagging && now - self.last_seek > MAX_LAG_S) {
-            self.feed.seek(t, &self.files);
+        let due = match self.seek_at {
+            Some(at) => now >= at,
+            None => replay.goal.is_none() && lagging && now - self.last_seek > RESTART_S,
+        };
+        if due {
+            self.feed.seek(replay.target(), &self.files);
             self.last_seek = now;
-            if jumped {
+            if self.seek_at.take().is_some() {
                 self.shown_t = None;
             }
         }
+        let near = |s: f64| small.is_none() || (s - t).abs() < SHARP_S;
         // Allow one frame of lead so a paused seek still shows its frame.
         if let Some(frame) = self.feed.poll(t + 1.0 / 30.0) {
             self.shown_t = Some(frame.t_s);
-            if self.size != (frame.width, frame.height) {
-                self.size = (frame.width, frame.height);
-                let mut img = blank(frame.width, frame.height);
-                img.data = Some(frame.rgba);
-                images.insert(&self.image, img).ok();
-            } else if let Some(mut img) = images.get_mut(&self.image) {
-                img.data = Some(frame.rgba);
+            if near(frame.t_s) {
+                self.on_screen = None;
+                self.show(images, (frame.width, frame.height), frame.rgba);
+                return;
             }
+        }
+        let sharp = self.on_screen.is_none() && self.shown_t.is_some_and(near);
+        if !sharp
+            && small != self.on_screen
+            && let Some(id) = small
+            && let Some(p) = self.preview.as_mut().and_then(|p| p.decode(id))
+        {
+            self.on_screen = Some(p.id);
+            self.show(images, (p.width, p.height), p.rgba);
+        }
+    }
+
+    fn show(&mut self, images: &mut Assets<Image>, size: (u32, u32), rgba: Vec<u8>) {
+        if self.size != size {
+            self.size = size;
+            let mut img = blank(size.0, size.1);
+            img.data = Some(rgba);
+            images.insert(&self.image, img).ok();
+        } else if let Some(mut img) = images.get_mut(&self.image) {
+            img.data = Some(rgba);
         }
     }
 }
@@ -637,10 +682,15 @@ fn video(
     let v = &mut *v;
     if v.camera != Some(replay.camera) {
         v.camera = Some(replay.camera);
-        v.stream.switch(replay.video_files(replay.camera));
+        let files = replay.video_files(replay.camera);
+        let preview = replay
+            .previews
+            .as_ref()
+            .map(|dir| Preview::new(dir, files.clone(), replay.t));
+        v.stream.switch(files, preview);
     }
     let now = time.elapsed_secs_f64();
-    v.stream.update(now, replay.t, replay.jumped, &mut images);
+    v.stream.update(now, &replay, &mut images);
 
     let name = camera_name(replay.camera);
     let want = if v.stream.on_disk() {
@@ -1463,7 +1513,7 @@ fn pick(
         }
     }
     for (_, s, fade) in &mut thumbs.streams {
-        s.update(now, replay.t, replay.jumped, &mut images);
+        s.update(now, &replay, &mut images);
         ease(fade, f32::from(u8::from(s.shown_t.is_some())), 10.0);
     }
 
@@ -1527,7 +1577,7 @@ fn cursor(
 }
 
 /// Drag on the timeline to seek. Playback holds while dragging and resumes
-/// on release; the video feeds drop seeks they cannot keep up with.
+/// on release.
 fn scrub(
     mouse: Res<ButtonInput<MouseButton>>,
     track: Single<&RelativeCursorPosition, With<Track>>,
@@ -1554,7 +1604,7 @@ fn scrub(
     }
     if released {
         s.active = false;
-        replay.playing = s.resume && replay.t < replay.end;
+        replay.playing = s.resume && replay.target() < replay.end;
     }
 }
 

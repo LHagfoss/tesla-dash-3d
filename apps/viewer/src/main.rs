@@ -18,6 +18,7 @@ mod models;
 mod objects;
 mod plants;
 mod prefs;
+mod preview;
 mod real;
 mod road;
 mod scene;
@@ -208,6 +209,14 @@ fn stamp_is_night(stamp: &str) -> Option<bool> {
     Some(!(7..18).contains(&hour))
 }
 
+/// A jump up to this far glides there, seconds of drive; a longer one cuts
+/// to [`GLIDE_END_S`] short of it first.
+const GLIDE_S: f64 = 12.0;
+const GLIDE_END_S: f64 = 1.5;
+/// How fast it closes in, 1/s, and how near is there.
+const GLIDE_RATE: f64 = 11.0;
+const GLIDE_STOP_S: f64 = 0.01;
+
 /// The loaded drive and the playback clock.
 #[derive(Resource)]
 pub struct Replay {
@@ -220,8 +229,14 @@ pub struct Replay {
     pub end: f64,
     pub playing: bool,
     pub speed: f64,
-    /// Set when the clock jumps, so the video restarts.
+    /// Where the clock is gliding to after a [`seek`](Replay::seek).
+    pub goal: Option<f64>,
+    /// Set for a frame by a [`seek`](Replay::seek), so the video follows.
+    pub sought: bool,
+    /// Set when the clock jumps, so the camera cuts over.
     pub jumped: bool,
+    /// The drive's folder, to keep scrubbing previews in; not for `--shot`.
+    pub previews: Option<PathBuf>,
     /// Camera shown in the video panel.
     pub camera: Cam,
 }
@@ -235,7 +250,7 @@ impl Replay {
 
     /// Play or pause; playing from the end starts over.
     pub fn toggle_play(&mut self) {
-        if !self.playing && self.t >= self.end {
+        if !self.playing && self.target() >= self.end {
             let s = self.start;
             self.seek(s);
         }
@@ -251,9 +266,40 @@ impl Replay {
         };
     }
 
+    /// Go to `t`: the clock glides there, so the world sweeps past.
     pub fn seek(&mut self, t: f64) {
-        self.t = t.clamp(self.start, self.end);
-        self.jumped = true;
+        self.goal = Some(t.clamp(self.start, self.end));
+        self.sought = true;
+    }
+
+    /// Where the clock is, or will be once it has glided there.
+    pub fn target(&self) -> f64 {
+        self.goal.unwrap_or(self.t)
+    }
+
+    /// Moves the clock on by `dt` real seconds.
+    fn advance(&mut self, dt: f64) {
+        let step = if self.playing { dt * self.speed } else { 0.0 };
+        let Some(goal) = self.goal else {
+            self.t += step;
+            if self.t >= self.end {
+                self.t = self.end;
+                self.playing = false;
+            }
+            return;
+        };
+        let goal = (goal + step).min(self.end);
+        // Too far to sweep past: cut to just short of it.
+        if (goal - self.t).abs() > GLIDE_S {
+            self.t = goal - GLIDE_END_S * (goal - self.t).signum();
+            self.jumped = true;
+        }
+        self.t += (goal - self.t) * (1.0 - (-GLIDE_RATE * dt).exp());
+        let there = (goal - self.t).abs() < GLIDE_STOP_S;
+        if there {
+            self.t = goal;
+        }
+        self.goal = (!there).then_some(goal);
     }
 
     /// Video files of `camera` across the drive, in time order.
@@ -296,7 +342,10 @@ fn main() -> Result<()> {
         end,
         playing: args.shot.is_none(),
         speed: 1.0,
+        goal: None,
+        sought: false,
         jumped: true,
+        previews: args.shot.is_none().then(|| args.drive.clone()),
         camera,
         drive,
         samples,
@@ -371,7 +420,10 @@ fn main() -> Result<()> {
             layers::LayersPlugin(args.layer),
         ))
         .add_systems(Update, (keys, advance_clock).chain())
-        .add_systems(PostUpdate, |mut r: ResMut<Replay>| r.jumped = false)
+        .add_systems(PostUpdate, |mut r: ResMut<Replay>| {
+            r.jumped = false;
+            r.sought = false;
+        })
         .add_systems(Last, log_frame_time)
         .add_systems(Update, shoot.run_if(resource_exists::<Shot>));
     if let Some(path) = args.shot.clone() {
@@ -393,16 +445,20 @@ fn main() -> Result<()> {
 }
 
 fn advance_clock(time: Res<Time>, mut r: ResMut<Replay>) {
-    if r.playing {
-        r.t += time.delta_secs_f64() * r.speed;
-        if r.t >= r.end {
-            r.t = r.end;
-            r.playing = false;
-        }
-    }
+    r.advance(time.delta_secs_f64());
 }
 
-fn keys(keys: Res<ButtonInput<KeyCode>>, mut r: ResMut<Replay>) {
+/// An arrow key held this long, seconds, winds on at [`HOLD_RATE`]
+/// seconds of drive a second.
+const HOLD_S: f32 = 0.35;
+const HOLD_RATE: f64 = 12.0;
+
+fn keys(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut r: ResMut<Replay>,
+    mut held: Local<f32>,
+) {
     if keys.just_pressed(KeyCode::Space) {
         r.toggle_play();
     }
@@ -411,13 +467,18 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, mut r: ResMut<Replay>) {
     } else {
         5.0
     };
-    if keys.just_pressed(KeyCode::ArrowRight) {
-        let t = r.t + step;
+    let way =
+        f64::from(keys.pressed(KeyCode::ArrowRight)) - f64::from(keys.pressed(KeyCode::ArrowLeft));
+    if keys.any_just_pressed([KeyCode::ArrowRight, KeyCode::ArrowLeft]) {
+        *held = 0.0;
+        let t = r.target() + way * step;
         r.seek(t);
-    }
-    if keys.just_pressed(KeyCode::ArrowLeft) {
-        let t = r.t - step;
-        r.seek(t);
+    } else if way != 0.0 {
+        *held += time.delta_secs();
+        if *held > HOLD_S {
+            let t = r.target() + way * step / 5.0 * HOLD_RATE * time.delta_secs_f64();
+            r.seek(t);
+        }
     }
     if keys.just_pressed(KeyCode::Home) {
         let s = r.start;
