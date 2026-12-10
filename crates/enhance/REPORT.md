@@ -115,3 +115,6 @@ frame with the render beside it, 0.56 s alone), 5 credits for the drive.
 The street is all that is polished, so cars, lights and path can change
 without it: with the frames kept (`KEEP=1`), delete a piece's `all` (and
 `cars`, if shapes moved) and run `polish-clip.sh` again, 2 to 4 min a piece.
+The polished street of the whole test drive is kept as video in
+`clips/street/`: unpack a piece (`ffmpeg -i clips/street/0-30.mp4
+-start_number 0 clips/0-30/polished/f-%03d.png`) to do the same for it.

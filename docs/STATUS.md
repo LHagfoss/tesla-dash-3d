@@ -14,7 +14,8 @@ The day drive (`data/drives/cfahlgren1`, public, CC BY 4.0, Model Y HW4, six
 cameras, 5 min) is done from end to end: the real street from the chase
 camera, polished by diffusion, with 3D cars, traffic lights and the path laid
 over it. The whole drive as one video is `clips/whole.mp4` in that folder
-(not in git). `tdash check` finds nothing wrong with the drive. The pipeline,
+(not in git); `clips/street/` beside it is the polished street without cars.
+`tdash check` finds nothing wrong with the drive. The pipeline,
 in order:
 
 | Stage | Command | Report |
