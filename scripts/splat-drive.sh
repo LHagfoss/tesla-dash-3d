@@ -5,10 +5,12 @@
 #
 # Needs `tdash calibrate data/drives/<id> --windows ...` first. Each window:
 #   1. tdash calibrate --poses-only  the car's true motion through it
-#   2. tdash splat-prep --whole      frames at 1448 px, sky painted out,
+#   2. tdash splat-prep --whole      frames (trained at 960 px), sky painted out,
 #                                    side cameras in two strips (rolling
 #                                    shutter), masks only over what moves
-#   3. Brush                         the sky's colour as its background
+#   3. Brush                         the sky's colour as its background (with
+#                                    the one-line mask fix in crates/splat/
+#                                    REPORT.md, or masks leave white frames)
 #   4. tdash splat-clean             <window>/splat.ply, which the viewer
 #                                    streams in
 # Windows trained this way (marked by .whole) are skipped, so it can be
@@ -44,18 +46,19 @@ while [ "$t" -lt "$to" ]; do
 	fi
 	echo "splat-drive: $name: poses $(date +%H:%M)"
 	"$quiet" "$tdash" calibrate "$drive" --windows "$t-$((t + secs))" \
-		--poses-only --points 4000 2>&1 | grep final || true
+		--poses-only --points 8000 2>&1 | grep final || true
 	echo "splat-drive: $name: prep $(date +%H:%M)"
-	"$quiet" "$tdash" splat-prep "$drive" --from "$t" --secs "$secs" --rate 4 \
+	"$quiet" "$tdash" splat-prep "$drive" --from "$t" --secs "$secs" --rate 5 \
 		--width 1448 --whole --strips 2
 	echo "splat-drive: $name: train $iters steps $(date +%H:%M)"
 	(cd "$stage" && QUIET_DUTY=$duty "$quiet" "$brush" "$name" \
-		--total-train-iters "$iters" --max-splats 2000000 \
-		--render-mode mip --max-resolution 1448 \
+		--total-train-iters "$iters" --max-splats 2500000 \
+		--render-mode mip --max-resolution 960 \
 		--background-color 0.651 0.671 0.682 --background-noise-strength 0 \
 		--export-every "$iters" --export-path "./{dataset}/" >"$name/brush.log" 2>&1)
 	echo "splat-drive: $name: clean $(date +%H:%M)"
 	"$tdash" splat-clean "$drive" "$win" "$win/export_$iters.ply"
+	rm -f "$win/export_$iters.ply"
 	touch "$win/.whole"
 	t=$((t + secs))
 done

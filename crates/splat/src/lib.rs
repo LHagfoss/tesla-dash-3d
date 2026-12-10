@@ -200,10 +200,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
                     if let Some(m) = mean_of(&rgb, &sky) {
                         // The overcast sky is grey, so what it is tinted
                         // with is the camera's own.
-                        white = Some(white.unwrap_or_else(|| {
-                            let luma = (m[0] + 2.0 * m[1] + m[2]) / 4.0;
-                            m.map(|c| (luma / c).clamp(0.7, 1.4))
-                        }));
+                        white = Some(white.unwrap_or_else(|| grey_gain(m)));
                     }
                     let gain = white.unwrap_or([1.0; 3]);
                     for (p, &s) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(&sky) {
@@ -332,14 +329,18 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
     }
     if opts.whole {
         let known = dots.len();
-        seeds.extend(dots.iter().filter(|d| d.n > 0).map(|d| {
-            let p = [
-                (d.at[0] - origin.east) as f32,
-                d.at[2] as f32,
-                -(d.at[1] - origin.north) as f32,
-            ];
-            (p, d.sum.map(|c| (c / f64::from(d.n)) as u8))
-        }));
+        seeds.extend(
+            dots.iter()
+                .filter(|d| d.n > 0 && d.at[2] > SUNK_M)
+                .map(|d| {
+                    let p = [
+                        (d.at[0] - origin.east) as f32,
+                        d.at[2] as f32,
+                        -(d.at[1] - origin.north) as f32,
+                    ];
+                    (p, d.sum.map(|c| (c / f64::from(d.n)) as u8))
+                }),
+        );
         eprintln!("splat: {known} followed points among the starting points");
     }
     write_points(&out.join("points.ply"), &seeds)?;
@@ -476,9 +477,12 @@ fn cam_to_world(cam: &Fitted, pose: &Pose, origin: &Origin) -> [[f32; 4]; 4] {
 
 /// Front image rows below this share of the height show the bonnet.
 const BONNET: f64 = 0.91;
-/// How far out starting points high above the horizon sit (tree tops,
-/// lights), metres.
-const HIGH_M: f32 = 20.0;
+/// How far out the road is guessed when training the whole street, metres.
+const NEAR_M: f32 = 20.0;
+/// Followed points lower than this are mistakes, metres.
+const SUNK_M: f64 = -1.5;
+/// Followed points are coloured from at most this far, metres.
+const SEE_M: f64 = 120.0;
 /// What the sky is painted before training. Brush is given the same colour
 /// as its background, so the sky needs no splats at all; left in, it trains
 /// into grey mist close by (nothing in it says how far away it is).
@@ -510,7 +514,7 @@ fn colour(
             continue;
         };
         let (x, y) = (uv[0] * z, uv[1] * z);
-        if far > 60.0 || x < 1.0 || y < 1.0 || x >= f64::from(w) - 1.0 || y >= f64::from(h) - 1.0 {
+        if far > SEE_M || x < 1.0 || y < 1.0 || x >= f64::from(w) - 1.0 || y >= f64::from(h) - 1.0 {
             continue;
         }
         let i = ((y as u32 * w + x as u32) * 3) as usize;
@@ -522,7 +526,8 @@ fn colour(
 }
 
 /// Adds starting points seen in one frame: the road where rays meet it,
-/// and points `SEED_FAR_M` out along rays that do not.
+/// and, without followed points (`whole`), points `SEED_FAR_M` out along
+/// rays that do not.
 #[allow(clippy::too_many_arguments)]
 fn seed(
     seeds: &mut Vec<([f32; 3], [u8; 3])>,
@@ -535,6 +540,7 @@ fn seed(
     whole: bool,
 ) {
     let (wf, hf) = (w as f32, h as f32);
+    let reach = if whole { NEAR_M } else { SEED_GROUND_M };
     for v in (SEED_STEP / 2..h).step_by(SEED_STEP as usize) {
         for u in (SEED_STEP / 2..w).step_by(SEED_STEP as usize) {
             let i = ((v * w + u) * 3) as usize;
@@ -542,17 +548,16 @@ fn seed(
             let ray = mount.ray(u as f32, v as f32, wf, hf, focal);
             let p = match mount.ground(u as f32, v as f32, wf, hf, focal) {
                 Some(g) if !whole && on_road(g.x, g.y) => continue,
-                Some(g) if g.x.hypot(g.y) < SEED_GROUND_M => [g.x, g.y, 0.0],
+                Some(g) if g.x.hypot(g.y) < reach => [g.x, g.y, 0.0],
                 Some(_) => continue,
+                // A followed point says where trees and buildings stand. A
+                // guess there starts a wall of fog that training fits each
+                // picture with and never gets rid of.
+                None if whole => continue,
                 // Above the horizon: low down it is trees and buildings;
                 // higher up mostly sky, which is not trained.
                 None if ray.z < 0.18 => {
                     let p = mount.pos + ray * SEED_FAR_M;
-                    [p.x, p.y, p.z]
-                }
-                None if whole && colour == SKY_PAINT => continue,
-                None if whole => {
-                    let p = mount.pos + ray * HIGH_M;
                     [p.x, p.y, p.z]
                 }
                 None => continue,
@@ -709,6 +714,12 @@ fn mean_of(rgb: &[u8], on: &[bool]) -> Option<[f32; 3]> {
     (n * 50 > on.len()).then(|| sum.map(|s| (s / n as f64) as f32))
 }
 
+/// Gain per channel that turns colour `m` grey.
+fn grey_gain(m: [f32; 3]) -> [f32; 3] {
+    let luma = (m[0] + 2.0 * m[1] + m[2]) / 4.0;
+    m.map(|c| (luma / c).clamp(0.7, 1.4))
+}
+
 /// Sky pixels: above the horizon, bright and nearly grey (overcast or
 /// clear-day haze; a blue sky would need a hue test too).
 fn sky(rgb: &[u8], rise: &[f32]) -> Vec<bool> {
@@ -808,6 +819,8 @@ pub struct CleanOptions {
     /// floaters over our own road, where no camera looked from.
     pub corridor: f32,
     pub corridor_top: f32,
+    /// Above this, solid splats over our road stay (signal arms), metres.
+    pub hang: f32,
     /// Drop splats further than this from our path, metres.
     pub max_dist: f32,
     /// Drop splats lower than this within `road` metres of our path: the
@@ -827,7 +840,8 @@ impl Default for CleanOptions {
             max_scale: 3.0,
             corridor: 6.0,
             corridor_top: 0.4,
-            max_dist: 60.0,
+            hang: 4.2,
+            max_dist: 120.0,
             min_height: 0.3,
             road: 9.0,
             max_stretch: 8.0,
@@ -903,15 +917,20 @@ pub fn clean(
         if opacity < opts.min_opacity {
             continue;
         }
+        let (px, py, pz) = (f(s, x), f(s, y), f(s, z));
+        let d = path
+            .iter()
+            .map(|q| (q[0] - px).hypot(q[1] - pz))
+            .fold(f32::INFINITY, f32::min);
         let mut sc = scales.map(|k| f(s, k).exp());
-        if sc.iter().any(|&v| v > opts.max_scale) {
+        // Far off, one splat may stand for a lot of wall or tree.
+        if sc.iter().any(|&v| v > opts.max_scale.max(d * 0.06)) {
             continue;
         }
         sc.sort_by(f32::total_cmp);
         if sc[2] > 0.5 && sc[2] > opts.max_stretch * sc[1] {
             continue;
         }
-        let (px, py, pz) = (f(s, x), f(s, y), f(s, z));
         if !(-1.0..30.0).contains(&py) {
             continue;
         }
@@ -925,14 +944,12 @@ pub fn clean(
                 continue;
             }
         }
-        let d = path
-            .iter()
-            .map(|q| (q[0] - px).hypot(q[1] - pz))
-            .fold(f32::INFINITY, f32::min);
         if d < opts.road && py < opts.min_height {
             continue;
         }
-        if d > opts.max_dist || (d < opts.corridor && py > opts.corridor_top) {
+        // Over our own road only what hangs there stays: signal arms, wires.
+        let hangs = py > opts.hang && opacity > 0.5;
+        if d > opts.max_dist || (d < opts.corridor && py > opts.corridor_top && !hangs) {
             continue;
         }
         out.extend_from_slice(s);
@@ -972,12 +989,15 @@ pub fn score(window: &Path, eval: &Path) -> Result<Vec<(String, f64, usize)>> {
             if !real.is_file() || path.extension().is_none_or(|x| x != "png") {
                 continue;
             }
-            let (a, ca) = read_png(&path)?;
-            let (b, cb) = read_png(&real)?;
-            let (m, cm) = read_png(&mask)?;
+            let a = read_png(&path)?;
+            // Trained at a lower resolution: compare at that one.
+            let (b, m) = (read_png(&real)?.shrunk(a.w), read_png(&mask)?.shrunk(a.w));
             let (mut sum, mut n) = (0.0f64, 0usize);
-            for ((x, y), k) in a.chunks(ca).zip(b.chunks(cb)).zip(m.chunks(cm)) {
-                if k[0] > 127 {
+            for ((x, y), k) in a.pixels().zip(b.pixels()).zip(m.pixels()) {
+                // The painted sky is Brush's background, which its eval
+                // renders leave black.
+                let sky = (0..3).all(|c| y[c].abs_diff(SKY_PAINT[c]) <= 2);
+                if k[0] > 127 && !sky {
                     for c in 0..3 {
                         sum += (f64::from(x[c]) - f64::from(y[c])).powi(2);
                     }
@@ -999,8 +1019,51 @@ pub fn score(window: &Path, eval: &Path) -> Result<Vec<(String, f64, usize)>> {
         .collect())
 }
 
-/// Pixels of an 8-bit PNG and how many channels it has.
-fn read_png(path: &Path) -> Result<(Vec<u8>, usize)> {
+/// An 8-bit picture, `c` channels a pixel.
+struct Png {
+    px: Vec<u8>,
+    w: usize,
+    h: usize,
+    c: usize,
+}
+
+impl Png {
+    fn pixels(&self) -> std::slice::Chunks<'_, u8> {
+        self.px.chunks(self.c)
+    }
+
+    /// At width `w`, when ours is a whole number of times that, by the mean
+    /// of each block of pixels.
+    fn shrunk(self, w: usize) -> Png {
+        let f = self.w / w.max(1);
+        if f < 2 {
+            return self;
+        }
+        let h = self.h / f;
+        let mut px = Vec::with_capacity(w * h * self.c);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..self.c {
+                    let sum: usize = (0..f * f)
+                        .map(|k| {
+                            let at = (y * f + k / f) * self.w + x * f + k % f;
+                            usize::from(self.px[at * self.c + c])
+                        })
+                        .sum();
+                    px.push((sum / (f * f)) as u8);
+                }
+            }
+        }
+        Png {
+            px,
+            w,
+            h,
+            c: self.c,
+        }
+    }
+}
+
+fn read_png(path: &Path) -> Result<Png> {
     let mut r = png::Decoder::new(BufReader::new(
         File::open(path).with_context(|| format!("{}", path.display()))?,
     ))
@@ -1008,7 +1071,12 @@ fn read_png(path: &Path) -> Result<(Vec<u8>, usize)> {
     let mut buf = vec![0; r.output_buffer_size().context("image too large")?];
     let info = r.next_frame(&mut buf)?;
     buf.truncate(info.buffer_size());
-    Ok((buf, info.color_type.samples()))
+    Ok(Png {
+        px: buf,
+        w: info.width as usize,
+        h: info.height as usize,
+        c: info.color_type.samples(),
+    })
 }
 
 #[cfg(test)]

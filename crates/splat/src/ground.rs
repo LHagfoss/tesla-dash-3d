@@ -28,6 +28,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
+use tdash_calib::Calibrated;
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
 use tdash_core::track::{Pose, Track};
 use tdash_core::{Camera, Drive};
@@ -71,6 +72,8 @@ const TRUST_BACK: f32 = 0.15;
 const HOOD_FADE: f32 = 0.12;
 /// Weight fades to nothing over the last this many metres of a reach.
 const REACH_FADE_M: f64 = 5.0;
+/// The image row (0 top, 1 bottom) whose moment stands for the road's.
+const GROUND_ROW: f64 = 0.75;
 /// Front image rows below this share of the height show the bonnet.
 const HOOD_V: f32 = 0.91;
 /// Our own car's footprint around its middle: half length, half width.
@@ -130,6 +133,15 @@ struct Cam {
     /// Gain per channel that matches this camera to the front.
     gain: [f32; 3],
     trust: f32,
+    /// The measured camera (`tdash calibrate`), and where it was and how it
+    /// was turned for the frame at hand.
+    exact: Option<Calibrated>,
+    view: Option<([f64; 3], [[f64; 3]; 3])>,
+    /// Gain per channel that takes this camera's own tint out, once enough
+    /// grey sky was seen.
+    white: Option<[f32; 3]>,
+    /// How far above the horizon each pixel looks (sine of the angle).
+    rise: Vec<f32>,
 }
 
 struct Tile {
@@ -167,8 +179,17 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
     // Front first: the others are matched to what it laid down.
     let mut cams: Vec<Cam> = rig.into_iter().map(Cam::new).collect();
     cams.sort_by_key(|c| c.fitted.camera != Camera::Front);
+    let found = tdash_calib::load(drive_dir);
     for cam in &mut cams {
         cam.still = still_mask(drive, cam)?;
+        cam.exact = found
+            .iter()
+            .flat_map(|(c, _)| c)
+            .find(|c| c.camera == cam.fitted.camera)
+            .cloned();
+    }
+    if found.is_none() {
+        eprintln!("ground: cameras not calibrated (`tdash calibrate`)");
     }
 
     let started = Instant::now();
@@ -204,6 +225,12 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
                 now = t;
                 let pose = track.at(t);
                 let mask = frame_mask(cam, &dets, t);
+                let window = found.as_ref().and_then(|(_, p)| p.window(t));
+                cam.view = match (&cam.exact, window) {
+                    (Some(c), Some(_)) => Some(c.at(track, window, t, GROUND_ROW)),
+                    _ => None,
+                };
+                cam.untint(&mut rgb);
                 cells += lay(cam, &rgb, &mask, &pose, t, &mut tiles);
                 frames += 1;
             }
@@ -277,7 +304,18 @@ impl Cam {
         let ax = mount.axes();
         let axes = ax.map(|a| [f64::from(a.x), f64::from(a.y), f64::from(a.z)]);
         let camera = fitted.camera;
+        let rise = (0..h)
+            .flat_map(|v| (0..w).map(move |u| (u, v)))
+            .map(|(u, v)| {
+                let f = fitted.focal * k;
+                mount.ray(u as f32, v as f32, w as f32, h as f32, f).z
+            })
+            .collect();
         Cam {
+            exact: None,
+            view: None,
+            white: None,
+            rise,
             pos: fitted.pos.map(f64::from),
             focal: f64::from(fitted.focal * k),
             axes,
@@ -294,6 +332,31 @@ impl Cam {
                 _ => TRUST_SIDE,
             },
         }
+    }
+
+    /// Takes the camera's own tint out of a frame: an overcast sky is grey,
+    /// so what it is tinted with is the camera's.
+    fn untint(&mut self, rgb: &mut [u8]) {
+        if self.white.is_none() {
+            let sky = crate::open_sky(rgb, &self.rise, self.w as usize);
+            self.white = crate::mean_of(rgb, &sky).map(crate::grey_gain);
+        }
+        let Some(gain) = self.white else { return };
+        for p in rgb.as_chunks_mut::<3>().0 {
+            *p = std::array::from_fn(|i| (f32::from(p[i]) * gain[i]).min(255.0) as u8);
+        }
+    }
+
+    /// Where a spot on the road (metres east and north) lands in the
+    /// working image, by the measured camera and motion.
+    fn seen(&self, e: f64, n: f64) -> Option<(f32, f32)> {
+        let (p, a) = self.view.as_ref()?;
+        let c = self.exact.as_ref()?;
+        let q = tdash_calib::ba::apply_t(a, [e - p[0], n - p[1], -p[2]]);
+        let z = f64::from(self.w) / tdash_calib::see::W as f64;
+        let [u, v] = tdash_calib::ba::lens(&c.cam().p, q)?.map(|x| x * z);
+        (u >= 0.0 && v >= 0.0 && u < f64::from(self.w) - 1.0 && v < f64::from(self.h) - 1.0)
+            .then_some((u as f32, v as f32))
     }
 
     /// Where the car-frame point (forward, left, up) lands in the working
@@ -637,7 +700,12 @@ fn observe(
                 continue;
             }
             let fade = ((far - dist) / REACH_FADE_M).min(1.0) as f32;
-            let Some((u, v)) = cam.project([x, y, 0.0]) else {
+            let spot = if cam.view.is_some() {
+                cam.seen(e, n)
+            } else {
+                cam.project([x, y, 0.0])
+            };
+            let Some((u, v)) = spot else {
                 continue;
             };
             let (ui, vi) = (u as usize, v as usize);

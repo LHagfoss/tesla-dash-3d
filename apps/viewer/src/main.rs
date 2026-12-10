@@ -15,6 +15,7 @@ mod lanes;
 mod objects;
 mod plants;
 mod prefs;
+mod real;
 mod road;
 mod scene;
 mod splats;
@@ -259,6 +260,10 @@ fn main() -> Result<()> {
             .unwrap_or(false)
     };
 
+    let real = real::Real::load(&args.drive, &replay.track);
+    let mut objects = objects::Objects::load(&args.drive);
+    objects.drop_props(&real);
+
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
@@ -275,9 +280,13 @@ fn main() -> Result<()> {
     }))
     .add_plugins(FrameTimeDiagnosticsPlugin::default())
     .insert_resource(replay)
-    .insert_resource(scene::Look { night })
+    .insert_resource(scene::Look {
+        night,
+        overcast: !night && real.any(),
+    })
     .insert_resource(lanes::ModelLanes::load(&args.drive))
-    .insert_resource(objects::Objects::load(&args.drive))
+    .insert_resource(objects)
+    .insert_resource(real)
     .insert_resource(groundcam::FrontMasks::load(&args.drive))
     .add_plugins((
         prefs::PrefsPlugin,

@@ -29,6 +29,8 @@ pub const LANE_W: f32 = 3.7;
 const STEP_M: f64 = 1.0;
 /// Steering wheel degrees per degree of road-wheel angle (typical ratio).
 const STEERING_RATIO: f32 = 15.0;
+/// Overcast sky, as the cameras saw it (what splat training paints it).
+const GREY_SKY: Color = Color::srgb(0.651, 0.671, 0.682);
 const NIGHT_SKY: Color = Color::srgb(0.012, 0.016, 0.026);
 /// Blue of the planned path while the car steers itself.
 pub const ASSIST_BLUE: Color = Color::srgb(0.16, 0.48, 1.0);
@@ -48,6 +50,8 @@ impl Plugin for ScenePlugin {
 #[derive(Resource, Clone, Copy)]
 pub struct Look {
     pub night: bool,
+    /// A grey day, with a flat sky and soft light.
+    pub overcast: bool,
 }
 
 /// The path resampled every `STEP_M`, for the road meshes.
@@ -246,6 +250,19 @@ pub fn setup(
             },
             Transform::from_xyz(-20.0, 60.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
         ));
+    } else if look.overcast {
+        commands.insert_resource(ClearColor(GREY_SKY));
+        commands.insert_resource(GlobalAmbientLight::NONE);
+        // The brightest part of the cloud: high up, soft.
+        commands.spawn((
+            DirectionalLight {
+                illuminance: 4000.0,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            shadows,
+            Transform::from_rotation(Quat::from_euler(EulerRot::YXZ, 2.4, -1.25, 0.0)),
+        ));
     } else {
         commands.insert_resource(GlobalAmbientLight::NONE);
         commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::default())));
@@ -294,11 +311,32 @@ pub fn setup(
                     ..default()
                 },
             ));
+        } else if look.overcast {
+            cam.insert((
+                Exposure::OVERCAST,
+                EnvironmentMapLight {
+                    intensity: 4500.0,
+                    ..EnvironmentMapLight::hemispherical_gradient(
+                        &mut images,
+                        Color::srgb(0.80, 0.82, 0.84),
+                        Color::srgb(0.62, 0.64, 0.65),
+                        Color::srgb(0.25, 0.26, 0.26),
+                    )
+                },
+                DistanceFog {
+                    color: GREY_SKY,
+                    falloff: FogFalloff::Linear {
+                        start: 90.0,
+                        end: 500.0,
+                    },
+                    ..default()
+                },
+            ));
         } else {
             cam.insert((Exposure::SUNLIGHT, AtmosphereSettings::default()));
         }
     }
-    if !night {
+    if !night && !look.overcast {
         commands
             .entity(main_cam)
             .insert(AtmosphereEnvironmentMapLight::default());

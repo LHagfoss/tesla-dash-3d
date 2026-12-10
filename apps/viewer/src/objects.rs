@@ -293,6 +293,15 @@ fn layout(class: Class, elev: f32, right: f32) -> Layout {
     }
 }
 
+impl Objects {
+    /// Leaves out the lights and signs the splats already show.
+    pub fn drop_props(&mut self, real: &crate::real::Real) {
+        self.tracks.retain(|t| {
+            !(t.class.is_prop() && t.points.iter().any(|p| real.covers(p.east, p.north)))
+        });
+    }
+}
+
 fn toggle(keys: Res<ButtonInput<KeyCode>>, mut objects: ResMut<Objects>) {
     if keys.just_pressed(KeyCode::KeyO) && !objects.tracks.is_empty() {
         objects.on = !objects.on;

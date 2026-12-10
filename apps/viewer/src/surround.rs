@@ -215,11 +215,19 @@ fn spawn(
     mut commands: Commands,
     grid: Res<Grid>,
     replay: Res<crate::Replay>,
+    real: Res<crate::real::Real>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let road = road_cells(&replay, grid.cell_m);
-    let cells = fill(shape(&smoothed(&grid.cells), &road), FILL_PASSES);
+    let mut cells = fill(shape(&smoothed(&grid.cells), &road), FILL_PASSES);
+    // Where the splats show the street, only the ground's colour is left.
+    for (&(i, j), c) in &mut cells {
+        let at = |k: i64| (k as f64 + 0.5) * f64::from(grid.cell_m);
+        if real.covers(at(i), at(j)) {
+            c.height = 0.0;
+        }
+    }
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 1.0,

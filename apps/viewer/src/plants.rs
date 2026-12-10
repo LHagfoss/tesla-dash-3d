@@ -76,6 +76,7 @@ impl Plugin for PlantsPlugin {
 fn spawn(
     mut commands: Commands,
     plants: Res<Plants>,
+    real: Res<crate::real::Real>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -98,6 +99,9 @@ fn spawn(
         ))
         .id();
     for p in &plants.0 {
+        if real.covers(p.east.into(), p.north.into()) {
+            continue;
+        }
         let key = p
             .colour
             .map(|c| ((f32::from(c) / COLOUR_STEP).round() * COLOUR_STEP).min(255.0) as u8);
