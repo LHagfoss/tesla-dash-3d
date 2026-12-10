@@ -44,24 +44,11 @@ Flicker, 8 frames 0.1 s apart at 165 s: consecutive inputs differ by 7.35
 by about 10.5 from its input. Difix adds flicker of its own; it will need
 temporal smoothing (or the reference-view model) for video.
 
-### Temporal smoothing (`--smooth`)
+### First smoothing (`--smooth`, removed)
 
-Where the input barely moved since the last frame (3x3 mean change under
-12 of 255), keep more of the last output: out = fix + w (prev_out - fix),
-w = smooth (1 - change / 12). CPU only, after the model; `--fixed <dir>`
-reruns it on saved outputs without the GPU. 19 frames 0.1 s apart from
-160.5 s (splat window w150-30, chase view):
-
-| `--smooth` | Step in | Step out | Ratio | Look |
-|---|---|---|---|---|
-| 0 | 9.54 | 12.67 | 1.33 | trees shimmer |
-| 0.5 | 9.54 | 11.02 | 1.16 | faint double outline on tree tops against the sky |
-| 0.7 | 9.54 | 10.36 | 1.09 | visible ghost trees |
-| 0.85 | 9.54 | 9.94 | 1.04 | ghosting |
-
-0.5 is the clip default (`scripts/polish-clip.sh`). Moving content (the
-verges at speed) gets no smoothing this way; that needs motion
-compensation (flow, or the splat render's own depth and pose).
+Keeping more of the last output where the input barely moved got the ratio
+from 1.33 to 1.16 at 0.5; more than that left ghost trees, and the verges
+at speed got none. Replaced by `--carry`, below.
 
 That run took 22 s a frame (encode 7.1, UNet 2.1, decode 12.5 s), twice
 the earlier 11 s, on an idle machine; not yet explained.
@@ -81,3 +68,40 @@ The same model on renders of whole-street splats and the new road atlas
 (11 s, chase view): shop fronts, parked cars, kerbs and the crossing come out
 as a photograph with the layout unchanged (mean change 8.1 of 255, against
 10.5 before). What it gets to start from matters more than the model did.
+
+## On a rented L4, and steady (2026-12-10)
+
+Candle on CUDA: 1.85 s a frame. The same weights exported to ONNX by PyTorch
+(`scripts/colab/export-difix.py`, half precision, 1024x576) on ONNX Runtime:
+**0.56 s**, same picture; used whenever `difix.onnx` is in the model folder
+(build with `--features cuda`). PyTorch itself takes 0.43 s.
+
+Flicker is now measured as what changes besides movement: the mean change
+left after the last frame is moved along the flow. The 8 s clip from 75 s
+(the renders themselves: 0.42):
+
+| | Flicker | Look |
+|---|---|---|
+| plain Difix | 2.95 | best single frames; shimmers |
+| last output blended in, `--carry 0.6` | 1.15 | as sharp |
+| `--carry 0.8` | 0.67 | a little softer |
+
+`--carry 0.7` is the default, between the two.
+
+Tried and dropped, both worse the longer they run:
+
+- The last polished frame fed back into the model's input: steady (1.0), but
+  it invents paving tiles and raised kerbs and the colours drift.
+- A real photograph from nearby as the model's second picture
+  (`difix_ref`, `--refs`): worse still.
+
+So the blend touches only what comes out of the model.
+
+## Cars over the street
+
+Difix repaints cars badly, so a clip is three renders (`--layer street`,
+`cars`, `all`) and only the empty street is polished; `tdash over` lays cars,
+lights, shadows and path over it: `all + (1 - mask) x (polished - street)`.
+`scripts/polish-clip.sh` does all of it. 10 s of drive at 24 fps on the L4:
+rendering 2.3 min, polishing 2.5 min (6.4 with training beside it), the rest
+0.5 min.

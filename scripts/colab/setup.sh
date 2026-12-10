@@ -36,4 +36,7 @@ if [ ! -x ../bin/tdash-viewer ]; then
   cargo build --release -p tdash-viewer > ../viewer.log 2>&1 && cp target/release/tdash-viewer ../bin/ || echo "FAIL viewer"
 fi
 tar czf /content/out/bin.part -C /content/bin . && mv /content/out/bin.part /content/out/bin.tgz
-wait; cat /content/data.log; echo "SETUP DONE $(date +%T)"
+wait; cat /content/data.log
+pip install -q onnx onnxscript > /content/pip.log 2>&1
+python3 scripts/colab/export-difix.py data/models/difix 1024 576 > /content/export.log 2>&1 || echo "FAIL difix.onnx"
+echo "SETUP DONE $(date +%T)"
