@@ -1,0 +1,10 @@
+#!/bin/bash
+# watch [secs]: print what is new in the remote run log, until the time is up or the run ends.
+end=$(( $(date +%s) + ${1:-1700} )); n=0
+while [ $(date +%s) -lt $end ]; do
+  out=$(~/.cache/tdash-colab/rx <<< "grep -E '^RUN|^(ls|error|Error)|panicked|FAIL|No such file|ms each|final:|kept ' /content/run.log | tail -n +$((n+1)); echo __N__\$(grep -cE '^RUN|^(ls|error|Error)|panicked|FAIL|No such file|ms each|final:|kept ' /content/run.log)")
+  m=$(grep -oE '__N__[0-9]+' <<< "$out" | tail -1 | tr -dc 0-9)
+  if [ -n "$m" ]; then grep -v __N__ <<< "$out" | grep -v '^ *$' | cut -c1-200; n=$m; fi
+  grep -qE 'RUN .*(ALL DONE|FAIL)' <<< "$out" && exit 0
+  sleep 40
+done

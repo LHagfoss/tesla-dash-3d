@@ -6,5 +6,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tdash-core.workspace = true
+tdash-ingest.workspace = true
+tdash-perceive.workspace = true
+tdash-splat.workspace = true
+tdash-calib.workspace = true
+tdash-enhance.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 clap.workspace = true
+
+[features]
+cuda = ["tdash-enhance/cuda"]

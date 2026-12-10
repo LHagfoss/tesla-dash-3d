@@ -1,0 +1,299 @@
+//! One-step diffusion polish of rendered frames with NVIDIA's Difix
+//! (`nvidia/difix`: an SD-Turbo UNet and a VAE whose decoder also reads the
+//! encoder's activations through four 1x1 "skip" convolutions, tuned with
+//! LoRA). Inference only, on candle with Metal.
+//!
+//! One frame: VAE encode (mean) keeping the input of each encoder down
+//! block, UNet once at t = 199 with the prompt "remove degradation", the
+//! DDPM step to x0 (which at that single step is the closed form below),
+//! then the decoder with the reversed skips added before each up block.
+//! The structure follows Difix3D's `autoencoder_kl.py` and `model.py`
+//! (Apache-2.0); the weights are under NVIDIA's licence (see
+//! `THIRD_PARTY.md`).
+
+use anyhow::{Context, Result, bail};
+use candle_core::{DType, Device, Module, Tensor};
+use candle_transformers::models::stable_diffusion as sd;
+use std::path::Path;
+
+pub mod image;
+mod tokenizer;
+mod vae;
+
+/// The timestep Difix was trained at.
+const TIMESTEP: usize = 199;
+const PROMPT: &str = "remove degradation";
+const SCALING: f64 = 0.18215;
+
+pub struct Difix {
+    device: Device,
+    vae: vae::Vae,
+    unet: sd::unet_2d::UNet2DConditionModel,
+    unet_dtype: DType,
+    prompt: Tensor,
+}
+
+/// Seconds spent in each stage of the last [`Difix::run`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timing {
+    pub encode: f64,
+    pub unet: f64,
+    pub decode: f64,
+}
+
+impl Difix {
+    /// Loads the model from a diffusers folder (`unet/`, `vae/`,
+    /// `text_encoder/`, `tokenizer/`) onto the GPU. `half` runs the UNet in
+    /// f16 and the VAE too (its config asks for f32: check for banding).
+    pub fn load(dir: &Path, half: bool) -> Result<Difix> {
+        let device = if cfg!(feature = "cuda") {
+            Device::new_cuda(0)?
+        } else {
+            Device::new_metal(0).unwrap_or(Device::Cpu)
+        };
+        let ids = tokenizer::encode(&dir.join("tokenizer"), PROMPT, 77)?;
+        let clip_cfg = sd::clip::Config::v2_1();
+        let clip = sd::build_clip_transformer(
+            &clip_cfg,
+            dir.join("text_encoder/model.safetensors"),
+            &device,
+            DType::F32,
+        )
+        .context("loading the text encoder")?;
+        let ids = Tensor::new(ids.as_slice(), &device)?.unsqueeze(0)?;
+        let unet_dtype = if half { DType::F16 } else { DType::F32 };
+        let prompt = clip.forward(&ids)?.to_dtype(unet_dtype)?;
+        drop(clip);
+
+        let vae = vae::Vae::load(
+            &dir.join("vae/diffusion_pytorch_model.safetensors"),
+            &device,
+            unet_dtype,
+        )
+        .context("loading the VAE")?;
+        // Only the UNet part of the SD 2.1 config is used; its sizes are
+        // filled in per call from the input.
+        let cfg = sd::StableDiffusionConfig::v2_1(None, None, None);
+        let unet = cfg
+            .build_unet(
+                dir.join("unet/diffusion_pytorch_model.safetensors"),
+                &device,
+                4,
+                false,
+                unet_dtype,
+            )
+            .context("loading the UNet")?;
+        Ok(Difix {
+            device,
+            vae,
+            unet,
+            unet_dtype,
+            prompt,
+        })
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Polishes one image, `[1, 3, h, w]` in -1..1 (h and w multiples of
+    /// 64), returning the same shape.
+    pub fn run(&self, image: &Tensor) -> Result<(Tensor, Timing)> {
+        let (_, c, h, w) = image.dims4()?;
+        if c != 3 || h % 64 != 0 || w % 64 != 0 {
+            bail!("difix wants [1, 3, h, w] with h and w multiples of 64, got {c}x{h}x{w}");
+        }
+        let mut timing = Timing::default();
+        let t0 = std::time::Instant::now();
+        let x = image.to_device(&self.device)?.to_dtype(self.unet_dtype)?;
+        let (z, skips) = self.vae.encode(&x)?;
+        let z = (z.to_dtype(DType::F32)? * SCALING)?;
+        sync(&self.device)?;
+        timing.encode = t0.elapsed().as_secs_f64();
+
+        let t1 = std::time::Instant::now();
+        let eps = self
+            .unet
+            .forward(&z.to_dtype(self.unet_dtype)?, TIMESTEP as f64, &self.prompt)?
+            .to_dtype(DType::F32)?;
+        let a = alpha_bar(TIMESTEP);
+        let x0 = ((z - (eps * (1.0 - a).sqrt())?)? / a.sqrt())?;
+        sync(&self.device)?;
+        timing.unet = t1.elapsed().as_secs_f64();
+
+        let t2 = std::time::Instant::now();
+        let out = self
+            .vae
+            .decode(&(x0 / SCALING)?.to_dtype(self.unet_dtype)?, &skips)?
+            .to_dtype(DType::F32)?
+            .clamp(-1f32, 1f32)?;
+        sync(&self.device)?;
+        timing.decode = t2.elapsed().as_secs_f64();
+        Ok((out, timing))
+    }
+}
+
+fn sync(device: &Device) -> Result<()> {
+    device.synchronize()?;
+    Ok(())
+}
+
+/// Cumulative alpha of the scaled-linear schedule (betas 0.00085 to 0.012
+/// over 1000 steps, linear in their square roots) at step `t`.
+fn alpha_bar(t: usize) -> f64 {
+    let (lo, hi) = (0.00085f64.sqrt(), 0.012f64.sqrt());
+    (0..=t)
+        .map(|i| {
+            let b = lo + (hi - lo) * i as f64 / 999.0;
+            1.0 - b * b
+        })
+        .product()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_bar_matches_the_scaled_linear_schedule() {
+        // diffusers DDPMScheduler(beta_schedule="scaled_linear").alphas_cumprod
+        assert!((alpha_bar(0) - 0.99915).abs() < 1e-6);
+        assert!(
+            (alpha_bar(199) - 0.755_238).abs() < 1e-5,
+            "{}",
+            alpha_bar(199)
+        );
+    }
+}
+
+/// Options for [`polish_files`].
+pub struct Options {
+    pub model: std::path::PathBuf,
+    pub out: std::path::PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub half: bool,
+    /// Temporal smoothing strength, 0 (off) to 1; see [`image::smooth`].
+    pub smooth: f32,
+    /// Take the model's outputs from this folder (`<name>-difix.png`, or
+    /// `<name>.png`) instead of running it, to tune smoothing without the
+    /// GPU.
+    pub fixed: Option<std::path::PathBuf>,
+}
+
+/// Input change (mean absolute, 0-255) at which smoothing stops.
+const SMOOTH_TAU: f32 = 12.0;
+
+/// Polishes PNG frames (sorted by name) into `opts.out`: `<name>.png` the
+/// result and `<name>-pair.png` input above output. Prints the time per
+/// stage and how much each frame changes from the one before, in and out
+/// (more change out than in is flicker the model added).
+pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()> {
+    if opts.width % 64 != 0 || opts.height % 64 != 0 {
+        bail!("width and height must be multiples of 64");
+    }
+    std::fs::create_dir_all(&opts.out)?;
+    let difix = match &opts.fixed {
+        Some(_) => None,
+        None => {
+            let t = std::time::Instant::now();
+            let difix = Difix::load(&opts.model, opts.half)?;
+            println!(
+                "enhance: model loaded in {:.1} s on {:?}",
+                t.elapsed().as_secs_f64(),
+                difix.device()
+            );
+            Some(difix)
+        }
+    };
+    let mut files = inputs.to_vec();
+    files.sort();
+    let mut prev: Option<(image::Rgb, image::Rgb)> = None;
+    let (mut sum_in, mut sum_out, mut pairs) = (0.0, 0.0, 0);
+    let mut total = Timing::default();
+    for (i, path) in files.iter().enumerate() {
+        let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
+        let (fix, timing) = match (&difix, &opts.fixed) {
+            (Some(difix), _) => {
+                let (out, timing) = difix.run(&image::to_tensor(&src, difix.device())?)?;
+                (image::from_tensor(&out)?, timing)
+            }
+            (None, Some(dir)) => {
+                let raw = dir.join(format!("{stem}-difix.png"));
+                let file = if raw.is_file() {
+                    raw
+                } else {
+                    dir.join(format!("{stem}.png"))
+                };
+                let img = image::read_png(&file)?;
+                (image::fit(&img, opts.width, opts.height), Timing::default())
+            }
+            (None, None) => unreachable!("the model is loaded unless --fixed is given"),
+        };
+        let out = match (&prev, opts.smooth > 0.0) {
+            (Some((ps, po)), true) => {
+                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
+                image::smooth(ps, po, &src, &fix, opts.smooth, SMOOTH_TAU)
+            }
+            (None, true) => {
+                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
+                fix
+            }
+            _ => fix,
+        };
+        image::write_png(&opts.out.join(format!("{stem}.png")), &out)?;
+        let mut pair = src.data.clone();
+        pair.extend_from_slice(&out.data);
+        image::write_png(
+            &opts.out.join(format!("{stem}-pair.png")),
+            &image::Rgb {
+                width: src.width,
+                height: src.height * 2,
+                data: pair,
+            },
+        )?;
+        let changed = image::mean_abs_diff(&src, &out);
+        let mut line = format!(
+            "enhance: {stem}: encode {:.0} ms, unet {:.0} ms, decode {:.0} ms, changed {changed:.1}",
+            timing.encode * 1e3,
+            timing.unet * 1e3,
+            timing.decode * 1e3,
+        );
+        if let Some((ps, po)) = &prev {
+            let (di, dout) = (
+                image::mean_abs_diff(ps, &src),
+                image::mean_abs_diff(po, &out),
+            );
+            line += &format!(", step in {di:.1} out {dout:.1}");
+            sum_in += di;
+            sum_out += dout;
+            pairs += 1;
+        }
+        println!("{line}");
+        // The first frame pays for shader compilation; leave it out.
+        if i > 0 || files.len() == 1 {
+            total.encode += timing.encode;
+            total.unet += timing.unet;
+            total.decode += timing.decode;
+        }
+        prev = Some((src, out));
+    }
+    let n = (files.len().max(2) - 1) as f64;
+    println!(
+        "enhance: {} frames, mean encode {:.0} ms, unet {:.0} ms, decode {:.0} ms",
+        files.len(),
+        total.encode / n * 1e3,
+        total.unet / n * 1e3,
+        total.decode / n * 1e3
+    );
+    if pairs > 0 {
+        println!(
+            "enhance: frame-to-frame change in {:.2}, out {:.2} (ratio {:.2})",
+            sum_in / pairs as f64,
+            sum_out / pairs as f64,
+            sum_out / sum_in.max(1e-9)
+        );
+    }
+    Ok(())
+}

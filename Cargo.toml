@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ingest", "apps/tdash"]
+members = ["crates/core", "crates/ingest", "crates/perceive", "crates/splat", "crates/calib", "crates/enhance", "apps/tdash", "apps/viewer"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,26 @@ publish = false
 [workspace.dependencies]
 tdash-core = { path = "crates/core" }
 tdash-ingest = { path = "crates/ingest" }
+tdash-perceive = { path = "crates/perceive" }
+tdash-calib = { path = "crates/calib" }
+tdash-splat = { path = "crates/splat" }
+tdash-enhance = { path = "crates/enhance" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+prost = "0.14"
+# Pinned: Bevy breaks its API between minor versions.
+bevy = { version = "=0.20.1", default-features = false }
+# Row API only; the dataset telemetry is Snappy-compressed.
+parquet = { version = "60", default-features = false, features = ["snap"] }
+
+# Bevy and video decode are unusably slow unoptimised; keep our own crates
+# fast to rebuild and optimise dependencies once.
+# Our own crates: light optimisation so per-pixel loops (road texture) keep
+# up in debug builds, while still compiling fast.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
