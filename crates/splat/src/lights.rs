@@ -16,7 +16,7 @@ use tdash_core::objects::{
     Class, DETECTIONS_FILE, LIGHTS_FILE, Lamp, Light, STAGE_DIR as OBJECTS_DIR,
 };
 use tdash_core::track::Track;
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
@@ -218,7 +218,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track) -> Result<usize> {
             states,
         });
     }
-    fs::write(dir.join(LIGHTS_FILE), serde_json::to_vec_pretty(&lights)?)?;
+    save::write(&dir.join(LIGHTS_FILE), serde_json::to_vec_pretty(&lights)?)?;
     Ok(lights.len())
 }
 

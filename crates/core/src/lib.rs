@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod camera;
 pub mod lanes;
 pub mod objects;
+pub mod save;
 pub mod track;
 pub mod video;
 

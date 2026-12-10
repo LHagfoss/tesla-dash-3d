@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use tdash_core::Camera;
 use tdash_ingest as ingest;
 
+mod check;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -189,6 +191,8 @@ enum Command {
         #[arg(long)]
         secs: Option<f64>,
     },
+    /// Whether every stage of a drive is there, whole and good enough
+    Check { drive: PathBuf },
     /// How far the road as solved lies from the road as drawn
     Road { drive: PathBuf },
     /// Clean a trained splat (faint and huge splats, floaters over our own
@@ -418,6 +422,10 @@ fn main() -> Result<()> {
             tdash_splat::ground::build(&drive, &d, &track, &opts)?;
             Ok(())
         }
+        Command::Check { drive } => match check::run(&drive)? {
+            0 => Ok(()),
+            n => bail!("{n} of the stages are not right"),
+        },
         Command::Road { drive } => {
             let samples = ingest::read_telemetry(&drive)?;
             let track = tdash_core::track::Track::from_samples(&samples);

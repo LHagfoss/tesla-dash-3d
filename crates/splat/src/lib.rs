@@ -19,13 +19,13 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tdash_calib::road::Road;
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, Track};
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
@@ -1031,13 +1031,34 @@ pub fn clean(
         &format!("element vertex {count}\n"),
         &format!("element vertex {kept}\n"),
     );
-    let part = window.join("splat.part");
-    let mut file = BufWriter::new(File::create(&part)?);
+    let done = window.join("splat.ply");
+    save::shrunk("splats", kept, vertices(&done))?;
+    let mut file = save::Part::new(&done)?;
     file.write_all(header.as_bytes())?;
     file.write_all(&out)?;
-    file.flush()?;
-    fs::rename(part, window.join("splat.ply"))?;
+    file.keep()?;
     Ok((kept, count))
+}
+
+/// How many splats a PLY says it holds, if it is whole.
+pub fn vertices(ply: &Path) -> Option<usize> {
+    let mut file = BufReader::new(File::open(ply).ok()?);
+    let (mut count, mut props, mut head) = (None, 0, 0);
+    loop {
+        let mut line = String::new();
+        let n = file.read_line(&mut line).ok()?;
+        head += n as u64;
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["element", "vertex", n] => count = n.parse::<usize>().ok(),
+            ["property", ..] => props += 4,
+            ["end_header"] => break,
+            _ if n == 0 => return None,
+            _ => {}
+        }
+    }
+    let count = count?;
+    let size = fs::metadata(ply).ok()?.len();
+    (size >= head + (count * props) as u64).then_some(count)
 }
 
 /// How closely a trained splat matches the views kept back from training

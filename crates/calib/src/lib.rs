@@ -15,7 +15,7 @@ use std::fs;
 use std::path::Path;
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
 use tdash_core::track::Track;
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::{Fitted, Lens};
 
@@ -30,6 +30,8 @@ use see::{H, KeyFrame, Movers, Trail, W};
 pub const STAGE_DIR: &str = "stages/calib";
 pub const CAMS_FILE: &str = "cams.json";
 pub const POSES_FILE: &str = "poses.json";
+/// A camera that misses by more than this, pixels, spoils what follows.
+const MISS_MAX: f64 = 1.5;
 /// Seconds between pose corrections.
 const KNOT_S: f64 = 0.1;
 
@@ -403,6 +405,13 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     prune(&mut pb, 3.0);
     pb.solve(15, false);
     let miss = report(&pb, &names, "final");
+    if let Some(i) = miss.iter().position(|m| m.1 > 0 && !(m.0 <= MISS_MAX)) {
+        bail!(
+            "{:?} misses by {:.2} px, over {MISS_MAX}: nothing is written",
+            names[i],
+            miss[i].0
+        );
+    }
 
     let (_, up, n) = lean(&pb, &world);
     road(&pb, &world);
@@ -455,20 +464,22 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 c.readout * 1e3,
             );
         }
-        fs::write(out.join(CAMS_FILE), serde_json::to_vec_pretty(&done)?)?;
+        save::write(&out.join(CAMS_FILE), serde_json::to_vec_pretty(&done)?)?;
         let fitted: Vec<Fitted> = done
             .iter()
             .zip(&rig)
             .map(|(c, r)| as_fitted(c, r))
             .collect();
-        fs::write(
-            drive_dir.join(tdash_perceive::objects::MEASURED_RIG),
+        save::write(
+            &drive_dir.join(tdash_perceive::objects::MEASURED_RIG),
             serde_json::to_vec_pretty(&fitted)?,
         )?;
     }
     if !opts.poses_only {
         eprintln!("calib: now refine the car's motion where splats go (--poses-only)");
-        let _ = fs::remove_file(out.join(POSES_FILE));
+        // Found with the old cameras, so no use with these.
+        let old = out.join(POSES_FILE);
+        let _ = fs::rename(&old, old.with_extension("json.prev"));
         return Ok(());
     }
     let mut poses: Poses = fs::read(out.join(POSES_FILE))
@@ -494,7 +505,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
         });
     }
     poses.windows.sort_by(|a, b| a.from.total_cmp(&b.from));
-    fs::write(out.join(POSES_FILE), serde_json::to_vec(&poses)?)?;
+    save::write(&out.join(POSES_FILE), serde_json::to_vec(&poses)?)?;
     Ok(())
 }
 

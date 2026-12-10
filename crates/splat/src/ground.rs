@@ -32,7 +32,7 @@ use std::time::Instant;
 use tdash_calib::{Calibrated, road::Road};
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
 use tdash_core::track::{Pose, Track};
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::{Fitted, Mount};
 
@@ -229,8 +229,10 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
     let mut dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
     dets.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
     let out = drive_dir.join(STAGE_DIR);
-    let tiles_dir = out.join(TILES_DIR);
-    let wide_dir = out.join(WIDE_DIR);
+    // Built beside the old one, which it replaces when it is whole.
+    let part = out.join("part");
+    let tiles_dir = part.join(TILES_DIR);
+    let wide_dir = part.join(WIDE_DIR);
     for dir in [&tiles_dir, &wide_dir] {
         if dir.is_dir() {
             fs::remove_dir_all(dir)?;
@@ -356,8 +358,20 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         tiles: list,
         wide: write_wide(&wide, &wide_dir)?,
     };
-    fs::write(
-        out.join(MANIFEST_FILE),
+    let old = fs::read(out.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok());
+    save::shrunk("road tiles", written.len(), old.map(|o| o.tiles.len()))?;
+    for name in [TILES_DIR, WIDE_DIR] {
+        let dir = out.join(name);
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::rename(part.join(name), dir)?;
+    }
+    fs::remove_dir_all(&part)?;
+    save::write(
+        &out.join(MANIFEST_FILE),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     eprintln!(

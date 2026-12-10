@@ -7,15 +7,15 @@ use crate::kalman::{Cue, Meas, Tracker};
 use crate::rig::glam_lite::Vec3;
 use crate::rig::{self, Mount};
 use anyhow::{Context, Result, bail};
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 use tdash_core::camera::FrontCalib;
 use tdash_core::objects::{Class, DETECTIONS_FILE, Placed, STAGE_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, Track};
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 
 pub struct Options {
     pub model: PathBuf,
@@ -72,7 +72,9 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
 
     let dir = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&dir)?;
-    let mut raw = BufWriter::new(File::create(dir.join(DETECTIONS_FILE))?);
+    let dets_path = dir.join(DETECTIONS_FILE);
+    let mut raw = save::Part::new(&dets_path)?;
+    let mut boxes_n = 0;
     let mut placed: Vec<Placed> = Vec::new();
     let frame_len = side * side * 3;
     let mut buf = vec![0u8; frame_len];
@@ -174,6 +176,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                     }
                     serde_json::to_writer(&mut raw, &p)?;
                     raw.write_all(b"\n")?;
+                    boxes_n += 1;
                     if !p.unplaced {
                         step.push(p);
                     }
@@ -196,7 +199,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             let _ = f.child.wait();
         }
     }
-    raw.flush()?;
+    save::shrunk("boxes", boxes_n, save::lines(&dets_path))?;
+    raw.keep()?;
     eprintln!(
         "objects: {images} images in {:.0} s ({:.0} ms each), {placed_n} placed boxes",
         started.elapsed().as_secs_f64(),
@@ -325,7 +329,7 @@ fn write_tracks(
             lens: c.mount.lens,
         })
         .collect();
-    fs::write(dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
+    save::write(&dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
 
     let tracker = run_tracker(&placed, cams, track);
     if let Some(path) = std::env::var_os("TDASH_DUMP_TRACKING") {
@@ -364,7 +368,12 @@ fn write_tracks(
         rate_hz: opts.rate_hz,
         tracks,
     };
-    fs::write(dir.join(TRACKS_FILE), serde_json::to_vec(&out)?)?;
+    let path = dir.join(TRACKS_FILE);
+    let old = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Tracks>(&b).ok());
+    save::shrunk("tracks", n, old.map(|o| o.tracks.len()))?;
+    save::write(&path, serde_json::to_vec(&out)?)?;
     if !durations.is_empty() {
         eprintln!(
             "objects: {n} tracks, lasting {:.1} s median, {:.1} s at p90",

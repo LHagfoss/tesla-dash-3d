@@ -7,10 +7,10 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use tdash_core::Drive;
 use tdash_core::objects::{
     Class, DETECTIONS_FILE, ObjectTrack, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks,
 };
+use tdash_core::{Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
@@ -90,7 +90,7 @@ pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
             .map(|s| vivid(middle(s)));
         n += usize::from(t.paint.is_some());
     }
-    fs::write(&path, serde_json::to_vec(&tracks)?)?;
+    save::write(&path, serde_json::to_vec(&tracks)?)?;
     Ok(n)
 }
 

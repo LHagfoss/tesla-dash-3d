@@ -36,7 +36,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::Track;
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 
 pub const STAGE_DIR: &str = "stages/plants";
 pub const PLANTS_FILE: &str = "plants.json";
@@ -249,8 +249,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     let surround = road.clear_cells(surround_cells(&around));
     let sdir = drive_dir.join(SURROUND_DIR);
     fs::create_dir_all(&sdir)?;
-    fs::write(
-        sdir.join(SURROUND_FILE),
+    save::write(
+        &sdir.join(SURROUND_FILE),
         serde_json::to_vec(&serde_json::json!({ "cell_m": CELL_M, "cells": surround }))?,
     )?;
     eprintln!(
@@ -261,7 +261,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     let plants = road.clear_plants(pick(&grid));
     let dir = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join(PLANTS_FILE), serde_json::to_vec_pretty(&plants)?)?;
+    save::write(&dir.join(PLANTS_FILE), serde_json::to_vec_pretty(&plants)?)?;
     let trees = plants.iter().filter(|p| p.kind == Kind::Tree).count();
     eprintln!(
         "plants: {trees} trees and {} bushes from {frames} frames in {:.0} s, into {}",
@@ -441,7 +441,7 @@ pub fn tidy(drive_dir: &Path, track: &Track) -> Result<()> {
     let plants: Vec<Plant> = serde_json::from_slice(&fs::read(&path)?)?;
     let before = plants.len();
     let plants = road.clear_plants(plants);
-    fs::write(&path, serde_json::to_vec_pretty(&plants)?)?;
+    save::write(&path, serde_json::to_vec_pretty(&plants)?)?;
     let path = drive_dir.join(SURROUND_DIR).join(SURROUND_FILE);
     let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     let cells: Vec<[i64; 6]> = serde_json::from_value(doc["cells"].take())?;
@@ -453,7 +453,7 @@ pub fn tidy(drive_dir: &Path, track: &Track) -> Result<()> {
         cells_before - cells.len()
     );
     doc["cells"] = serde_json::to_value(cells)?;
-    fs::write(&path, serde_json::to_vec(&doc)?)?;
+    save::write(&path, serde_json::to_vec(&doc)?)?;
     Ok(())
 }
 
