@@ -8,8 +8,8 @@ Updated: 2026-12-10
 ## Where we are
 
 Goal agreed with the user: offline processing plus the viewer as close to the
-in-car "generative" view as we can get; live input later. Everything is on
-`feat/splat-calibration` (the whole stack; nothing is merged to `main`).
+in-car "generative" view as we can get; live input later. The stack is
+merged to `main` (PR #1); new work continues on `feat/splat-calibration`.
 
 The day drive (`data/drives/cfahlgren1`, public, CC BY 4.0, Model Y HW4, six
 cameras, 5 min) now shows the real street from the chase camera where it has

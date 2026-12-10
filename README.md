@@ -93,6 +93,6 @@ More: [status](docs/STATUS.md), [plan](docs/PLAN.md), and the
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), simplified and
   repainted.
 - Inspired by [dashsplat](https://github.com/R44VC0RP/dashsplat).
-- Our code is Apache-2.0. The diffusion model ([Difix](https://huggingface.co/nvidia/difix))
+- Our code is [Apache-2.0](LICENSE). The diffusion model ([Difix](https://huggingface.co/nvidia/difix))
   is for research and non-commercial use only. Everything else we use is in
   [THIRD_PARTY.md](THIRD_PARTY.md).
