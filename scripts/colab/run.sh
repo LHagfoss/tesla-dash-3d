@@ -24,7 +24,7 @@ for t in "$@"; do
 	[ -f $D/stages/splat/$n/.whole ] && continue
 	say window $n
 	sh scripts/splat-drive.sh $D 30 15000 "$t" $((t + 30)) || { say FAIL $n; continue; }
-	keep splat-$n splat/$n/splat.ply splat/$n/origin.json
+	keep splat-$n splat/$n/splat.ply splat/$n/raw.ply splat/$n/origin.json
 	keep calib calib
 	say DONE $n
 done

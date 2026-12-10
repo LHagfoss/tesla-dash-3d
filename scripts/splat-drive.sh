@@ -12,7 +12,8 @@
 #                                    the one-line mask fix in crates/splat/
 #                                    REPORT.md, or masks leave white frames)
 #   4. tdash splat-clean             <window>/splat.ply, which the viewer
-#                                    streams in
+#                                    streams in; raw.ply stays, to clean
+#                                    again without training again
 # Windows trained this way (marked by .whole) are skipped, so it can be
 # stopped and started again. QUIET_DUTY (percent, default 55) is the share
 # of the time the GPU works: 100 is fastest and loudest. Needs Brush built
@@ -57,8 +58,8 @@ while [ "$t" -lt "$to" ]; do
 		--background-color 0.651 0.671 0.682 --background-noise-strength 0 \
 		--export-every "$iters" --export-path "./{dataset}/" >"$name/brush.log" 2>&1)
 	echo "splat-drive: $name: clean $(date +%H:%M)"
-	"$tdash" splat-clean "$drive" "$win" "$win/export_$iters.ply"
-	rm -f "$win/export_$iters.ply"
+	mv "$win/export_$iters.ply" "$win/raw.ply"
+	"$tdash" splat-clean "$drive" "$win" "$win/raw.ply"
 	touch "$win/.whole"
 	t=$((t + secs))
 done
