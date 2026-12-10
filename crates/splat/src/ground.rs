@@ -21,6 +21,7 @@
 //! edge, column 0 its west edge.
 
 use crate::relief::{Heights, Relief, Shadow};
+use crate::walls::{self, Canvas, Wall};
 use crate::{read_detections, write_png};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -170,6 +171,9 @@ pub struct Manifest {
     /// The same of the coarse ground.
     #[serde(default)]
     pub wide: Vec<[i32; 2]>,
+    /// What stands along the road, one picture each in `walls/`.
+    #[serde(default)]
+    pub walls: Vec<Wall>,
 }
 
 pub struct Options {
@@ -184,7 +188,7 @@ pub(crate) struct Cam {
     /// Camera axes (right, down, forward) in the car frame.
     axes: [[f64; 3]; 3],
     pos: [f64; 3],
-    focal: f64,
+    pub(crate) focal: f64,
     pub(crate) w: u32,
     pub(crate) h: u32,
     /// Source pixels to working pixels.
@@ -192,12 +196,12 @@ pub(crate) struct Cam {
     /// Our own car in this camera's image, at 1/8 size.
     pub(crate) still: Vec<bool>,
     /// Gain per channel that matches this camera to the front.
-    gain: [f32; 3],
-    trust: f32,
+    pub(crate) gain: [f32; 3],
+    pub(crate) trust: f32,
     /// The measured camera (`tdash calibrate`), and where it was and how it
     /// was turned for the frame at hand.
     exact: Option<Calibrated>,
-    view: Option<([f64; 3], [[f64; 3]; 3])>,
+    pub(crate) view: Option<([f64; 3], [[f64; 3]; 3])>,
     /// The ground hidden from it in that frame.
     shadow: Option<Shadow>,
     /// Gain per channel that takes this camera's own tint out, once enough
@@ -265,9 +269,17 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         eprintln!("ground: cameras not calibrated (`tdash calibrate`)");
     }
 
-    let stands = Relief::load(drive_dir).map(|r| Heights::new(&r, track));
+    let mut stands = Relief::load(drive_dir).map(|r| Heights::new(&r, track));
     if stands.is_none() {
         eprintln!("ground: what stands up is not known (`tdash relief`)");
+    }
+    let mut canvases = Vec::new();
+    if let (Some(s), Some((_, poses))) = (&mut stands, &found) {
+        for w in walls::find(s, track, poses, opts.from, end) {
+            w.spots().for_each(|[e, n, up]| s.raise(e, n, up));
+            canvases.push(Canvas::new(w));
+        }
+        eprintln!("ground: {} stretches of wall", canvases.len());
     }
 
     let started = Instant::now();
@@ -322,6 +334,9 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
                 cam.untint(&mut rgb);
                 cells += lay(cam, &rgb, &mask, road, &pose, t, &SHARP, &mut tiles);
                 lay(cam, &rgb, &mask, road, &pose, t, &WIDE, &mut wide);
+                for c in &mut canvases {
+                    c.lay(cam, &rgb, &mask, road);
+                }
                 frames += 1;
             }
             if !alive {
@@ -371,12 +386,13 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         tile_m: TILE_M,
         tiles: list,
         wide: write_wide(&wide, &wide_dir)?,
+        walls: walls::write(&canvases, &part.join(walls::DIR))?,
     };
     let old = fs::read(out.join(MANIFEST_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok());
     save::shrunk("road tiles", written.len(), old.map(|o| o.tiles.len()))?;
-    for name in [TILES_DIR, WIDE_DIR] {
+    for name in [TILES_DIR, WIDE_DIR, walls::DIR] {
         let dir = out.join(name);
         if dir.is_dir() {
             fs::remove_dir_all(&dir)?;
@@ -453,7 +469,7 @@ impl Cam {
 
     /// Where a spot on the road (metres east, north and up) lands in the
     /// working image, by the measured camera and motion.
-    fn seen(&self, e: f64, n: f64, up: f64) -> Option<(f32, f32)> {
+    pub(crate) fn seen(&self, e: f64, n: f64, up: f64) -> Option<(f32, f32)> {
         let (p, a) = self.view.as_ref()?;
         let c = self.exact.as_ref()?;
         let q = tdash_calib::ba::apply_t(a, [e - p[0], n - p[1], up - p[2]]);
@@ -461,6 +477,18 @@ impl Cam {
         let [u, v] = tdash_calib::ba::lens(&c.cam().p, q)?.map(|x| x * z);
         (u >= 0.0 && v >= 0.0 && u < f64::from(self.w) - 1.0 && v < f64::from(self.h) - 1.0)
             .then_some((u as f32, v as f32))
+    }
+
+    /// How far a pixel is trusted, by where in the image it is.
+    pub(crate) fn border(&self, u: f32, v: f32) -> f32 {
+        let (w, h) = (self.w as f32, self.h as f32);
+        let edge = (u.min(w - u).min(v).min(h - v) / (BORDER * w)).min(1.0);
+        let low = if self.fitted.camera == Camera::Front {
+            ((HOOD_V - v / h) / HOOD_FADE).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        edge * edge * low
     }
 
     /// Where the car-frame point (forward, left, up) lands in the working
@@ -808,7 +836,6 @@ fn observe(
     let r1 = (row(nmin) + 1.0).clamp(0.0, px as f64) as usize;
     let mut out = Vec::new();
     let (w, h) = (cam.w as usize, cam.h as usize);
-    let border = BORDER * cam.w as f32;
     let height = cam.pos[2] as f32;
     for r in r0..r1 {
         let n = tn + TILE_M - (r as f64 + 0.5) * cell;
@@ -854,18 +881,10 @@ fn observe(
             if ppm < grid.min_ppm {
                 continue;
             }
-            let edge = (u.min(cam.w as f32 - u).min(v).min(cam.h as f32 - v) / border).min(1.0);
-            let low = if cam.fitted.camera == Camera::Front {
-                ((HOOD_V - v / cam.h as f32) / HOOD_FADE).clamp(0.05, 1.0)
-            } else {
-                1.0
-            };
             let weight = (ppm.min(grid.sharp_ppm) / grid.sharp_ppm).powi(SHARP_POWER)
-                * edge
-                * edge
+                * cam.border(u, v)
                 * fade
                 * fade
-                * low
                 * cam.trust;
             if weight < grid.min_weight {
                 continue;
@@ -876,7 +895,7 @@ fn observe(
     out
 }
 
-fn bilinear(rgb: &[u8], w: usize, u: f32, v: f32) -> [f32; 3] {
+pub(crate) fn bilinear(rgb: &[u8], w: usize, u: f32, v: f32) -> [f32; 3] {
     let (x, y) = (u.floor(), v.floor());
     let (fx, fy) = (u - x, v - y);
     let (x, y) = (x as usize, y as usize);

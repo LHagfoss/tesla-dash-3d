@@ -10,6 +10,7 @@ tdash-core.workspace = true
 tdash-ingest.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 png = "0.18"
 # JPEG strips for scrubbing; Bevy brings the same versions.

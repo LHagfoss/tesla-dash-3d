@@ -34,6 +34,7 @@ pub mod lights;
 pub mod paint;
 pub mod refs;
 pub mod relief;
+pub mod walls;
 
 pub const STAGE_DIR: &str = "stages/splat";
 /// Where a window sits in the world, next to its `transforms.json`.

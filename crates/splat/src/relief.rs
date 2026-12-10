@@ -162,8 +162,23 @@ impl Heights {
 
     /// How high what stands here is, metres; zero on bare or unseen ground.
     pub fn at(&self, e: f64, n: f64) -> f64 {
+        self.seen(e, n).unwrap_or(0.0)
+    }
+
+    /// The same, or nothing where nothing was seen.
+    pub fn seen(&self, e: f64, n: f64) -> Option<f64> {
         let (i, j) = cell_of(e, n);
-        self.cell(i, j).map_or(0.0, |h| f64::from(h) / 10.0)
+        self.cell(i, j).map(|h| f64::from(h) / 10.0)
+    }
+
+    /// Notes that something this high stands here.
+    pub fn raise(&mut self, e: f64, n: f64, up: f64) {
+        let (i, j) = cell_of(e, n);
+        let (x, y) = (i - self.east, j - self.north);
+        if x >= 0 && y >= 0 && (x as usize) < self.cols && (y as usize) < self.rows {
+            let h = &mut self.up[y as usize * self.cols + x as usize];
+            *h = (*h % UNSEEN).max((up * 10.0) as u8);
+        }
     }
 
     /// What a camera this high over the road at a spot cannot see.
