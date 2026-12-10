@@ -126,10 +126,17 @@ struct Layout {
     head_h: f32,
 }
 
+/// The material that shows a stand-in's own colour.
+#[derive(Component)]
+struct Bodywork(Handle<StandardMaterial>);
+
+/// Bodywork of vehicles whose colour is not known.
+const PLAIN: Color = Color::srgb(0.32, 0.33, 0.35);
+
 const STAND_IN: car::Paint = car::Paint {
-    color: Color::srgb(0.07, 0.075, 0.085),
+    color: PLAIN,
     metallic: 0.0,
-    clearcoat: 0.15,
+    clearcoat: 0.5,
 };
 
 fn setup(
@@ -142,27 +149,69 @@ fn setup(
         return;
     }
     for _ in 0..CARS {
-        commands
-            .spawn((Pooled(Kind::Car), Transform::default(), Visibility::Hidden))
-            .with_children(|c| {
-                car::spawn(c, &car::SALOON, &STAND_IN, &mut meshes, &mut materials);
-            });
+        let mut paint = None;
+        let mut car = commands.spawn((Pooled(Kind::Car), Transform::default(), Visibility::Hidden));
+        car.with_children(|c| {
+            let lamps = car::spawn(c, &car::SALOON, &STAND_IN, &mut meshes, &mut materials);
+            paint = Some(lamps.paint);
+        });
+        if let Some(p) = paint {
+            car.insert(Bodywork(p));
+        }
     }
     let matte = materials.add(StandardMaterial {
         base_color: Color::srgb(0.16, 0.165, 0.175),
         perceptual_roughness: 0.55,
         ..default()
     });
+    let screen = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.02, 0.025, 0.03),
+        perceptual_roughness: 0.1,
+        ..default()
+    });
     // Unit block, scaled per object; its base sits on the ground.
     let block = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
     for _ in 0..BIGS {
+        let paint = materials.add(StandardMaterial {
+            base_color: PLAIN,
+            perceptual_roughness: 0.5,
+            ..default()
+        });
+        // A box body, a lower cab in front of it, and the dark gap with
+        // the wheels underneath, as shares of the length, width, height.
         commands
-            .spawn((Pooled(Kind::Big), Transform::default(), Visibility::Hidden))
-            .with_child((
-                Mesh3d(block.clone()),
-                MeshMaterial3d(matte.clone()),
-                Transform::from_xyz(0.0, 0.5, 0.0),
-            ));
+            .spawn((
+                Pooled(Kind::Big),
+                Bodywork(paint.clone()),
+                Transform::default(),
+                Visibility::Hidden,
+            ))
+            .with_children(|b| {
+                for (mat, at, size) in [
+                    (
+                        &paint,
+                        Vec3::new(0.0, 0.58, 0.12),
+                        Vec3::new(1.0, 0.84, 0.76),
+                    ),
+                    (
+                        &paint,
+                        Vec3::new(0.0, 0.42, -0.38),
+                        Vec3::new(0.9, 0.5, 0.24),
+                    ),
+                    (
+                        &screen,
+                        Vec3::new(0.0, 0.6, -0.4),
+                        Vec3::new(0.86, 0.22, 0.17),
+                    ),
+                    (&matte, Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.82, 0.2, 0.9)),
+                ] {
+                    b.spawn((
+                        Mesh3d(block.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_translation(at).with_scale(size),
+                    ));
+                }
+            });
     }
     let capsule = meshes.add(Capsule3d::new(0.25, 1.2));
     for _ in 0..SMALLS {
@@ -438,6 +487,8 @@ fn draw(
     mut pool: Query<(Entity, &Pooled, &mut Transform, &mut Visibility)>,
     props: Query<&Parts>,
     mut part_tf: Query<&mut Transform, Without<Pooled>>,
+    bodies: Query<&Bodywork>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     if objects.tracks.is_empty() {
         return;
@@ -482,7 +533,17 @@ fn draw(
             continue;
         }
         if let Some(i) = free.iter().position(|f| f.1 == *kind) {
-            objects.shown.insert(*id, free.swap_remove(i).0);
+            let e = free.swap_remove(i).0;
+            objects.shown.insert(*id, e);
+            let colour = objects.tracks.iter().find(|t| t.id == *id);
+            let colour = colour
+                .and_then(|t| t.paint)
+                .map_or(PLAIN, |[r, g, b]| Color::srgb_u8(r, g, b));
+            if let Ok(body) = bodies.get(e)
+                && let Some(mut m) = materials.get_mut(&body.0)
+            {
+                m.base_color = colour;
+            }
         }
     }
     for (_, _, _, mut vis) in &mut pool {
@@ -575,6 +636,7 @@ mod tests {
             score: 0.9,
             size: None,
             elev: None,
+            paint: None,
             points: vec![pt(10.0), pt(11.0), pt(12.0), pt(15.0), pt(16.0)],
         };
         // Before start edge: hidden.

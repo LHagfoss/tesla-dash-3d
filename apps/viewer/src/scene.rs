@@ -9,6 +9,7 @@ use crate::glass::{self, GlassMaterial};
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Exposure;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::atmosphere::ScatteringMedium;
 use bevy::light::{
     Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, NotShadowCaster,
@@ -312,8 +313,10 @@ pub fn setup(
                 },
             ));
         } else if look.overcast {
+            // The road and the splats are photographs, already graded.
             cam.insert((
                 Exposure::OVERCAST,
+                Tonemapping::None,
                 EnvironmentMapLight {
                     intensity: 4500.0,
                     ..EnvironmentMapLight::hemispherical_gradient(

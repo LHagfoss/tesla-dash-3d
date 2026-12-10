@@ -470,6 +470,7 @@ impl Tracker {
                 score: o.score_sum / o.steps.len() as f32,
                 size,
                 elev: median(&o.elevs).filter(|_| !class.on_ground()),
+                paint: None,
                 points,
             });
         }

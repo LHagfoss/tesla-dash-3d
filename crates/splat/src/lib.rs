@@ -29,6 +29,7 @@ use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
 pub mod ground;
+pub mod paint;
 
 pub const STAGE_DIR: &str = "stages/splat";
 /// Where a window sits in the world, next to its `transforms.json`.
@@ -843,7 +844,7 @@ impl Default for CleanOptions {
             hang: 4.2,
             max_dist: 120.0,
             min_height: 0.3,
-            road: 9.0,
+            road: 14.0,
             max_stretch: 8.0,
         }
     }

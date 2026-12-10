@@ -724,6 +724,7 @@ mod tests {
             score: 0.9,
             size: None,
             elev: None,
+            paint: None,
             points,
         }
     }

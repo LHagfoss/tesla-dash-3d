@@ -117,17 +117,17 @@ pub struct Options {
 }
 
 /// One camera ready for projection at the working width.
-struct Cam {
-    fitted: Fitted,
+pub(crate) struct Cam {
+    pub(crate) fitted: Fitted,
     mount: Mount,
     /// Camera axes (right, down, forward) in the car frame.
     axes: [[f64; 3]; 3],
     pos: [f64; 3],
     focal: f64,
-    w: u32,
-    h: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
     /// Source pixels to working pixels.
-    k: f32,
+    pub(crate) k: f32,
     /// Our own car in this camera's image, at 1/8 size.
     still: Vec<bool>,
     /// Gain per channel that matches this camera to the front.
@@ -266,8 +266,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
             })?;
         }
         for f in feeds.iter_mut().flatten() {
-            let _ = f.child.kill();
-            let _ = f.child.wait();
+            f.close();
         }
     }
     flush(&mut tiles, &mut written, &tiles_dir, |_, _| true)?;
@@ -297,7 +296,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
 }
 
 impl Cam {
-    fn new(fitted: Fitted) -> Cam {
+    pub(crate) fn new(fitted: Fitted) -> Cam {
         let k = WIDTH as f32 / fitted.width;
         let (w, h) = (WIDTH, (fitted.height * k / 2.0).round() as u32 * 2);
         let mount = fitted.mount();
@@ -336,7 +335,7 @@ impl Cam {
 
     /// Takes the camera's own tint out of a frame: an overcast sky is grey,
     /// so what it is tinted with is the camera's.
-    fn untint(&mut self, rgb: &mut [u8]) {
+    pub(crate) fn untint(&mut self, rgb: &mut [u8]) {
         if self.white.is_none() {
             let sky = crate::open_sky(rgb, &self.rise, self.w as usize);
             self.white = crate::mean_of(rgb, &sky).map(crate::grey_gain);
@@ -401,7 +400,7 @@ impl Cam {
     }
 }
 
-struct Feed {
+pub(crate) struct Feed {
     child: Child,
     out: BufReader<ChildStdout>,
     start: f64,
@@ -409,7 +408,7 @@ struct Feed {
 }
 
 impl Feed {
-    fn open(set: &tdash_core::ClipSet, cam: &Cam, from: f64) -> Result<Option<Feed>> {
+    pub(crate) fn open(set: &tdash_core::ClipSet, cam: &Cam, from: f64) -> Result<Option<Feed>> {
         let Some(file) = set.files.iter().find(|f| f.camera == cam.fitted.camera) else {
             return Ok(None);
         };
@@ -446,8 +445,13 @@ impl Feed {
         }))
     }
 
+    pub(crate) fn close(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     /// The next frame into `rgb` and its drive time.
-    fn next(&mut self, rgb: &mut Vec<u8>, cam: &Cam) -> Result<Option<f64>> {
+    pub(crate) fn next(&mut self, rgb: &mut Vec<u8>, cam: &Cam) -> Result<Option<f64>> {
         rgb.resize((cam.w * cam.h * 3) as usize, 0);
         if self.out.read_exact(rgb).is_err() {
             return Ok(None);

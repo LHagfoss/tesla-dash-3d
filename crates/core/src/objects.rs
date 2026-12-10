@@ -108,6 +108,9 @@ pub struct ObjectTrack {
     /// lights and signs up on poles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elev: Option<f32>,
+    /// Colour of a vehicle's bodywork (sRGB), when it was seen well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<[u8; 3]>,
     /// Time ordered, at the detection rate.
     pub points: Vec<TrackPoint>,
 }

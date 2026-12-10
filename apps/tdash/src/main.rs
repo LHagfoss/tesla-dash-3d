@@ -47,6 +47,9 @@ enum Command {
         #[arg(long)]
         secs: Option<f64>,
     },
+    /// Give the tracked vehicles their own colours, from the footage
+    /// (again after `tdash objects`, with or without `--retrack`)
+    Paint { drive: PathBuf },
     /// Detect cars, trucks, cyclists and people on every camera (RF-DETR),
     /// place them on the road and track them, into `stages/objects/`
     Objects {
@@ -201,6 +204,12 @@ fn main() -> Result<()> {
             let d = ingest::read_drive(&drive)?;
             let opts = tdash_perceive::lanes::Options { model, from, secs };
             tdash_perceive::lanes::run(&drive, &d, &opts)?;
+            Ok(())
+        }
+        Command::Paint { drive } => {
+            let d = ingest::read_drive(&drive)?;
+            let n = tdash_splat::paint::run(&drive, &d)?;
+            println!("{n} vehicles have their colour");
             Ok(())
         }
         Command::Objects {

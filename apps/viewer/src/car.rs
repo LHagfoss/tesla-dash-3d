@@ -149,6 +149,7 @@ pub fn body_meshes(shape: &Shape) -> (Mesh, Mesh) {
 /// Paint and lamp materials of a car, so systems can change them.
 #[derive(Component, Clone)]
 pub struct CarLamps {
+    pub paint: Handle<StandardMaterial>,
     pub brake: Handle<StandardMaterial>,
     pub blink_left: Handle<StandardMaterial>,
     pub blink_right: Handle<StandardMaterial>,
@@ -199,7 +200,7 @@ pub fn spawn(
         reflectance: 0.6,
         ..default()
     });
-    parent.spawn((Mesh3d(meshes.add(body)), MeshMaterial3d(paint)));
+    parent.spawn((Mesh3d(meshes.add(body)), MeshMaterial3d(paint.clone())));
     parent.spawn((Mesh3d(meshes.add(glass)), MeshMaterial3d(glass_mat)));
 
     let tyre = materials.add(StandardMaterial {
@@ -273,6 +274,7 @@ pub fn spawn(
         })
     };
     let lamps = CarLamps {
+        paint,
         brake: lamp(materials, Color::srgb(0.3, 0.015, 0.02)),
         blink_left: lamp(materials, Color::srgb(0.3, 0.16, 0.02)),
         blink_right: lamp(materials, Color::srgb(0.3, 0.16, 0.02)),
