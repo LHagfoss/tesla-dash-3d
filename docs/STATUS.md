@@ -7,160 +7,65 @@ Updated: 2026-12-10
 
 ## Where we are
 
-- M1 (ingest) and M2 (replay viewer) work on two public drives. Branch
-  `feat/viewer-replay` (on top of `feat/ingest-sei-telemetry`; neither merged
-  to `main` yet).
-- `tdash ingest <folder>` reads either TeslaCam clips (SEI telemetry from the
-  MP4s) or a dataset folder (`videos/metadata.jsonl` +
-  `data/telemetry.parquet`, auto-detected) and writes
-  `data/drives/<id>/{drive.json,telemetry.jsonl}`. Also `tdash info`,
-  `tdash probe`.
-- `crates/core/src/track.rs`: ego path from speed and heading, pulled toward
-  GPS when present.
-- `cargo run -p tdash-viewer -- data/drives/<id> [--start s]`: Bevy 0.20.1
-  window with the car on its path, lane ribbon, chase/orbit/top views, an
-  overlay, a timeline and a synced camera panel (ffmpeg). Keys and numbers in
-  `apps/viewer/REPORT.md`.
-- Drives on disk (git-ignored):
-  - `data/samples/public/cfahlgren1/` (Hugging Face
-    `cfahlgren1/tesla-fsd-drive-5min`, CC BY 4.0): day, HW4, 6 cameras,
-    5 min, FSD, no GPS. Telemetry and all six cameras downloaded (1.7 GB).
-  - `data/samples/public/tayzak/` (`TayZak/TeslaClip`, no licence, local
-    only): night, HW3, 4 cameras, 30 s, SEI + GPS.
-  - Ingested: `data/drives/cfahlgren1`, `data/drives/2025-12-21_20-59-54`.
-- First Bevy build takes about 7.5 min (deps at opt-level 2), then seconds.
-
-## M3a lanes and M3b objects (branch `feat/perceive-openpilot-lanes`, on `feat/viewer-look`)
-
-- `tdash lanes data/drives/<id>`: openpilot's driving model (MIT) on the
-  front camera, 20 Hz, 10.5 ms a step, 5 min drive in 64 s, into
-  `stages/lanes/`. Lanes 3.1 m wide (median) on both public drives.
-- `tdash objects data/drives/<id>`: RF-DETR (Apache-2.0; nano by default,
-  medium on the day drive: 38 min, a third more cars) on all six
-  cameras at 5 Hz (CPU; CoreML was slower),
-  boxes placed on the road with the HW4 rig from dashsplat's report, into
-  `stages/objects/`. v2 (after "cars jump and spawn behind me"): range
-  from road contact and car height, tilt/roll/range self-calibrated per
-  camera per drive (left repeater was 3.7° off on this car), Kalman
-  tracking across cameras with backward smoothing. Cars born within 15 m
-  of us 190 to 22, jitter 6.5 to 0.6 m/s², heading jumps 273 to 0.
-  `--retrack` redoes calibration and tracking in about a second.
-- Viewer: lane lines and road edges (`L`), per-track sized stand-ins for
-  cars, trucks and people (`O`) that ease in/out over 0.4 s, and road
-  surface built from the model's edges plus the opposite carriageway from
-  oncoming tracks (`apps/viewer/src/road.rs`). Numbers:
-  `crates/perceive/REPORT.md`, `apps/viewer/REPORT.md`; models:
-  `THIRD_PARTY.md`.
-- Only the day drive has objects; the night drive is HW3 (no rig yet).
-
-## M5 start: street furniture and splats (branch `feat/scene-props-splats`, on the above)
-
-- Traffic lights, stop signs and hydrants are kept, placed from their size
-  and height (lights at a median 5.0 m), drawn as lights on poles or mast
-  arms, signs and hydrants. 79 light, 25 sign, 15 hydrant tracks.
-- `tdash splat-prep <drive> --from 150 --secs 30` writes a Brush training
-  set (`crates/splat`, numbers in its `REPORT.md`); Brush is built in
-  `~/code/brush`; the viewer draws trained windows (`S`).
-
-## Look pass (branch `feat/viewer-look`, 2026-12-09)
-
-- Look pass and camera on the road work:
-  - Procedural saloon (`apps/viewer/src/car.rs`).
-  - Daytime sky, sun shadows, bloom, ambient occlusion and anti-aliasing;
-    a night look picked from the clip time (checked on the night drive).
-  - Inter overlay on borderless grey frosted glass (`glass.rs`: a 1/16-size
-    backdrop camera, a 3.5-texel blur, fully desaturated, 60 % dark tint in
-    `glass.wgsl`), cards with a 10 px radius. The title bar is see-through (macOS; it still drags
-    the window), so the top cards sit 40 px down. The player is a compact
-    600 px card at the bottom right: play glyph, times, a 10 px rounded
-    timeline (16 px only while dragging, with a time tip) with assisted
-    stretches in blue, and icon buttons for speed (gauge, the speed shown
-    beside it when not 1x) and view (car, orbit or top icon), each with a
-    hover tip. A keys box sits bottom left; hidden, it is a keyboard-icon
-    "Keys H" pill. Clicking the video opens a gapless 3x2 grid of all
-    cameras playing live (six 384 px ffmpeg feeds, stopped when the grid
-    closes), laid out as they sit on the car; it fades and scales in, each
-    tile fades in on its first frame, and the rear camera is zoomed 1.35x
-    (grid and video card); clicks in the first 0.5 s
-    after opening are ignored so a double click does not pick. Scrubbing
-    holds playback; `VideoFeed::seek` keeps only the latest seek while
-    ffmpeg is still starting (up to 400 ms). The video card resizes from
-    its bottom-left corner; its width and the key help toggle persist in
-    `~/.config/tdash/viewer.conf` (`prefs.rs`).
-  - Front video projected onto the road, plus a world-tile road texture
-    (`groundcam.rs`).
-  - Camera (`camera.rs`): smoothed orbit; pan grabs the ground under the
-    cursor (right drag, or trackpad two-finger scroll) and is kept in world
-    space; zoom with pinch, a mouse wheel or Cmd/Ctrl + scroll. Chase eases back behind the car 4 s after input ends; R
-    resets. Drags that start on the overlay are ignored; a drag ends if the
-    window loses focus.
-  - Frame time: 16.7 ms (60 fps, the vsync cap) on the day drive, dev
-    build, with the glass backdrop on.
-  - The ego car is still the procedural one; a glTF car waits on the
-    user's choice of model.
-- Known issues:
-  - Verges still smear into the road texture (vehicles, cyclists and people
-    ahead are now masked out of the live road and memory tiles using the
-    front detection boxes).
-  - The camera's pitch and height on HW4 are tuned by eye (-0.3 deg,
-    1.42 m).
-  - Grid tiles take 1 to 3 s to show their first frame (six decoders
-    start at once).
-  - Once, a fresh viewer window stayed blank (logging 60 fps) until
-    restarted; not reproduced since.
-  - The orbit-at-start bug was most likely a missed mouse release; it
-    has not shown up again since the guard went in.
-
-## Tracking v3 (branch `fix/perceive-tracking-v3`, on `feat/scene-props-splats`)
-
-- Per-camera yaw fit, road-aligned motion model, stitching of split
-  tracks, diagonal sweepers dropped, cars pulled into 3.7 m lanes.
-  Sideways speed p90 6.0 to 2.4 m/s, tracks 630 to 489
-  (`crates/perceive/REPORT.md`; `tdash objects <drive> --retrack`).
-
-## Calibration and whole-street splats (branch `feat/splat-calibration`, 2026-12-10)
-
 Goal agreed with the user: offline processing plus the viewer as close to the
-in-car "generative" view as we can; live input later. This branch holds the
-whole stack (`feat/enhance-clip` plus `feat/review-tdash-pipeline-fixes`);
-nothing is merged to `main`. Runs must be quiet at night: `scripts/quiet.sh`
-(slow cores; `QUIET_DUTY=55` for GPU jobs), one heavy job at a time.
+in-car "generative" view as we can get; live input later. Everything is on
+`feat/splat-calibration` (the whole stack; nothing is merged to `main`).
 
-- `tdash calibrate` (`crates/calib/REPORT.md`): cameras, lenses and the
-  car's motion from the footage, 4-7 px down to 0.5 px. Found: the rear
-  camera is labelled 0.53 s late (fixed in ingest and in the drive's
-  `drive.json`), the car is a Model Y, side lenses bend.
-- Cars: first seen within 15 m 18 to 6, lost within 15 m 14 to 5, driven
-  through us 3 to 0.
-- Splats train on the whole street with the sky painted out
-  (`splat-prep --whole --strips 2`), from the calibration's own points.
-  Held-out views 19.0 to 22.1 dB at 4k steps. `splat-score` measures it.
-- Plants and terrain are kept off the road (`tdash plants --tidy` for old
-  runs).
-- The road atlas, plants and the ten old splat windows on disk still come
-  from the old cameras.
+The day drive (`data/drives/cfahlgren1`, public, CC BY 4.0, Model Y HW4, six
+cameras, 5 min) now shows the real street from the chase camera where it has
+whole-street splats. The pipeline, in order:
 
-## Next step
+| Stage | Command | Report |
+|---|---|---|
+| Ingest | `tdash ingest <folder>` | `docs/PLAN.md` |
+| Lanes | `tdash lanes <drive>` | `crates/perceive/REPORT.md` |
+| Cars, lights | `tdash objects <drive> --model data/models/rfdetr/rfdetr_medium.onnx` (`--retrack`: a second) | same |
+| Cameras, motion | `tdash calibrate <drive> --windows ...`, then `--poses-only` | `crates/calib/REPORT.md` |
+| Car colours | `tdash paint <drive>` (again after every `objects`) | |
+| Photo road | `tdash ground <drive>` (1-4 min; uses the poses) | `crates/splat/REPORT.md` |
+| Street splats | `scripts/splat-drive.sh <drive>` (about 40 min a 30 s window, quiet) | same |
+| Viewer | `cargo run -p tdash-viewer -- <drive> --start <s>` | `apps/viewer/REPORT.md` |
+| Diffusion polish | `scripts/polish-clip.sh <drive> <start> <secs> <fps>` | `crates/enhance/REPORT.md` |
 
-1. Splats for the whole drive with the new recipe: `scripts/splat-drive.sh
-   data/drives/cfahlgren1` (quiet: about 35-40 min a window, ten windows).
-2. `tdash objects --model data/models/rfdetr/rfdetr_medium.onnx` again
-   (frames now at their labelled time), then `tdash ground`, `tdash plants`.
-   A run started with the old labels needs its rear boxes moved 19/36 s
-   earlier, then `--retrack`.
-3. Views from above: Difix3D+-style update of each window.
-4. A glTF car model; a drawn night scene; motion-compensated smoothing.
-5. Merge the stack to `main` when the user agrees.
+Run heavy jobs through `scripts/quiet.sh` (slow cores; `QUIET_DUTY=55` for
+GPU jobs), one at a time: the user's fans must stay quiet at night.
 
-## Blockers
+## Found this session (2026-12-10)
 
-- None for M3 on the dataset drive. Own footage still needed to test SEI on
-  HW4 and multi-clip TeslaCam drives.
+- The grey fog in every splat came from **our own guessed starting points**
+  above the horizon. With only followed points, buildings, signs and parked
+  cars come out readable.
+- Brush mixed its background colour into masked pixels (white frames round
+  cars): one-line fix on branch `local/mask-background` in `~/code/brush`.
+- The road atlas used telemetry poses and tinted frames; with the calibrated
+  ones the lane paint, kerbs and crossings are sharp and line up.
+- Guessed plants, terrain, lights, signs and drawn lanes are hidden where a
+  window has `.whole` (`apps/viewer/src/real.rs`).
+
+## Running / next step
+
+1. The other nine windows train in `data/drives/.dev-calib` and are copied to
+   the drive as they finish (`/tmp/chain.sh`, log `/tmp/chain.log`).
+2. Then a fresh `tdash objects` runs in `data/drives/.dev-obj`
+   (`/tmp/post.sh`); compare with the current tracks before installing.
+3. After that: `tdash ground data/drives/.dev-calib` once all windows have
+   poses, and copy `stages/ground` to the drive.
+4. Car models (glTF), so other cars stop being one saloon; the user's friend
+   may model the ego car.
+5. Faster polish: 20 s a frame now. Motion-compensated smoothing.
+6. Merge the stack to `main` when the user agrees.
+
+## Known issues
+
+- Old-recipe windows are ignored once any `.whole` window exists, so parts of
+  the drive have no splats until the training is done.
+- The far carriageway (over 14 m from our path) is noisy splats on grey.
+- Tall trees smear from above, where no camera looked from.
+- The overcast sky is assumed wherever there are whole-street splats.
+- The night drive (`2025-12-21_20-59-54`, HW3, four cameras) has no rig yet.
 
 ## Open questions
 
 - The user's car: HW3 (four cameras) or HW4 (six)? `tdash info` tells.
 - Does a dashcam.tesla.com download keep the SEI telemetry? `tdash probe`
   answers it on one decrypted clip.
-- Ego car model: the user's friend may model it (glTF, low poly, the
-  user's own car); until then the procedural saloon.

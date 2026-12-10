@@ -16,7 +16,20 @@ the older recipe below, and why:
   there; training it left fog above the trees.
 - **Side cameras in two strips** (`--strips 2`), each posed at its own rows'
   time, as rolling shutter at 28 m/s moves the car 0.4 m down a frame.
-- **Starting points from the calibration**, not guesses along rays.
+- **Starting points from the calibration only** (and the road within 20 m).
+  Guesses 15-20 m out along rays above the horizon, kept at first, were the
+  fog in every splat so far: each picture was fitted with its own veil. The
+  score hid it (20.0 dB with, 19.3 without, 4k steps), as Brush's eval
+  renders leave the sky black and every soft edge against it counts; the
+  pictures do not (crossing, signal arms and shops readable only without).
+- **Brush's mask fix**: with masks and a background colour it trains masked
+  pixels as `pixel + background`, which SSIM smears into white frames round
+  cars. In `brush-train/src/train.rs` the mix now also needs
+  `!masked_alpha` (local branch `local/mask-background`).
+- **Parked cars** off our path stay in the pictures, and the viewer drops
+  their stand-ins.
+- 5 frames a second at 960 px, 15 000 steps, 2.5 M splats: 37 min a 30 s
+  window at 55 % GPU time; cleaning keeps 24 %.
 - `splat-clean` keeps the verge (it drops ground only within 9 m of the
   path) and drops sky-coloured fringes.
 
@@ -99,6 +112,11 @@ fixed flank strip fixed it (back 22 %, the rest 1-8 %).
   for checks when the screen is locked.
 
 # Road atlas from all six cameras
+
+Since 2026-12-10 it takes each frame's camera position from `tdash calibrate`
+(poses and lenses), takes out each camera's tint by the grey sky, and greys
+weak colour (under 18 of 255 between channels: lens tint on asphalt). Before,
+lane paint doubled and the road was teal.
 
 `tdash ground <drive>` lays every camera's view of the road onto one
 photographic atlas: 5 cm cells in 25.6 m tiles (`stages/ground/tiles/`,

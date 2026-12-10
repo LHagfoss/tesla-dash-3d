@@ -74,3 +74,10 @@ of about 256 MB.
 First frame (`atlas-296`, chase view on the photo road): the smeared verge
 becomes clean grass and pavement and the lane markings sharpen; text in
 the overlay is garbled, so frames go in without it (`--shot-clean`).
+
+## On the calibrated street (2026-12-10)
+
+The same model on renders of whole-street splats and the new road atlas
+(11 s, chase view): shop fronts, parked cars, kerbs and the crossing come out
+as a photograph with the layout unchanged (mean change 8.1 of 255, against
+10.5 before). What it gets to start from matters more than the model did.
