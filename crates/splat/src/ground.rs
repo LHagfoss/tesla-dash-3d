@@ -189,7 +189,7 @@ pub(crate) struct Cam {
     /// Source pixels to working pixels.
     pub(crate) k: f32,
     /// Our own car in this camera's image, at 1/8 size.
-    still: Vec<bool>,
+    pub(crate) still: Vec<bool>,
     /// Gain per channel that matches this camera to the front.
     gain: [f32; 3],
     trust: f32,
@@ -561,7 +561,7 @@ impl Feed {
 
 /// Our own car in a side or rear camera: dark pixels that never change,
 /// from key frames spread over the whole drive, and the repeaters' flank.
-fn still_mask(drive: &Drive, cam: &Cam) -> Result<Vec<bool>> {
+pub(crate) fn still_mask(drive: &Drive, cam: &Cam) -> Result<Vec<bool>> {
     let (sw, sh) = (cam.w / 8, cam.h / 8);
     if cam.fitted.camera == Camera::Front {
         return Ok(vec![false; (sw * sh) as usize]);
@@ -623,7 +623,7 @@ fn still_mask(drive: &Drive, cam: &Cam) -> Result<Vec<bool>> {
 }
 
 /// Pixels not to use in this frame: road users (grown boxes) and our car.
-fn frame_mask(cam: &Cam, dets: &[Placed], t: f64) -> Vec<bool> {
+pub(crate) fn frame_mask(cam: &Cam, dets: &[Placed], t: f64) -> Vec<bool> {
     let (w, h) = (cam.w as usize, cam.h as usize);
     let sw = (cam.w / 8) as usize;
     let sh = (cam.h / 8) as usize;

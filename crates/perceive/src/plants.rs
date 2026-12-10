@@ -22,11 +22,10 @@
 //! Output: `stages/plants/plants.json` and
 //! `stages/surround/surround.json`, world metres as `track::Pose`.
 
+use crate::depth::{Depth, IN_H, IN_W};
 use crate::objects::RIG_FILE;
 use crate::rig::Fitted;
 use anyhow::{Context, Result, bail};
-use ort::session::Session;
-use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -50,11 +49,6 @@ const SURROUND_MIN_VOTES: f32 = 3.0;
 /// road's mean (sky and the far distance, where the scale fit is weakest).
 const MIN_REL_DEPTH: f64 = 0.15;
 
-/// Model input: the image scaled to this, both multiples of 14.
-const IN_W: usize = 518;
-const IN_H: usize = 336;
-const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const STD: [f32; 3] = [0.229, 0.224, 0.225];
 /// Frames a second per camera.
 const RATE_HZ: f64 = 1.0;
 /// Road pixels used to scale the depth, metres from the camera.
@@ -163,14 +157,13 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
     if cams.is_empty() {
         bail!("no camera in the rig");
     }
-    let mut session = load(&opts.model)?;
+    let mut model = Depth::load(&opts.model)?;
     let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
     let started = Instant::now();
     let mut grid: HashMap<(i64, i64), Cell> = HashMap::new();
     let mut around: HashMap<(i64, i64), Cell> = HashMap::new();
     let (mut frames, mut scaled) = (0usize, 0usize);
     let mut rgb = vec![0u8; IN_W * IN_H * 3];
-    let mut input = vec![0f32; 3 * IN_W * IN_H];
 
     for (si, set) in drive.clips.iter().enumerate() {
         let next = drive
@@ -215,23 +208,11 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 if t >= end || t >= next {
                     break;
                 }
-                for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-                    for c in 0..3 {
-                        input[c * IN_W * IN_H + i] = (f32::from(px[c]) / 255.0 - MEAN[c]) / STD[c];
-                    }
-                }
-                let outputs = session.run(ort::inputs![
-                    "pixel_values" => TensorRef::from_array_view(([1usize, 3, IN_H, IN_W], &input[..]))?,
-                ])?;
-                let (shape, depth) = outputs[0].try_extract_tensor::<f32>()?;
-                let (dh, dw) = (
-                    shape[shape.len() - 2] as usize,
-                    shape[shape.len() - 1] as usize,
-                );
+                let (depth, dw, dh) = model.run(&rgb)?;
                 frames += 1;
                 let boxes = boxes_at(&dets, cam, t);
                 let grids = (&mut grid, &mut around);
-                if vote(cam, &rgb, depth, (dw, dh), &boxes, &track.at(t), grids) {
+                if vote(cam, &rgb, &depth, (dw, dh), &boxes, &track.at(t), grids) {
                     scaled += 1;
                 }
             }
@@ -270,34 +251,6 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
         dir.display()
     );
     Ok(plants.len())
-}
-
-fn load(path: &Path) -> Result<Session> {
-    let env = ort::init()
-        .with_name("tdash")
-        .build()
-        .context("starting ONNX Runtime")?;
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut builder = Session::builder(&env)?
-        .with_intra_threads(6)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    #[cfg(target_os = "macos")]
-    if std::env::var_os("TDASH_COREML").is_some() {
-        // GPU and Neural Engine through CoreML, compiled model cached next
-        // to the weights (see crates/perceive/REPORT.md for the timing).
-        let cache = path.with_extension("coreml-cache");
-        builder = builder
-            .with_execution_providers([ort::ep::CoreML::default()
-                .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
-                .with_compute_units(ort::ep::coreml::ComputeUnits::All)
-                .with_static_input_shapes(true)
-                .with_model_cache_dir(cache.display())
-                .build()])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-    builder
-        .commit_from_file(path)
-        .with_context(|| format!("loading {}", path.display()))
 }
 
 /// Road-user boxes in this camera at `t`, in model-grid fractions.

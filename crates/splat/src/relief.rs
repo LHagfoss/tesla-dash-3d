@@ -1,0 +1,533 @@
+//! What stands beside the road, and how high: hedges, walls, banks.
+//!
+//! The photo road is laid on a flat ground ([`crate::ground`]), which is
+//! wrong for whatever stands up: it comes out smeared over the ground behind
+//! it. This stage finds out where that is.
+//!
+//! - Every camera's frames, about once a second, straightened into a plain
+//!   pinhole picture and through Depth Anything V2 Small: how near each
+//!   pixel is, on a scale of its own.
+//! - The scale comes from what is known: the road near the car, and the
+//!   points `tdash calibrate` solved.
+//! - Every pixel then has a place and a height over the road, and votes
+//!   into a 0.5 m grid.
+//!
+//! Output: `stages/relief/relief.json`: for each cell seen well enough how
+//! high what stands there is (0 for bare ground).
+
+use crate::ground::{Cam, Feed, frame_mask, still_mask};
+use crate::read_detections;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tdash_calib::{Calibrated, PoseWindow, ba, road::Road, see};
+use tdash_core::objects::{DETECTIONS_FILE, STAGE_DIR as OBJECTS_DIR};
+use tdash_core::track::Track;
+use tdash_core::{Camera, Drive, save};
+use tdash_perceive::depth::{Depth, IN_H, IN_W};
+use tdash_perceive::objects::RIG_FILE;
+use tdash_perceive::rig::Fitted;
+
+pub const STAGE_DIR: &str = "stages/relief";
+pub const RELIEF_FILE: &str = "relief.json";
+const VOTES_FILE: &str = "votes.json";
+
+pub const CELL_M: f64 = 0.5;
+/// One frame in this many of the detector's 5 a second.
+const EVERY: usize = 4;
+/// Which image row's moment stands for the frame's.
+const ROW: f64 = 0.6;
+/// Pixels are used this near to this far from the camera, metres.
+const NEAR_M: f64 = 2.0;
+const FAR_M: f64 = 30.0;
+/// The road that gives the scale: this far off, and this far to the side of
+/// our path.
+const ROAD_M: [f64; 2] = [2.5, 20.0];
+const ROAD_SIDE_M: f64 = 5.0;
+/// Solved points give it too, this far off.
+const POINT_FAR_M: f64 = 50.0;
+/// A frame's scale needs this many of them, and may miss them by this share.
+const FIT_MIN: usize = 150;
+const FIT_MISS: f64 = 0.08;
+/// Where nearness changes by more than this share from one pixel to the
+/// next but one, an edge is crossed and the pixel belongs to neither side.
+const EDGE: f32 = 0.10;
+/// Heights are counted in steps of this, from the first.
+const BIN_M: f64 = 0.25;
+const BIN_LOW_M: f64 = -0.5;
+const BINS: usize = 24;
+/// What is this far over the road stands up.
+const STANDS_M: f64 = 0.4;
+/// A cell counts once this many frames saw it, and stands up when this
+/// share of what they saw does.
+const MIN_FRAMES: u16 = 3;
+const MIN_SHARE: f32 = 0.4;
+
+pub struct Options {
+    pub model: PathBuf,
+    pub from: f64,
+    pub secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Relief {
+    pub cell_m: f64,
+    /// Cell (east, north) and height, in decimetres; zero is bare ground.
+    pub cells: Vec<[i32; 3]>,
+}
+
+impl Relief {
+    pub fn load(drive_dir: &Path) -> Option<Relief> {
+        let path = drive_dir.join(STAGE_DIR).join(RELIEF_FILE);
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+}
+
+#[derive(Clone)]
+struct Cell {
+    votes: [f32; BINS],
+    frames: u16,
+    last: u32,
+}
+
+/// One camera's straightened picture.
+struct Plain {
+    /// Per pixel where it lies in the working image, if inside it.
+    from: Vec<Option<(f32, f32)>>,
+    /// Pixels per unit of slope.
+    focal: f64,
+}
+
+impl Plain {
+    fn new(cal: &Calibrated, cam: &Cam) -> Plain {
+        let hfov: f64 = match cal.camera {
+            Camera::Front => 43.0,
+            Camera::Back => 105.0,
+            _ => 80.0,
+        };
+        let focal = IN_W as f64 / 2.0 / (hfov.to_radians() / 2.0).tan();
+        let p = cal.cam().p;
+        let z = f64::from(cam.w) / see::W as f64;
+        let from = (0..IN_W * IN_H)
+            .map(|i| {
+                let [x, y] = slope(i, focal);
+                let [u, v] = ba::lens(&p, [x, y, 1.0])?.map(|c| c * z);
+                (u >= 1.0 && v >= 1.0 && u < f64::from(cam.w) - 2.0 && v < f64::from(cam.h) - 2.0)
+                    .then_some((u as f32, v as f32))
+            })
+            .collect();
+        Plain { from, focal }
+    }
+
+    fn picture(&self, rgb: &[u8], w: usize) -> Vec<u8> {
+        let mut out = vec![0u8; IN_W * IN_H * 3];
+        for (o, at) in out.as_chunks_mut::<3>().0.iter_mut().zip(&self.from) {
+            let Some((u, v)) = at else { continue };
+            let i = (*v as usize * w + *u as usize) * 3;
+            for (k, o) in o.iter_mut().enumerate() {
+                let sum: u32 = [0, 3, w * 3, w * 3 + 3]
+                    .iter()
+                    .map(|d| u32::from(rgb[i + d + k]))
+                    .sum();
+                *o = (sum / 4) as u8;
+            }
+        }
+        out
+    }
+}
+
+/// Right and down per metre ahead, at the straightened picture's pixel.
+fn slope(i: usize, focal: f64) -> [f64; 2] {
+    let (u, v) = ((i % IN_W) as f64 + 0.5, (i / IN_W) as f64 + 0.5);
+    [
+        (u - IN_W as f64 / 2.0) / focal,
+        (v - IN_H as f64 / 2.0) / focal,
+    ]
+}
+
+pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Result<()> {
+    let rig_path = drive_dir.join(OBJECTS_DIR).join(RIG_FILE);
+    let rig: Vec<Fitted> = serde_json::from_slice(
+        &fs::read(&rig_path)
+            .with_context(|| format!("{} (run `tdash objects` first)", rig_path.display()))?,
+    )?;
+    let Some((cals, poses)) = tdash_calib::load(drive_dir) else {
+        bail!("cameras not calibrated (run `tdash calibrate` first)");
+    };
+    let mut dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
+    dets.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
+    let roads: Vec<Road> = poses.windows.iter().map(|w| Road::new(track, w)).collect();
+    let mut model = Depth::load(&opts.model)?;
+    let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
+
+    let mut cams: Vec<(Cam, Calibrated, Plain)> = Vec::new();
+    for f in rig {
+        let Some(cal) = cals.iter().find(|c| c.camera == f.camera) else {
+            continue;
+        };
+        let mut cam = Cam::new(f);
+        cam.still = still_mask(drive, &cam)?;
+        let plain = Plain::new(cal, &cam);
+        cams.push((cam, cal.clone(), plain));
+    }
+
+    let started = Instant::now();
+    let mut grid: HashMap<(i32, i32), Cell> = HashMap::new();
+    let (mut frames, mut scaled) = (0u32, 0usize);
+    let mut rgb = Vec::new();
+    for (si, set) in drive.clips.iter().enumerate() {
+        let next = drive
+            .clips
+            .get(si + 1)
+            .map_or(f64::INFINITY, |s| s.offset_s);
+        if next <= opts.from || set.offset_s >= end {
+            continue;
+        }
+        for (cam, cal, plain) in &cams {
+            let Some(mut feed) = Feed::open(set, cam, opts.from)? else {
+                continue;
+            };
+            let (mut k, mut misses) = (0usize, Vec::new());
+            while let Some(t) = feed.next(&mut rgb, cam)? {
+                if t >= end || t >= next {
+                    break;
+                }
+                k += 1;
+                if (k - 1) % EVERY != 0 {
+                    continue;
+                }
+                let Some(wi) = poses.index(t) else { continue };
+                frames += 1;
+                let mask = frame_mask(cam, &dets, t);
+                let (near, dw, dh) = model.run(&plain.picture(&rgb, cam.w as usize))?;
+                if (dw, dh) != (IN_W, IN_H) {
+                    bail!("depth model gave {dw} x {dh}, not {IN_W} x {IN_H}");
+                }
+                let view = cal.at(track, Some(&poses.windows[wi]), t, ROW);
+                let shot = Shot {
+                    plain,
+                    near: &near,
+                    mask: &mask,
+                    w: cam.w as usize,
+                    view,
+                    road: &roads[wi],
+                };
+                let Some((scale, miss)) = shot.scale(&poses.windows[wi]) else {
+                    continue;
+                };
+                misses.push(miss);
+                if miss > FIT_MISS {
+                    continue;
+                }
+                scaled += 1;
+                shot.vote(scale, frames, &mut grid);
+            }
+            feed.close();
+            misses.sort_by(f64::total_cmp);
+            eprintln!(
+                "relief: {:.0}-{:.0} s {}: {} scaled, missing by {:.1} % (worst tenth {:.1} %), {:.0} s",
+                set.offset_s,
+                next.min(end),
+                crate::cam_name(cam.fitted.camera),
+                misses.len(),
+                100.0 * misses.get(misses.len() / 2).unwrap_or(&f64::NAN),
+                100.0 * misses.get(misses.len() * 9 / 10).unwrap_or(&f64::NAN),
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    let out = drive_dir.join(STAGE_DIR);
+    fs::create_dir_all(&out)?;
+    // What was seen of every cell, for choosing the limits above anew.
+    let votes: Vec<(i32, i32, u16, Vec<u32>)> = grid
+        .iter()
+        .map(|(&(i, j), c)| {
+            let votes = c.votes.iter().map(|v| (v * 10.0).round() as u32);
+            (i, j, c.frames, votes.collect())
+        })
+        .collect();
+    save::write(&out.join(VOTES_FILE), serde_json::to_vec(&votes)?)?;
+    let mut cells: Vec<[i32; 3]> = grid
+        .iter()
+        .filter_map(|(&(i, j), c)| Some([i, j, (c.height()? * 10.0).round() as i32]))
+        .collect();
+    cells.sort_unstable();
+    let stand = cells.iter().filter(|c| c[2] > 0).count();
+    eprintln!(
+        "relief: {scaled} of {frames} frames, {} cells, {stand} with something standing, {:.0} s",
+        cells.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let relief = Relief {
+        cell_m: CELL_M,
+        cells,
+    };
+    save::write(&out.join(RELIEF_FILE), serde_json::to_vec(&relief)?)?;
+    if let Some(path) = std::env::var_os("TDASH_RELIEF_MAP") {
+        map(&relief, track, opts.from, end, Path::new(&path))?;
+    }
+    Ok(())
+}
+
+/// One frame and what the model made of it.
+struct Shot<'a> {
+    plain: &'a Plain,
+    near: &'a [f32],
+    mask: &'a [bool],
+    w: usize,
+    view: (ba::V3, ba::M3),
+    road: &'a Road,
+}
+
+impl Shot<'_> {
+    fn free(&self, i: usize) -> bool {
+        self.plain.from[i].is_some_and(|(u, v)| !self.mask[v as usize * self.w + u as usize])
+    }
+
+    /// The ray through a pixel, one metre ahead of the lens.
+    fn ray(&self, i: usize) -> ba::V3 {
+        let [x, y] = slope(i, self.plain.focal);
+        ba::apply(&self.view.1, [x, y, 1.0])
+    }
+
+    /// Where the ray of a pixel meets the road, metres ahead of the lens.
+    fn road_at(&self, d: ba::V3) -> Option<f64> {
+        let p = self.view.0;
+        let mut z = (p[2] - self.road.height(p[0], p[1])) / -d[2];
+        for _ in 0..4 {
+            if !(0.5..=60.0).contains(&z) {
+                return None;
+            }
+            let up = self.road.height(p[0] + z * d[0], p[1] + z * d[1]);
+            z = (p[2] - up) / -d[2];
+        }
+        Some(z)
+    }
+
+    /// `1 / metres ahead = a * nearness + b`, and how far that misses what
+    /// is known, as a share.
+    fn scale(&self, window: &PoseWindow) -> Option<([f64; 2], f64)> {
+        let mut known: Vec<(f64, f64, f64)> = Vec::new();
+        for i in (0..IN_W * IN_H).filter(|i| i % 7 == 0 && i / IN_W % 6 == 0) {
+            if !self.free(i) {
+                continue;
+            }
+            let d = self.ray(i);
+            if d[2] > -0.04 {
+                continue;
+            }
+            let Some(z) = self.road_at(d) else { continue };
+            let p = self.view.0;
+            let far = z * d[0].hypot(d[1]);
+            if !(ROAD_M[0]..=ROAD_M[1]).contains(&far) {
+                continue;
+            }
+            let (_, left) = self.road.beside(p[0] + z * d[0], p[1] + z * d[1]);
+            if left.abs() < ROAD_SIDE_M {
+                known.push((f64::from(self.near[i]), 1.0 / z, 1.0));
+            }
+        }
+        let (p, axes) = &self.view;
+        for pt in &window.points {
+            let [e, n, u] = pt.map(f64::from);
+            let q = ba::apply_t(axes, [e - p[0], n - p[1], u - p[2]]);
+            if q[2] < NEAR_M || q[2] > POINT_FAR_M {
+                continue;
+            }
+            let x = q[0] / q[2] * self.plain.focal + IN_W as f64 / 2.0;
+            let y = q[1] / q[2] * self.plain.focal + IN_H as f64 / 2.0;
+            if x < 0.0 || y < 0.0 || x >= IN_W as f64 || y >= IN_H as f64 {
+                continue;
+            }
+            let i = y as usize * IN_W + x as usize;
+            if self.free(i) {
+                known.push((f64::from(self.near[i]), 1.0 / q[2], 0.5));
+            }
+        }
+        fit(&known)
+    }
+
+    fn vote(&self, [a, b]: [f64; 2], frame: u32, grid: &mut HashMap<(i32, i32), Cell>) {
+        let p = self.view.0;
+        for v in 1..IN_H - 1 {
+            for u in 1..IN_W - 1 {
+                let i = v * IN_W + u;
+                if !self.free(i) {
+                    continue;
+                }
+                let at = self.near[i];
+                if (self.near[i + 1] - self.near[i - 1]).abs() > EDGE * at {
+                    continue;
+                }
+                let inv = a * f64::from(at) + b;
+                if inv * FAR_M < 1.0 || inv * NEAR_M > 1.0 {
+                    continue;
+                }
+                let z = 1.0 / inv;
+                let d = self.ray(i);
+                let (e, n) = (p[0] + z * d[0], p[1] + z * d[1]);
+                let over = p[2] + z * d[2] - self.road.height(e, n);
+                let bin = ((over - BIN_LOW_M) / BIN_M).floor();
+                let bin = bin.clamp(0.0, BINS as f64 - 1.0) as usize;
+                let key = ((e / CELL_M).floor() as i32, (n / CELL_M).floor() as i32);
+                let cell = grid.entry(key).or_insert(Cell {
+                    votes: [0.0; BINS],
+                    frames: 0,
+                    last: 0,
+                });
+                // As much of the cell as a pixel sees at this distance.
+                cell.votes[bin] += (z * z / 100.0) as f32;
+                if cell.last != frame {
+                    cell.last = frame;
+                    cell.frames = cell.frames.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+impl Cell {
+    /// How high what stands here is, or zero; none if it was hardly seen.
+    fn height(&self) -> Option<f64> {
+        if self.frames < MIN_FRAMES {
+            return None;
+        }
+        let first = ((STANDS_M - BIN_LOW_M) / BIN_M).round() as usize;
+        let sum = |v: &[f32]| v.iter().sum::<f32>();
+        let up = sum(&self.votes[first..]);
+        if up < MIN_SHARE * sum(&self.votes) {
+            return Some(0.0);
+        }
+        // Nine tenths of what stands is below its top.
+        let mut left = 0.1 * up;
+        for k in (first..BINS).rev() {
+            left -= self.votes[k];
+            if left <= 0.0 {
+                return Some(BIN_LOW_M + (k as f64 + 1.0) * BIN_M);
+            }
+        }
+        Some(STANDS_M)
+    }
+}
+
+/// A line through (x, y, weight) that a few wrong ones do not pull off.
+fn fit(known: &[(f64, f64, f64)]) -> Option<([f64; 2], f64)> {
+    if known.len() < FIT_MIN {
+        return None;
+    }
+    let mut trust = vec![1.0f64; known.len()];
+    let mut out = ([0.0; 2], f64::MAX);
+    for _ in 0..12 {
+        let mut s = [0.0f64; 5];
+        for (&(x, y, w), t) in known.iter().zip(&trust) {
+            // Misses count by their share of the distance.
+            let w = w * t / (y * y);
+            for (s, v) in s.iter_mut().zip([1.0, x, y, x * x, x * y]) {
+                *s += w * v;
+            }
+        }
+        let det = s[0] * s[3] - s[1] * s[1];
+        if det.abs() < 1e-12 * s[0] * s[3] {
+            return None;
+        }
+        let a = (s[0] * s[4] - s[1] * s[2]) / det;
+        let b = (s[2] - a * s[1]) / s[0];
+        let miss: Vec<f64> = known
+            .iter()
+            .map(|&(x, y, _)| ((a * x + b) / y - 1.0).abs())
+            .collect();
+        let mut sorted = miss.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted[sorted.len() / 2];
+        let reach = (3.0 * mid).max(0.02);
+        for (t, m) in trust.iter_mut().zip(&miss) {
+            let x = (m / reach).min(1.0);
+            *t = (1.0 - x * x).powi(2);
+        }
+        out = ([a, b], mid);
+    }
+    (out.0[0] > 0.0).then_some(out)
+}
+
+/// A picture of it along the path, for looking at: 2 pixels a metre, 30 m
+/// to either side, the way we drove running right.
+fn map(relief: &Relief, track: &Track, from: f64, end: f64, path: &Path) -> Result<()> {
+    let cells: HashMap<(i32, i32), i32> =
+        relief.cells.iter().map(|c| ((c[0], c[1]), c[2])).collect();
+    let mut steps: Vec<(f64, f64, f64)> = Vec::new();
+    for p in track.poses.iter().filter(|p| p.t_s >= from && p.t_s < end) {
+        if steps
+            .last()
+            .is_none_or(|s| (s.0 - p.east).hypot(s.1 - p.north) >= 0.5)
+        {
+            steps.push((p.east, p.north, p.heading));
+        }
+    }
+    let (w, h) = (steps.len().min(4000), 121);
+    let mut rgb = vec![0u8; w * h * 3];
+    for (x, &(e, n, hd)) in steps.iter().take(w).enumerate() {
+        let (s, c) = hd.sin_cos();
+        for y in 0..h {
+            let left = 30.0 - y as f64 / 2.0;
+            let key = (
+                ((e - left * c) / CELL_M).floor() as i32,
+                ((n + left * s) / CELL_M).floor() as i32,
+            );
+            let px = match cells.get(&key) {
+                None => [0, 0, 0],
+                Some(0) => [60, 60, 60],
+                Some(&v) if v < 8 => [60, 60, 220],
+                Some(&v) if v < 12 => [60, 180, 220],
+                Some(&v) if v < 20 => [60, 200, 60],
+                Some(&v) if v < 35 => [220, 180, 40],
+                Some(_) => [220, 60, 40],
+            };
+            rgb[(y * w + x) * 3..][..3].copy_from_slice(&px);
+        }
+    }
+    crate::write_png(path, w as u32, h as u32, png::ColorType::Rgb, &rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scale_shrugs_off_wrong_points() {
+        let mut known: Vec<(f64, f64, f64)> = (0..300)
+            .map(|i| {
+                let x = 1.0 + f64::from(i) * 0.02;
+                (x, 0.03 * x + 0.01, 1.0)
+            })
+            .collect();
+        for k in known.iter_mut().step_by(5) {
+            k.1 *= 2.0;
+        }
+        let ([a, b], miss) = fit(&known).expect("fits");
+        assert!(
+            (a - 0.03).abs() < 1e-4 && (b - 0.01).abs() < 1e-4,
+            "{a} {b}"
+        );
+        assert!(miss < 0.01);
+    }
+
+    #[test]
+    fn a_wall_stands_and_grass_does_not() {
+        let mut c = Cell {
+            votes: [0.0; BINS],
+            frames: 5,
+            last: 0,
+        };
+        c.votes[2] = 10.0;
+        assert_eq!(c.height(), Some(0.0));
+        c.votes[4] = 10.0;
+        c.votes[5] = 10.0;
+        assert_eq!(c.height(), Some(1.0));
+        c.frames = 1;
+        assert_eq!(c.height(), None);
+    }
+}

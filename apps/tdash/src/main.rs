@@ -191,6 +191,19 @@ enum Command {
         #[arg(long)]
         whole: bool,
     },
+    /// Find what stands beside the road (walls, hedges) and how high, into
+    /// `stages/relief/`, so that `ground` does not paint it flat
+    Relief {
+        drive: PathBuf,
+        #[arg(long, default_value = "data/models/depth/depth_anything_v2_small.onnx")]
+        model: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// How many seconds to process (default: to the end)
+        #[arg(long)]
+        secs: Option<f64>,
+    },
     /// Lay every camera's view of the road onto one photographic ground
     /// atlas (5 cm tiles), into `stages/ground/`
     Ground {
@@ -433,6 +446,18 @@ fn main() -> Result<()> {
                 points,
             };
             tdash_calib::run(&drive, &d, &track, &opts)
+        }
+        Command::Relief {
+            drive,
+            model,
+            from,
+            secs,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_splat::relief::Options { model, from, secs };
+            tdash_splat::relief::run(&drive, &d, &track, &opts)
         }
         Command::Ground { drive, from, secs } => {
             let d = ingest::read_drive(&drive)?;
