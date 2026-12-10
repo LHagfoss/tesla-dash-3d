@@ -127,6 +127,7 @@ pub fn setup(
     mut images: ResMut<Assets<Image>>,
     mut glass_materials: ResMut<Assets<GlassMaterial>>,
     window: Single<&Window, With<PrimaryWindow>>,
+    drive_dir: Option<Res<crate::road::RoadDriveDir>>,
 ) {
     let path = resample(&replay);
     let night = look.night;
@@ -139,17 +140,26 @@ pub fn setup(
     }
     let center = (lo + hi) / 2.0;
     let size = (hi - lo).max(Vec3::splat(1.0)) + Vec3::splat(4000.0);
+    // The photographed land's colour, where there is one.
+    let land = drive_dir.and_then(|d| crate::road::photo_land(&d));
     commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(size.x, size.z))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: if night {
-                Color::srgb(0.035, 0.04, 0.045)
-            } else {
-                Color::srgb(0.4, 0.42, 0.39)
+        MeshMaterial3d(materials.add(match land {
+            Some([r, g, b]) => StandardMaterial {
+                base_color: Color::srgb_u8(r, g, b),
+                unlit: true,
+                ..default()
             },
-            perceptual_roughness: 1.0,
-            reflectance: 0.2,
-            ..default()
+            None => StandardMaterial {
+                base_color: if night {
+                    Color::srgb(0.035, 0.04, 0.045)
+                } else {
+                    Color::srgb(0.4, 0.42, 0.39)
+                },
+                perceptual_roughness: 1.0,
+                reflectance: 0.2,
+                ..default()
+            },
         })),
         Transform::from_xyz(center.x, -0.03, center.z),
     ));

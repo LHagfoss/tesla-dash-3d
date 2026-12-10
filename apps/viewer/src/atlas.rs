@@ -1,6 +1,7 @@
 //! The photographic road atlas from all six cameras (`tdash ground`), laid
 //! on the ground as 25.6 m tiles streamed in around the car.
 //!
+//! Under it lies a coarse one that reaches further and has no holes.
 //! Tiles are decoded on a worker thread with their mipmaps (averaged by
 //! alpha, so the edge of what was seen does not darken far away) and drawn
 //! unlit: the photograph already holds the light. `G` cycles the atlas, the
@@ -28,8 +29,12 @@ const LOAD_M: f32 = 220.0;
 const DROP_M: f32 = 280.0;
 /// Decodes in flight at once.
 const IN_FLIGHT: usize = 6;
-/// Height above the road surface, metres.
+/// Height above the road surface, metres; the coarse ground under it.
 const LIFT_M: f32 = 0.015;
+const WIDE_LIFT_M: f32 = 0.004;
+
+/// A tile: east, north, and whether it is of the coarse ground.
+type Key = (i32, i32, bool);
 
 /// Whether the drive has an atlas and whether it is shown.
 #[derive(Resource)]
@@ -46,7 +51,7 @@ pub struct AtlasPlugin {
 struct Found {
     dir: PathBuf,
     tile_m: f32,
-    tiles: Vec<(i32, i32)>,
+    tiles: Vec<Key>,
 }
 
 impl AtlasPlugin {
@@ -61,28 +66,32 @@ fn find(dir: &Path) -> Option<Found> {
     let bytes = std::fs::read(dir.join(MANIFEST_FILE)).ok()?;
     let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let tile_m = doc["tile_m"].as_f64()? as f32;
-    let tiles = doc["tiles"]
-        .as_array()?
-        .iter()
-        .filter_map(|t| Some((t[0].as_i64()? as i32, t[1].as_i64()? as i32)))
-        .collect();
+    let list = |name: &str, wide: bool| -> Vec<Key> {
+        doc[name]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| Some((t[0].as_i64()? as i32, t[1].as_i64()? as i32, wide)))
+            .collect()
+    };
+    let tiles = [list("tiles", false), list("wide", true)].concat();
     Some(Found {
-        dir: dir.join("tiles"),
+        dir: dir.to_path_buf(),
         tile_m,
         tiles,
     })
 }
 
 /// A decoded tile: its key, size and every mip level, largest first.
-type Decoded = ((i32, i32), u32, Vec<u8>, u32);
+type Decoded = (Key, u32, Vec<u8>, u32);
 
 #[derive(Resource)]
 struct Streamer {
     found: Found,
-    to_worker: Sender<(i32, i32)>,
+    to_worker: Sender<Key>,
     from_worker: Mutex<Receiver<Decoded>>,
-    pending: HashSet<(i32, i32)>,
-    shown: HashMap<(i32, i32), Entity>,
+    pending: HashSet<Key>,
+    shown: HashMap<Key, Entity>,
     mesh: Handle<Mesh>,
     root: Entity,
 }
@@ -118,14 +127,16 @@ fn setup(mut commands: Commands, mut pending: ResMut<Pending>, mut meshes: ResMu
     let Some(found) = pending.0.take() else {
         return;
     };
-    let (to_worker, jobs) = channel::<(i32, i32)>();
+    let (to_worker, jobs) = channel::<Key>();
     let (done, from_worker) = channel::<Decoded>();
     let dir = found.dir.clone();
     std::thread::Builder::new()
         .name("road-atlas".into())
         .spawn(move || {
             for key in jobs {
-                let path = dir.join(format!("{}_{}.png", key.0, key.1));
+                let path = dir
+                    .join(if key.2 { "wide" } else { "tiles" })
+                    .join(format!("{}_{}.png", key.0, key.1));
                 match decode(&path) {
                     Ok((size, data, levels)) => {
                         if done.send((key, size, data, levels)).is_err() {
@@ -172,7 +183,7 @@ fn tile_mesh(size: f32) -> Mesh {
     mesh
 }
 
-fn centre(key: (i32, i32), tile_m: f32) -> Vec3 {
+fn centre(key: Key, tile_m: f32) -> Vec3 {
     // World x is east and z is south.
     Vec3::new(
         (key.0 as f32 + 0.5) * tile_m,
@@ -196,7 +207,7 @@ fn stream(
     let s = &mut *s;
     let car = world(&replay.track.at(replay.t));
     let tile_m = s.found.tile_m;
-    let far: Vec<(i32, i32)> = s
+    let far: Vec<Key> = s
         .shown
         .keys()
         .filter(|&&k| centre(k, tile_m).distance(car) > DROP_M)
@@ -208,7 +219,7 @@ fn stream(
         }
     }
     // Nearest first.
-    let mut want: Vec<(f32, (i32, i32))> = s
+    let mut want: Vec<(f32, Key)> = s
         .found
         .tiles
         .iter()
@@ -245,7 +256,7 @@ fn stream(
             .spawn((
                 Mesh3d(s.mesh.clone()),
                 MeshMaterial3d(material),
-                Transform::from_xyz(c.x, LIFT_M, c.z),
+                Transform::from_xyz(c.x, if key.2 { WIDE_LIFT_M } else { LIFT_M }, c.z),
                 NotShadowCaster,
                 NotShadowReceiver,
                 ChildOf(s.root),
