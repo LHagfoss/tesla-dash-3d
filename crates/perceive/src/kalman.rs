@@ -9,7 +9,7 @@
 
 use crate::pathframe::PathFrame;
 use tdash_core::objects::{Class, ObjectTrack, TrackPoint};
-use tdash_core::track::Track;
+use tdash_core::track::{Pose, Track};
 
 type M4 = [[f64; 4]; 4];
 type M2 = [[f64; 2]; 2];
@@ -45,8 +45,9 @@ pub struct Cue {
     /// Range from where the box meets the road and its uncertainty,
     /// metres from the camera, the camera's range correction applied.
     pub ground: Option<(f32, f32)>,
-    /// Angle the box spans top to bottom, radians, if its top is in view.
-    pub angle: Option<f32>,
+    /// Metres the box spans top to bottom per metre away, if its top is in
+    /// view.
+    pub span: Option<f32>,
     /// Half the object's depth along the line of sight, added to the
     /// range to reach its middle, metres.
     pub push: f32,
@@ -108,8 +109,18 @@ const MIN_HITS_MOVING: usize = 6;
 const MIN_SPAN_MOVING_S: f64 = 1.5;
 /// Squared Mahalanobis gate (2 dof, 99.97 %).
 const GATE: f64 = 16.0;
-/// Starting speed uncertainty, m/s: anything from parked to oncoming.
+/// And its range may differ from the track's by this much, metres and share
+/// of the nearer one, besides twice the track's own doubt: a far box's
+/// range is so loose that the gate alone would let it join a car beside us.
+const RANGE_OFF_M: f64 = 3.0;
+const RANGE_OFF: f64 = 0.35;
+/// Starting speed uncertainty along the road, m/s: anything from parked to
+/// oncoming; and across it, where little drives.
 const INIT_SPEED_SD: f64 = 14.0;
+const INIT_ACROSS_SD: f64 = 5.0;
+/// Around our own car's middle, metres along and across: no other car's
+/// middle comes into this.
+const OURS: (f64, f64) = (3.8, 1.6);
 /// Below this speed the heading is held, not taken from motion.
 const MOVING_MPS: f64 = 3.0;
 /// A "truck" lower than this is drawn as a car (pickups, vans).
@@ -203,6 +214,8 @@ struct Open {
     x: [f64; 4],
     p: M4,
     last_t: f64,
+    /// Where we were then.
+    us: Pose,
     votes: Vec<(Class, f32)>,
     score_sum: f32,
     heights: Vec<f32>,
@@ -229,6 +242,57 @@ fn predict(x: &[f64; 4], p: &M4, dt: f64, accel: (f64, f64), road: f64) -> ([f64
     (x, p)
 }
 
+/// How fast a thing first seen may be going (a covariance, east and north),
+/// on a road heading `road`.
+fn start_spread(class: Class, road: f64) -> M2 {
+    let (a, c) = if class.is_prop() {
+        // Street furniture stands still from the first sighting.
+        (0.5, 0.5)
+    } else {
+        (INIT_SPEED_SD, INIT_ACROSS_SD)
+    };
+    let (sn, cs) = road.sin_cos();
+    let (a, c) = (a * a, c * c);
+    [
+        [a * sn * sn + c * cs * cs, (a - c) * sn * cs],
+        [(a - c) * sn * cs, a * cs * cs + c * sn * sn],
+    ]
+}
+
+/// Whether something that was at `a` when we were at `ua`, and is at `b`
+/// with us at `ub`, came through our car on the way.
+fn through(ua: &Pose, a: [f64; 2], ub: &Pose, b: [f64; 2]) -> bool {
+    let rel = |u: &Pose, x: [f64; 2]| {
+        let (s, c) = u.heading.sin_cos();
+        let (de, dn) = (x[0] - u.east, x[1] - u.north);
+        [de * s + dn * c, dn * s - de * c]
+    };
+    let (p, q) = (rel(ua, a), rel(ub, b));
+    // Clip the line from p to q to the body.
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for (k, half) in [(0, OURS.0), (1, OURS.1)] {
+        let d = q[k] - p[k];
+        if d.abs() < 1e-9 {
+            if p[k].abs() > half {
+                return false;
+            }
+            continue;
+        }
+        let (x, y) = ((-half - p[k]) / d, (half - p[k]) / d);
+        lo = lo.max(x.min(y));
+        hi = hi.min(x.max(y));
+    }
+    lo < hi
+}
+
+/// Whether `m` is about as far from its camera as the track is.
+fn near_range(x: &[f64; 4], p: &M4, m: &Meas) -> bool {
+    let range = |e: f64, n: f64| (e - m.from[0]).hypot(n - m.from[1]);
+    let (a, b) = (range(x[0], x[1]), range(m.east, m.north));
+    let doubt = 2.0 * (p[0][0] + p[1][1]).sqrt().min(10.0);
+    (a - b).abs() < RANGE_OFF_M + RANGE_OFF * a.min(b) + doubt
+}
+
 /// Squared Mahalanobis distance of `m` from a prediction, and the
 /// innovation covariance's log-determinant (to prefer tight matches).
 fn distance(x: &[f64; 4], p: &M4, m: &Meas) -> (f64, f64) {
@@ -253,9 +317,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// Takes the detections of one camera frame (all at time `t`), with
-    /// the road's direction then (radians clockwise from north).
-    pub fn frame(&mut self, t: f64, road: f64, meas: &[Meas]) {
+    /// Takes the detections of one camera frame, with where we were then:
+    /// the road runs our way.
+    pub fn frame(&mut self, us: &Pose, meas: &[Meas]) {
+        let (t, road) = (us.t_s, us.heading);
         let (keep, lost): (Vec<Open>, Vec<Open>) =
             self.open.drain(..).partition(|o| t - o.last_t <= LOST_S);
         self.open = keep;
@@ -270,7 +335,11 @@ impl Tracker {
                     continue;
                 }
                 let (d2, logdet) = distance(x, p, m);
-                if d2 < GATE {
+                let last = [o.x[0], o.x[1]];
+                if d2 < GATE
+                    && near_range(x, p, m)
+                    && (m.class.is_prop() || !through(&o.us, last, us, [m.east, m.north]))
+                {
                     pairs.push((d2 + logdet, ti, mi));
                 }
             }
@@ -291,6 +360,7 @@ impl Tracker {
             o.x = xf;
             o.p = pf;
             o.last_t = t;
+            o.us = *us;
             o.score_sum += m.score;
             o.heights
                 .extend(m.height.filter(|h| h.is_finite() && *h > 0.2));
@@ -315,25 +385,25 @@ impl Tracker {
             }
             self.next_id += 1;
             // Street furniture stands still from the first sighting.
-            let v = if m.class.is_prop() {
-                0.25
-            } else {
-                INIT_SPEED_SD * INIT_SPEED_SD
-            };
+            let v = start_spread(m.class, road);
             let x = [m.east, m.north, 0.0, 0.0];
             let mut p = [[0.0; 4]; 4];
             p[0][0] = m.cov[0][0];
             p[0][1] = m.cov[0][1];
             p[1][0] = m.cov[1][0];
             p[1][1] = m.cov[1][1];
-            p[2][2] = v;
-            p[3][3] = v;
+            for i in 0..2 {
+                for j in 0..2 {
+                    p[2 + i][2 + j] = v[i][j];
+                }
+            }
             self.open.push(Open {
                 id: self.next_id,
                 accel: accel_sd(m.class),
                 x,
                 p,
                 last_t: t,
+                us: *us,
                 votes: vec![(m.class, m.score)],
                 score_sum: m.score,
                 heights: m
@@ -386,7 +456,7 @@ impl Tracker {
         refine: Option<Refine>,
     ) -> (Vec<ObjectTrack>, Vec<Residuals>) {
         self.done.append(&mut self.open);
-        let mut done = stitch(std::mem::take(&mut self.done));
+        let mut done = stitch(std::mem::take(&mut self.done), ego);
         if let Some(refine) = refine {
             for o in &mut done {
                 let meas: Vec<Meas> = o.steps.iter().map(|s| s.m).collect();
@@ -416,6 +486,30 @@ impl Tracker {
             // Range checks use road users only: furniture is placed from
             // its size alone, with looser priors.
             let prop = o.votes[0].0.is_prop();
+            // TDASH_TRACK=50: what that track is made of, ahead and left
+            // of us, metres.
+            if std::env::var("TDASH_TRACK").is_ok_and(|v| v == o.id.to_string()) {
+                for (s, x) in o.steps.iter().zip(&smooth) {
+                    let us = ego.at(s.t);
+                    let (sn, cs) = us.heading.sin_cos();
+                    let rel = |x: [f64; 2]| {
+                        let (de, dn) = (x[0] - us.east, x[1] - us.north);
+                        (de * sn + dn * cs, dn * sn - de * cs)
+                    };
+                    let (z, x) = (rel(s.z()), rel([x[0], x[1]]));
+                    eprintln!(
+                        "{:7.2} s cam {} {:5} {:.2}: measured {:5.1} {:5.1}, smoothed {:5.1} {:5.1}",
+                        s.t,
+                        s.m.cam,
+                        format!("{:?}", s.m.class),
+                        s.m.score,
+                        z.0,
+                        z.1,
+                        x.0,
+                        x.1
+                    );
+                }
+            }
             for (s, x) in o.steps.iter().zip(&smooth).filter(|_| !prop) {
                 let (z, from) = (s.z(), s.m.from);
                 res[s.m.cam].add(ego, s.t, z, x);
@@ -483,8 +577,9 @@ impl Tracker {
 /// split apart: a later piece that starts where an earlier one is (or
 /// would be, coasting at its speed) joins it, and the joined measurements
 /// are filtered again as one track. Two pieces holding boxes from the same
-/// camera frame are two objects and never join.
-fn stitch(pieces: Vec<Open>) -> Vec<Open> {
+/// camera frame are two objects and never join, and neither do two whose
+/// path together would cross our own car.
+fn stitch(pieces: Vec<Open>, ego: &Track) -> Vec<Open> {
     struct Piece {
         t0: f64,
         t1: f64,
@@ -575,6 +670,13 @@ fn stitch(pieces: Vec<Open>) -> Vec<Open> {
     // camera frame on one object.
     let mut group: Vec<usize> = (0..pieces.len()).collect();
     let mut frames: Vec<Vec<(usize, i64)>> = info.iter().map(|p| p.frames.clone()).collect();
+    let mut paths: Vec<Vec<(f64, [f64; 2])>> = info
+        .iter()
+        .map(|p| {
+            let at = p.xs.iter().map(|x| [x[0], x[1]]);
+            p.times.iter().copied().zip(at).collect()
+        })
+        .collect();
     fn root(g: &mut [usize], mut i: usize) -> usize {
         while g[i] != i {
             g[i] = g[g[i]];
@@ -606,6 +708,18 @@ fn stitch(pieces: Vec<Open>) -> Vec<Open> {
         if clash {
             continue;
         }
+        let mut path = paths[ra].clone();
+        path.extend_from_slice(&paths[rb]);
+        path.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let hits = !ego.poses.is_empty()
+            && path.windows(2).any(|w| {
+                let (ua, ub) = (ego.at(w[0].0), ego.at(w[1].0));
+                through(&ua, w[0].1, &ub, w[1].1)
+            });
+        if hits && info[ra].family == Class::Car.family() {
+            continue;
+        }
+        paths[ra] = path;
         let mut merged = std::mem::take(&mut frames[rb]);
         merged.extend_from_slice(&frames[ra]);
         merged.sort_unstable();
@@ -657,8 +771,12 @@ fn refilter(steps: &[Step], accel: (f64, f64)) -> Vec<Step> {
             p[i][j] = m0.cov[i][j];
         }
     }
-    p[2][2] = INIT_SPEED_SD * INIT_SPEED_SD;
-    p[3][3] = INIT_SPEED_SD * INIT_SPEED_SD;
+    let v = start_spread(m0.class, steps[0].road);
+    for i in 0..2 {
+        for j in 0..2 {
+            p[2 + i][2 + j] = v[i][j];
+        }
+    }
     let mut last_t = steps[0].t;
     let mut out: Vec<Step> = Vec::with_capacity(steps.len());
     for (k, s) in steps.iter().enumerate() {
@@ -1228,6 +1346,16 @@ mod tests {
         }
     }
 
+    /// Us, far from everything, heading north.
+    fn away(t: f64) -> Pose {
+        Pose {
+            t_s: t,
+            east: 500.0,
+            north: 0.0,
+            heading: 0.0,
+        }
+    }
+
     #[test]
     fn inverse_round_trips() {
         let a = add(&noise(0.3, (3.0, 0.7), 0.4), &transition(0.3));
@@ -1249,7 +1377,7 @@ mod tests {
         for k in 0..40 {
             let t = k as f64 * 0.2;
             let n = 100.0 - 15.0 * t + wobble[k % wobble.len()];
-            tr.frame(t, 0.0, &[meas(t, 3.0, n)]);
+            tr.frame(&away(t), &[meas(t, 3.0, n)]);
         }
         let ego = Track::default();
         let (tracks, _) = tr.finish(&ego, 1);
@@ -1287,7 +1415,7 @@ mod tests {
             let t = k as f64 * 0.25;
             let mut m = meas(t, 3.0, 20.0);
             m.height = Some(h);
-            tr.frame(t, 0.0, &[m]);
+            tr.frame(&away(t), &[m]);
         }
         let ego = Track::default();
         let (tracks, _) = tr.finish(&ego, 1);
@@ -1309,7 +1437,7 @@ mod tests {
             let mut m = meas(t, 3.0, 20.0 * t + bias);
             m.cam = cam;
             m.cov = [[0.04, 0.0], [0.0, 0.04]];
-            tr.frame(t, 0.0, &[m]);
+            tr.frame(&away(t), &[m]);
         }
         let (tracks, _) = tr.finish(&Track::default(), 2);
         assert_eq!(
@@ -1328,7 +1456,7 @@ mod tests {
             let t = k as f64 * 0.2;
             let a = meas(t, 3.0, 20.0 * t);
             let b = meas(t, 3.0, 20.0 * t + 5.0);
-            tr.frame(t, 0.0, &[a, b]);
+            tr.frame(&away(t), &[a, b]);
         }
         let (tracks, _) = tr.finish(&Track::default(), 1);
         assert_eq!(tracks.len(), 2);

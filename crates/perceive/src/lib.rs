@@ -1,5 +1,6 @@
 //! Perception: lanes, road edges and lead cars from the front camera.
 
+pub mod audit;
 pub mod detect;
 pub mod kalman;
 pub mod lanes;

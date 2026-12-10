@@ -23,6 +23,7 @@ pub mod ba;
 pub mod klt;
 pub mod road;
 pub mod see;
+pub mod sight;
 
 use ba::{C, Cam, K, Obs, Problem, V3};
 use see::{H, KeyFrame, Movers, Trail, W};

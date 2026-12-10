@@ -171,7 +171,7 @@ const PLAIN: Color = Color::srgb(0.32, 0.33, 0.35);
 const STAND_IN: car::Paint = car::Paint {
     color: PLAIN,
     metallic: 0.0,
-    clearcoat: 0.5,
+    clearcoat: 0.0,
 };
 
 fn setup(
@@ -190,9 +190,9 @@ fn setup(
         for _ in 0..MODELS[i].1 {
             let paint = materials.add(StandardMaterial {
                 base_color: PLAIN,
-                perceptual_roughness: 0.35,
-                clearcoat: 0.6,
-                clearcoat_perceptual_roughness: 0.08,
+                // No clear coat: under the sky's light it lays a pale
+                // grey over any colour, black cars included.
+                perceptual_roughness: 0.3,
                 double_sided: true,
                 cull_mode: None,
                 ..default()

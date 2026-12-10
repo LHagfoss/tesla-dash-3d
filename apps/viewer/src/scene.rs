@@ -429,7 +429,12 @@ impl Strips {
         self.idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
     }
 
-    pub fn mesh(self) -> Mesh {
+    pub fn mesh(mut self) -> Mesh {
+        if self.idx.is_empty() {
+            // The renderer warns of a mesh with nothing in it, every frame.
+            self.push(Vec3::ZERO, Vec3::ZERO, 0.0, [0.0; 4]);
+            self.idx = vec![0, 1, 1];
+        }
         let n = self.pos.len();
         Mesh::new(
             PrimitiveTopology::TriangleList,
@@ -443,12 +448,26 @@ impl Strips {
     }
 }
 
+/// A longer hole in the telemetry is left as one, seconds.
+const PATH_GAP_S: f64 = 3.0;
+
 /// The track resampled every `STEP_M` of distance.
 fn resample(replay: &Replay) -> Path {
     let mut points: Vec<PathPoint> = Vec::new();
     let mut dist = 0.0f64;
-    let mut last: Option<&Pose> = None;
-    for p in &replay.track.poses {
+    let mut last: Option<Pose> = None;
+    // Between two clips half a second of telemetry is missing: filled in.
+    let gaps = replay.track.poses.windows(2).flat_map(|w| {
+        let gap = w[1].t_s - w[0].t_s;
+        let n = if gap < PATH_GAP_S {
+            (gap / 0.04).ceil() as usize
+        } else {
+            1
+        };
+        (0..n.max(1)).map(move |k| w[0].t_s + gap * k as f64 / n.max(1) as f64)
+    });
+    let poses = gaps.map(|t| replay.track.at(t));
+    for p in poses.chain(replay.track.poses.last().copied()) {
         if let Some(l) = last {
             let d = (p.east - l.east).hypot(p.north - l.north);
             if d < STEP_M {
@@ -460,7 +479,7 @@ fn resample(replay: &Replay) -> Path {
         let h = p.heading as f32;
         points.push(PathPoint {
             t_s: p.t_s,
-            pos: world(p),
+            pos: world(&p),
             // Forward is (sin h, 0, -cos h); left is forward turned 90° CCW.
             left: Vec3::new(-h.cos(), 0.0, -h.sin()),
             dist: dist as f32,

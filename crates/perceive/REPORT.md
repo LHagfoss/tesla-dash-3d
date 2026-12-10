@@ -264,3 +264,41 @@ pixels are dropped.
 
 Surround heights: median 0.3 m, p75 2.9 m, p90 7.5 m, p99 13.1 m. The
 second run drops far trees (the 15 % depth floor), hence fewer trees.
+
+## Cars driving through us (2026-12-10)
+
+`tdash cars <drive>` compares the drawn cars with the camera boxes: ghosts
+(drawn, no box), misses (a sure box, no car), cars through us or through the
+chase camera, and jumps. Day drive, before and after:
+
+| | Before | After |
+|---|---|---|
+| Tracks through our own car | 3 | 0 |
+| Ghosts at 6-15 / 15-30 / 30-45 m | 23.2 / 5.1 / 4.3 % | 20.2 / 3.0 / 3.5 % |
+| Sure boxes with no car | 7.1 % of 11 030 | 6.4 % |
+| Front boxes off the smoothed path, median / p90 | 0.7 / 6.6 m | 0.5 / 4.5 m |
+| Tracks ranged from their own height | 17 | 122 |
+
+(The near ghosts left are mostly the audit's: a car in the next lane that is
+half out of the front picture. The footage shows them where they are drawn.)
+
+What it took:
+
+- Cars "through us" were two cars joined as one, on either side of us. Now a
+  track may not step through our car (`through`), nor a join make it, and a
+  box must be about as far off as the track (`near_range`): a box 60 m away
+  has a range so loose that the Mahalanobis gate let it onto a car beside us.
+- Ranges come from the measured camera pose of the moment and the road's
+  real height (`tdash_calib::sight`), not a level car on a plane. Front-camera
+  road range over size range went from 1.11-1.22 to 0.98-1.02.
+- Beside our road the ground's height is a guess, so the road cue counts for
+  less there. Oncoming cars behind a grass crest are placed by size.
+- A car's height is learnt from all its boxes, not only very close ones.
+- A new track may be fast along the road but not across it.
+
+`TDASH_TRACK=<id> tdash objects ... --retrack` prints what a track is made
+of; `TDASH_CUES=1` how the two range cues agree.
+
+Viewer: the clear coat laid pale grey over every car under the overcast
+light (a black car came out (170, 170, 170)); without it the measured colours
+show.

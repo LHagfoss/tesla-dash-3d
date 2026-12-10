@@ -132,13 +132,15 @@ fn read(
             .as_array()
             .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(1.0) as f32).collect())
             .unwrap_or_else(|| vec![1.0; 4]);
+        // The textures are drawn bright; wheels come out white.
+        let dim = if texture.is_some() { 0.55 } else { 1.0 };
         let shiny = ["chrome", "metall", "rim"].iter().any(|s| name.contains(s));
         let material = StandardMaterial {
             base_color: if clear {
                 // Windows: dark, as nothing is inside.
                 Color::srgb(0.03, 0.035, 0.04)
             } else {
-                Color::linear_rgb(factor[0], factor[1], factor[2])
+                Color::linear_rgb(factor[0] * dim, factor[1] * dim, factor[2] * dim)
             },
             base_color_texture: texture,
             perceptual_roughness: if clear {

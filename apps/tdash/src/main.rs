@@ -77,6 +77,17 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
+    /// Compare the tracked cars with what the cameras saw: ghosts, misses,
+    /// cars driven through us
+    Cars {
+        drive: PathBuf,
+        /// Another tracks file than the drive's
+        #[arg(long)]
+        tracks: Option<PathBuf>,
+        /// How many of the worst ghosts to list
+        #[arg(long, default_value_t = 12)]
+        worst: usize,
+    },
     /// Save real photographs to polish a clip's frames by (`enhance --refs`)
     Refs {
         drive: PathBuf,
@@ -276,13 +287,22 @@ fn main() -> Result<()> {
                 rate_hz: rate,
                 min_score,
             };
+            let measured = tdash_calib::sight::Measured::load(&drive, &track);
+            let sight = measured
+                .as_ref()
+                .map(|m| m as &dyn tdash_perceive::objects::Sight);
             if retrack {
-                tdash_perceive::objects::retrack(&drive, &d, &track, &opts)?;
+                tdash_perceive::objects::retrack(&drive, &d, &track, sight, &opts)?;
             } else {
-                tdash_perceive::objects::run(&drive, &d, &track, &opts)?;
+                tdash_perceive::objects::run(&drive, &d, &track, sight, &opts)?;
             }
             Ok(())
         }
+        Command::Cars {
+            drive,
+            tracks,
+            worst,
+        } => run_cars(&drive, tracks, worst),
         Command::Refs {
             drive,
             start,
@@ -470,6 +490,52 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn run_cars(drive: &Path, tracks: Option<PathBuf>, worst: usize) -> Result<()> {
+    use tdash_core::objects::{DETECTIONS_FILE, STAGE_DIR, TRACKS_FILE, Tracks};
+    let dir = drive.join(STAGE_DIR);
+    let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(drive)?);
+    let rig: Vec<tdash_perceive::rig::Fitted> =
+        serde_json::from_slice(&std::fs::read(dir.join("rig.json"))?)?;
+    let boxes: Vec<tdash_core::objects::Placed> =
+        std::fs::read_to_string(dir.join(DETECTIONS_FILE))?
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+    let file = tracks.unwrap_or_else(|| dir.join(TRACKS_FILE));
+    let cars: Tracks = serde_json::from_slice(&std::fs::read(file)?)?;
+    let a = tdash_perceive::audit::run(&track, &rig, &boxes, &cars.tracks);
+    let pct = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
+    for (i, bin) in ["6-15 m", "15-30 m", "30-45 m"].iter().enumerate() {
+        println!(
+            "ghosts {bin:8} {:5.1} % of {} car moments",
+            pct(a.ghost[i], a.drawn[i]),
+            a.drawn[i]
+        );
+    }
+    println!(
+        "missed          {:5.1} % of {} boxes",
+        pct(a.missed, a.boxes),
+        a.boxes
+    );
+    println!("jumps           {}", a.jumps);
+    println!("through us      {:?}", a.through_us);
+    println!(
+        "through view    {} {:.1?}",
+        a.through_view.len(),
+        a.through_view
+    );
+    for g in a.ghosts.iter().take(worst) {
+        println!(
+            "ghost {:5} {:6.1}-{:5.1} s, {:4.0} m ahead, {:4.0} m left",
+            g.id, g.from, g.to, g.ahead, g.left
+        );
+    }
+    let mut m: Vec<_> = a.missed_at.into_iter().collect();
+    m.sort_by_key(|x| std::cmp::Reverse(x.1));
+    println!("missed most at  {:?}", &m[..m.len().min(12)]);
+    Ok(())
 }
 
 fn run_ingest(folder: &Path, out: &Path) -> Result<()> {
