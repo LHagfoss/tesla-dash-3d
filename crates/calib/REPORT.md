@@ -70,6 +70,30 @@ What it does further down:
 (Cars: the review's tracking fixes count in "after"; same boxes, rear ones
 relabelled. They alone gave 18 / 8, 14, 0 and 5.0.)
 
+## The road's height (2026-12-10)
+
+The solved motion climbs hills and leans with the road, while the viewer
+draws everything at height zero. Projecting the photo road onto zero put it
+0.45 m off at 180 s and 0.69 m at 210 s (the hill): zebra stripes for lanes.
+`road.rs` makes a road surface per window from the car's height, lean and
+grade; the photo road and the splats are brought down to it
+(`docs/decisions/0004`).
+
+`tdash road <drive>` measures it: how far the solved road points lie from
+the drawn road. Points in our own lane within 15 cm:
+
+| Window from | Flat | Now | | Window from | Flat | Now |
+|---|---|---|---|---|---|---|
+| 0 s | 60 % | 97 % | | 150 s | 90 % | 96 % |
+| 30 s | 91 % | 97 % | | 180 s | 6 % | 96 % |
+| 60 s | 95 % | 97 % | | 210 s | 6 % | 94 % |
+| 90 s | 29 % | 98 % | | 240 s | 18 % | 97 % |
+| 120 s | 50 % | 97 % | | 270 s | 89 % | 88 % |
+
+The middle miss is 1 cm. Beside it (3 to 8 m) at most 16 cm, at 210 s left.
+Past 15 m to the side the lean stops; the land there has a height of its own,
+and a ditch still lies under the flat ground.
+
 ## Speed
 
 Six 8 s stretches: 2 to 3 min on all cores, about 9 min on the slow ones

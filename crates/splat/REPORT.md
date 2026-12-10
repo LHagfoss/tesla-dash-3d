@@ -30,6 +30,11 @@ the older recipe below, and why:
   their stand-ins.
 - 5 frames a second at 960 px, 15 000 steps, 2.5 M splats: 37 min a 30 s
   window at 55 % GPU time; cleaning keeps 24 %.
+- **Hills are taken out** (`docs/decisions/0004`): `splat-clean` lowers every
+  splat by the road's height, and the starting points lie on the real road.
+  Cleaned again this way, 180 and 210 s lost 20 and 32 % of their splats:
+  road hovering over the drawn one. The raw export is kept (`raw.ply`), as
+  those two were cleaned wrongly first and what that dropped is gone.
 - `splat-clean` keeps the verge (it drops ground only within 9 m of the
   path) and drops sky-coloured fringes.
 
@@ -164,7 +169,12 @@ Tried and dropped:
   Matching means and spreads instead swung from x0.67 to x1.5 frame to
   frame: the overlaps mix grass and road a little out of register.
 
-Limits: a flat road (kerbs, verges and anything standing smear outward);
+Since 2026-12-10 it also follows the road's height (`crates/calib/REPORT.md`).
+The viewer must draw it before the splats (`FIRST` in
+`apps/viewer/src/atlas.rs`): they leave no depth, and for half a day the
+coarse ground painted over every bush.
+
+Limits: beside the road (kerbs, verges and anything standing smear outward);
 the ground beside a car driving alongside us is never seen; poses come from
 speed and heading only on this drive (no GPS).
 

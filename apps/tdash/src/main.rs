@@ -189,6 +189,8 @@ enum Command {
         #[arg(long)]
         secs: Option<f64>,
     },
+    /// How far the road as solved lies from the road as drawn
+    Road { drive: PathBuf },
     /// Clean a trained splat (faint and huge splats, floaters over our own
     /// road, anything far off the path) into the window's `splat.ply`
     SplatClean {
@@ -416,6 +418,32 @@ fn main() -> Result<()> {
             tdash_splat::ground::build(&drive, &d, &track, &opts)?;
             Ok(())
         }
+        Command::Road { drive } => {
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let (_, poses) =
+                tdash_calib::load(&drive).context("not calibrated (`tdash calibrate`)")?;
+            println!(
+                "window   own lane: points, over flat, over road, within 15 cm  | left 3-8 m | right 3-8 m"
+            );
+            for c in tdash_calib::road::check(&track, &poses) {
+                let [own, left, right] = c.bands;
+                println!(
+                    "{:6.1} s {:6} {:+6.2} m {:+6.2} m {:3.0} -> {:3.0} % | {:+.2} -> {:+.2} m | {:+.2} -> {:+.2} m",
+                    c.from,
+                    own.0,
+                    own.1,
+                    own.2,
+                    100.0 * c.close[0],
+                    100.0 * c.close[1],
+                    left.1,
+                    left.2,
+                    right.1,
+                    right.2,
+                );
+            }
+            Ok(())
+        }
         Command::SplatClean {
             drive,
             window,
@@ -424,7 +452,9 @@ fn main() -> Result<()> {
             let samples = ingest::read_telemetry(&drive)?;
             let track = tdash_core::track::Track::from_samples(&samples);
             let opts = tdash_splat::CleanOptions::default();
-            let (kept, total) = tdash_splat::clean(&window, &input, &track, &opts)?;
+            let found = tdash_calib::load(&drive);
+            let poses = found.as_ref().map(|(_, p)| p);
+            let (kept, total) = tdash_splat::clean(&window, &input, &track, poses, &opts)?;
             eprintln!(
                 "splat: kept {kept} of {total} splats ({:.0} %)",
                 100.0 * kept as f64 / total.max(1) as f64

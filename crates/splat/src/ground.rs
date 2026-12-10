@@ -1,6 +1,7 @@
 //! A photographic road atlas from all six cameras: every camera's frames
 //! laid on a flat ground grid in world metres, so the road beside and
 //! behind the car is the real one too, not only what the front camera saw.
+//! Hills and banked bends come out flat: see `tdash_calib::road`.
 //!
 //! - Frames at the detection rate (`tdash objects`, 5 Hz), so each frame
 //!   has its own road-user boxes to mask out; our own car is masked by its
@@ -28,7 +29,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
-use tdash_calib::Calibrated;
+use tdash_calib::{Calibrated, road::Road};
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
 use tdash_core::track::{Pose, Track};
 use tdash_core::{Camera, Drive};
@@ -242,6 +243,11 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
     let mut cams: Vec<Cam> = rig.into_iter().map(Cam::new).collect();
     cams.sort_by_key(|c| c.fitted.camera != Camera::Front);
     let found = tdash_calib::load(drive_dir);
+    let roads: Vec<Road> = found
+        .iter()
+        .flat_map(|(_, p)| &p.windows)
+        .map(|w| Road::new(track, w))
+        .collect();
     for cam in &mut cams {
         cam.still = still_mask(drive, cam)?;
         cam.exact = found
@@ -293,9 +299,13 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
                     (Some(c), Some(_)) => Some(c.at(track, window, t, GROUND_ROW)),
                     _ => None,
                 };
+                let road = found
+                    .as_ref()
+                    .and_then(|(_, p)| p.index(t))
+                    .map(|i| &roads[i]);
                 cam.untint(&mut rgb);
-                cells += lay(cam, &rgb, &mask, &pose, t, &SHARP, &mut tiles);
-                lay(cam, &rgb, &mask, &pose, t, &WIDE, &mut wide);
+                cells += lay(cam, &rgb, &mask, road, &pose, t, &SHARP, &mut tiles);
+                lay(cam, &rgb, &mask, road, &pose, t, &WIDE, &mut wide);
                 frames += 1;
             }
             if !alive {
@@ -412,12 +422,12 @@ impl Cam {
         }
     }
 
-    /// Where a spot on the road (metres east and north) lands in the
+    /// Where a spot on the road (metres east, north and up) lands in the
     /// working image, by the measured camera and motion.
-    fn seen(&self, e: f64, n: f64) -> Option<(f32, f32)> {
+    fn seen(&self, e: f64, n: f64, up: f64) -> Option<(f32, f32)> {
         let (p, a) = self.view.as_ref()?;
         let c = self.exact.as_ref()?;
-        let q = tdash_calib::ba::apply_t(a, [e - p[0], n - p[1], -p[2]]);
+        let q = tdash_calib::ba::apply_t(a, [e - p[0], n - p[1], up - p[2]]);
         let z = f64::from(self.w) / tdash_calib::see::W as f64;
         let [u, v] = tdash_calib::ba::lens(&c.cam().p, q)?.map(|x| x * z);
         (u >= 0.0 && v >= 0.0 && u < f64::from(self.w) - 1.0 && v < f64::from(self.h) - 1.0)
@@ -637,10 +647,12 @@ fn frame_mask(cam: &Cam, dets: &[Placed], t: f64) -> Vec<bool> {
 type Obs = (u32, [f32; 3], f32);
 
 /// Lays one frame onto the tiles it sees; returns how many cells it fed.
+#[allow(clippy::too_many_arguments)]
 fn lay(
     cam: &mut Cam,
     rgb: &[u8],
     mask: &[bool],
+    road: Option<&Road>,
     pose: &Pose,
     t: f64,
     grid: &Grid,
@@ -677,6 +689,7 @@ fn lay(
                             cam_ref,
                             rgb,
                             mask,
+                            road,
                             pose,
                             grid,
                             key,
@@ -746,6 +759,7 @@ fn observe(
     cam: &Cam,
     rgb: &[u8],
     mask: &[bool],
+    road: Option<&Road>,
     pose: &Pose,
     grid: &Grid,
     key: (i32, i32),
@@ -791,7 +805,7 @@ fn observe(
             }
             let fade = ((far - dist) / grid.fade_m).min(1.0) as f32;
             let spot = if cam.view.is_some() {
-                cam.seen(e, n)
+                cam.seen(e, n, road.map_or(0.0, |r| r.height(e, n)))
             } else {
                 cam.project([x, y, 0.0])
             };

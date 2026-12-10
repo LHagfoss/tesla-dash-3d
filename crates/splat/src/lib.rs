@@ -22,6 +22,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use tdash_calib::road::Road;
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, Track};
 use tdash_core::{Camera, Drive};
@@ -64,6 +65,15 @@ pub struct Origin {
     pub north: f64,
     pub from: f64,
     pub secs: f64,
+}
+
+impl Origin {
+    /// The road's height at a spot of the window's frame.
+    fn height(&self, road: Option<&Road>, at: [f32; 3]) -> f64 {
+        road.map_or(0.0, |r| {
+            r.height(self.east + f64::from(at[0]), self.north - f64::from(at[2]))
+        })
+    }
 }
 
 /// Grow detection boxes by this much on each side (fraction of the box).
@@ -149,11 +159,19 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
     let mut frames = Vec::new();
     let mut seeds: Vec<([f32; 3], [u8; 3])> = Vec::new();
     let mut guessed = 0usize;
+    // The middle of the stretch tells which solved motion is its own: the
+    // one before and after reach a moment into it, at another height.
+    let middle = opts.from + opts.secs / 2.0;
+    let hills = found
+        .as_ref()
+        .and_then(|(_, poses)| poses.window(middle))
+        .map(|w| Road::new(track, w));
+    let height = |e: f64, n: f64| hills.as_ref().map_or(0.0, |r| r.height(e, n));
     // The points the calibration followed, coloured as the frames go by.
     let mut dots: Vec<Dot> = found
         .iter()
         .flat_map(|(_, poses)| &poses.windows)
-        .filter(|w| w.from < opts.from + opts.secs && w.from + w.secs > opts.from)
+        .filter(|w| w.from + 0.5 < opts.from + opts.secs && w.from + w.secs > opts.from + 0.5)
         .flat_map(|w| &w.points)
         .map(|p| Dot {
             at: p.map(f64::from),
@@ -305,6 +323,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
                         &mount,
                         &pose,
                         &origin,
+                        hills.as_ref(),
                         opts.whole,
                     );
                     if let (true, Some((c, _))) = (opts.whole, exact) {
@@ -369,7 +388,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let known = dots.len();
         seeds.extend(
             dots.iter()
-                .filter(|d| d.n > 0 && d.at[2] > SUNK_M)
+                .filter(|d| d.n > 0 && d.at[2] - height(d.at[0], d.at[1]) > SUNK_M)
                 .map(|d| {
                     let p = [
                         (d.at[0] - origin.east) as f32,
@@ -517,7 +536,7 @@ fn cam_to_world(cam: &Fitted, pose: &Pose, origin: &Origin) -> [[f32; 4]; 4] {
 const BONNET: f64 = 0.91;
 /// How far out the road is guessed when training the whole street, metres.
 const NEAR_M: f32 = 20.0;
-/// Followed points lower than this are mistakes, metres.
+/// Followed points lower than this under the road are mistakes, metres.
 const SUNK_M: f64 = -1.5;
 /// Followed points are coloured from at most this far, metres.
 const SEE_M: f64 = 120.0;
@@ -575,6 +594,7 @@ fn seed(
     mount: &tdash_perceive::rig::Mount,
     pose: &Pose,
     origin: &Origin,
+    road: Option<&Road>,
     whole: bool,
 ) {
     let (wf, hf) = (w as f32, h as f32);
@@ -600,7 +620,9 @@ fn seed(
                 }
                 None => continue,
             };
-            seeds.push((to_world(p, pose, origin, true), colour));
+            let mut at = to_world(p, pose, origin, true);
+            at[1] += origin.height(road, at) as f32;
+            seeds.push((at, colour));
         }
     }
 }
@@ -888,15 +910,23 @@ impl Default for CleanOptions {
     }
 }
 
-/// Filters a trained splat (Brush's PLY, all-float properties) into the
+/// Filters a trained splat (Brush's PLY, all-float properties) and brings it
+/// down to the flat road the rest of the scene stands on, into the
 /// window's `splat.ply` and returns (kept, total).
 pub fn clean(
     window: &Path,
     input: &Path,
     track: &Track,
+    poses: Option<&tdash_calib::Poses>,
     opts: &CleanOptions,
 ) -> Result<(usize, usize)> {
     let origin: Origin = serde_json::from_slice(&fs::read(window.join(ORIGIN_FILE))?)?;
+    let road = poses
+        .and_then(|p| p.window(origin.from + origin.secs / 2.0))
+        .map(|w| Road::new(track, w));
+    if road.is_none() {
+        eprintln!("splat: no solved motion here, the road is taken as flat");
+    }
     let bytes = fs::read(input).with_context(|| format!("{}", input.display()))?;
     let end = b"end_header\n";
     let head_len = bytes
@@ -957,6 +987,7 @@ pub fn clean(
             continue;
         }
         let (px, py, pz) = (f(s, x), f(s, y), f(s, z));
+        let py = py - origin.height(road.as_ref(), [px, py, pz]) as f32;
         let d = path
             .iter()
             .map(|q| (q[0] - px).hypot(q[1] - pz))
@@ -991,17 +1022,21 @@ pub fn clean(
         if d > opts.max_dist || (d < opts.corridor && py > opts.corridor_top && !hangs) {
             continue;
         }
+        let row = out.len();
         out.extend_from_slice(s);
+        out[row + y * 4..row + y * 4 + 4].copy_from_slice(&py.to_le_bytes());
         kept += 1;
     }
     let header = header.replace(
         &format!("element vertex {count}\n"),
         &format!("element vertex {kept}\n"),
     );
-    let mut file = BufWriter::new(File::create(window.join("splat.ply"))?);
+    let part = window.join("splat.part");
+    let mut file = BufWriter::new(File::create(&part)?);
     file.write_all(header.as_bytes())?;
     file.write_all(&out)?;
     file.flush()?;
+    fs::rename(part, window.join("splat.ply"))?;
     Ok((kept, count))
 }
 
@@ -1122,6 +1157,64 @@ fn read_png(path: &Path) -> Result<Png> {
 mod tests {
     use super::*;
     use tdash_perceive::rig::hw4;
+
+    /// On a hill 4 m up, what stands on the road stays, as high above the
+    /// flat road as it stood above the hill; the road itself goes.
+    #[test]
+    fn cleaning_brings_a_hill_down() {
+        let dir = std::env::temp_dir().join(format!("tdash-hill-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let origin = Origin {
+            east: 100.0,
+            north: 50.0,
+            from: 0.0,
+            secs: 10.0,
+        };
+        fs::write(dir.join(ORIGIN_FILE), serde_json::to_vec(&origin).unwrap()).unwrap();
+        let track = Track {
+            poses: (0..=110)
+                .map(|i| Pose {
+                    t_s: f64::from(i) * 0.1,
+                    east: 100.0,
+                    north: 50.0 + f64::from(i),
+                    heading: 0.0,
+                })
+                .collect(),
+            gps: false,
+        };
+        let poses = tdash_calib::Poses {
+            windows: vec![tdash_calib::PoseWindow {
+                from: -0.1,
+                secs: 10.0,
+                step: 0.1,
+                knots: vec![[0.0, 0.0, 4.0, 0.0, 0.0, 0.0]; 103],
+                points: Vec::new(),
+                clocks: Default::default(),
+            }],
+        };
+        let names = [
+            "x", "y", "z", "opacity", "f_dc_0", "f_dc_1", "f_dc_2", "scale_0", "scale_1", "scale_2",
+        ];
+        let mut ply = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 2\n");
+        names
+            .iter()
+            .for_each(|n| ply += &format!("property float {n}\n"));
+        let mut ply = (ply + "end_header\n").into_bytes();
+        for height in [4.05f32, 5.0] {
+            for v in [10.0, height, -20.0, 5.0, 0.0, 0.0, 0.0, -3.0, -3.0, -3.0] {
+                ply.extend((v as f32).to_le_bytes());
+            }
+        }
+        fs::write(dir.join("raw.ply"), ply).unwrap();
+        let opts = CleanOptions::default();
+        let got = clean(&dir, &dir.join("raw.ply"), &track, Some(&poses), &opts).unwrap();
+        let out = fs::read(dir.join("splat.ply")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, (1, 2));
+        let row = &out[out.len() - names.len() * 4..];
+        let up = f32::from_le_bytes(row[4..8].try_into().unwrap());
+        assert!((up - 1.0).abs() < 1e-3, "{up}");
+    }
 
     #[test]
     fn front_camera_looks_along_the_heading() {

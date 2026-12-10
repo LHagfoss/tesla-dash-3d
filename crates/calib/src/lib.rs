@@ -21,6 +21,7 @@ use tdash_perceive::rig::{Fitted, Lens};
 
 pub mod ba;
 pub mod klt;
+pub mod road;
 pub mod see;
 
 use ba::{C, Cam, K, Obs, Problem, V3};
@@ -102,10 +103,20 @@ pub fn load(drive_dir: &Path) -> Option<(Vec<Calibrated>, Poses)> {
 }
 
 impl Poses {
+    /// Which window covers a moment. Where one ends and the next begins
+    /// both have it, each at its own height: it is the next one's.
+    pub fn index(&self, t: f64) -> Option<usize> {
+        let find = |slack: f64| {
+            self.windows.iter().position(|w| {
+                let from = w.from + w.step;
+                t >= from - slack * w.step && t < from + w.secs + slack * w.step
+            })
+        };
+        find(0.0).or_else(|| find(1.0))
+    }
+
     pub fn window(&self, t: f64) -> Option<&PoseWindow> {
-        self.windows
-            .iter()
-            .find(|w| t >= w.from && t <= w.from + w.step + w.secs)
+        self.index(t).map(|i| &self.windows[i])
     }
 }
 
@@ -851,6 +862,27 @@ fn road(pb: &Problem, world: &World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_starts_where_the_one_before_ends() {
+        let window = |from: f64| PoseWindow {
+            from: from - KNOT_S,
+            secs: 30.0,
+            step: KNOT_S,
+            knots: vec![[0.0; K]; 303],
+            points: Vec::new(),
+            clocks: HashMap::new(),
+        };
+        let poses = Poses {
+            windows: vec![window(150.0), window(180.0)],
+        };
+        let at = |t: f64| poses.index(t);
+        assert_eq!(at(149.95), Some(0));
+        assert_eq!(at(179.9), Some(0));
+        assert_eq!(at(180.0), Some(1));
+        assert_eq!(at(210.05), Some(1));
+        assert_eq!((at(149.8), at(210.2)), (None, None));
+    }
 
     #[test]
     fn a_camera_survives_the_trip_to_the_rig_file() {
