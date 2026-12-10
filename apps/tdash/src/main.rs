@@ -50,6 +50,9 @@ enum Command {
     /// Give the tracked vehicles their own colours, from the footage
     /// (again after `tdash objects`, with or without `--retrack`)
     Paint { drive: PathBuf },
+    /// Find the traffic lights and what they showed, into
+    /// `stages/objects/lights.json` (run after `calibrate` and `objects`)
+    Lights { drive: PathBuf },
     /// Detect cars, trucks, cyclists and people on every camera (RF-DETR),
     /// place them on the road and track them, into `stages/objects/`
     Objects {
@@ -210,6 +213,13 @@ fn main() -> Result<()> {
             let d = ingest::read_drive(&drive)?;
             let n = tdash_splat::paint::run(&drive, &d)?;
             println!("{n} vehicles have their colour");
+            Ok(())
+        }
+        Command::Lights { drive } => {
+            let d = ingest::read_drive(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(&drive)?);
+            let n = tdash_splat::lights::run(&drive, &d, &track)?;
+            println!("{n} traffic lights");
             Ok(())
         }
         Command::Objects {

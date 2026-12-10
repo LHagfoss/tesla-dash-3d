@@ -12,6 +12,7 @@ mod glass;
 mod groundcam;
 mod hud;
 mod lanes;
+mod lights;
 mod models;
 mod objects;
 mod plants;
@@ -182,7 +183,17 @@ fn shoot(
             shot.taken += 1;
         }
     } else if t > shot.wait + shot.gap * (shot.count - 1) as f32 + 2.0 {
-        exit.write(AppExit::Success);
+        // A busy GPU can take its time over the last one.
+        let last = shot.path_for(shot.count - 1);
+        let saved = last.metadata().is_ok_and(|m| {
+            m.modified()
+                .ok()
+                .and_then(|w| w.elapsed().ok())
+                .is_some_and(|d| d.as_secs_f32() > 0.5 && d.as_secs_f32() < t)
+        });
+        if saved || t > shot.wait + shot.gap * shot.count as f32 + 60.0 {
+            exit.write(AppExit::Success);
+        }
     }
 }
 
@@ -347,6 +358,7 @@ fn main() -> Result<()> {
             glass::GlassPlugin,
             groundcam::GroundCamPlugin,
             lanes::LanesPlugin,
+            lights::LightsPlugin::new(&args.drive),
             objects::ObjectsPlugin,
             splats::SplatsPlugin::new(&args.drive),
             plants::PlantsPlugin::new(&args.drive),

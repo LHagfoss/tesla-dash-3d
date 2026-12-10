@@ -11,6 +11,8 @@ pub const STAGE_DIR: &str = "stages/objects";
 pub const TRACKS_FILE: &str = "tracks.json";
 /// Every placed detection, one JSON object per line, for checking.
 pub const DETECTIONS_FILE: &str = "detections.jsonl";
+/// The traffic lights (`tdash lights`), in the stage folder.
+pub const LIGHTS_FILE: &str = "lights.json";
 
 /// A parked vehicle is off our path at this distance, metres, looking this
 /// long before and after it was seen, seconds.
@@ -154,6 +156,31 @@ impl ObjectTrack {
         self.size
             .map_or_else(|| self.class.size(), |[l, w, h]| (l, w, h))
     }
+}
+
+/// The lit lamp of a traffic light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lamp {
+    Red,
+    Yellow,
+    Green,
+}
+
+/// A traffic light that faced us.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Light {
+    /// Middle of its head, world metres, and height above the road.
+    pub east: f64,
+    pub north: f64,
+    pub up: f64,
+    /// Which way we drove when we saw it, radians: it faces back at us.
+    pub heading: f64,
+    /// When it was seen, drive seconds.
+    pub from: f64,
+    pub to: f64,
+    /// What it showed, from each time on.
+    pub states: Vec<(f64, Lamp)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
