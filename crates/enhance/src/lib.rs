@@ -274,7 +274,7 @@ pub struct Options {
     pub height: u32,
     pub half: bool,
     /// How much of the last polished frame, moved along with the scene, goes
-    /// into the model and into what comes out: 0 (none) to 1.
+    /// into the next: 0 (none) to 1.
     pub carry: f32,
     /// Photographs to polish by, named like the frames that bring in a new
     /// one; they go with the two-picture model.
@@ -290,27 +290,23 @@ pub struct Options {
 /// The last frame counts for less the worse it matches, down to nothing
 /// this far off (of 255).
 const CARRY_TAU: f32 = 14.0;
-/// The share of the last frame kept in the sky, where nothing moves.
-const CARRY_SKY: f32 = 0.7;
-
-/// The painted sky of the renders.
-fn like_sky(p: &[u8]) -> bool {
-    [166u8, 171, 174]
-        .iter()
-        .zip(p)
-        .all(|(a, b)| a.abs_diff(*b) < 14)
+/// The frame before, moved to where the scene is in this one.
+struct Followed {
+    render: image::Rgb,
+    polished: image::Rgb,
+    /// How far to trust it at each pixel, by the renders before and now.
+    trust: Vec<f32>,
 }
 
-/// A polished frame moved to where the scene is in the next one, and how
-/// far to trust it at each pixel, by the renders before and now.
-fn followed(
-    before: &image::Rgb,
-    polished: &image::Rgb,
-    now: &image::Rgb,
-) -> (image::Rgb, Vec<f32>) {
+fn followed(before: &image::Rgb, polished: &image::Rgb, now: &image::Rgb) -> Followed {
     let f = flow::flow(before, now);
-    let t = flow::trust(&flow::carry(before, &f), now, CARRY_TAU);
-    (flow::carry(polished, &f), t)
+    let render = flow::carry(before, &f);
+    let trust = flow::trust(&render, now, CARRY_TAU);
+    Followed {
+        render,
+        polished: flow::carry(polished, &f),
+        trust,
+    }
 }
 
 /// Input change (mean absolute, 0-255) at which smoothing stops.
@@ -353,58 +349,37 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
     for (i, path) in files.iter().enumerate() {
         let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-        let (fix, timing) =
-            match (&mut difix, &opts.fixed) {
-                (Some(difix), _) => {
-                    // The last frame where this one can be matched to it.
-                    let last = match &prev {
-                        Some((ps, po)) if opts.carry > 0.0 => Some(followed(ps, po, &src)),
-                        _ => None,
-                    };
-                    let start =
-                        match &last {
-                            // Not the sky: fed back, it grows blobs.
-                            Some((po, t)) => image::mix(&src, po, |i, p| {
-                                if like_sky(p) { 0.0 } else { opts.carry * t[i] }
-                            }),
-                            None => src.copy(),
-                        };
-                    if let Some(file) = opts.refs.as_ref().map(|d| d.join(format!("{stem}.png")))
-                        && file.is_file()
-                    {
-                        photo = Some(image::fit(
-                            &image::read_png(&file)?,
-                            opts.width,
-                            opts.height,
-                        ));
-                    }
-                    let (out, timing) = difix.polish(&start, photo.as_ref())?;
-                    let out = match &last {
-                        Some((po, t)) => {
-                            let share: Vec<f32> = src
-                                .data
-                                .chunks_exact(3)
-                                .zip(t)
-                                .map(|(p, t)| t * if like_sky(p) { CARRY_SKY } else { opts.carry })
-                                .collect();
-                            image::mix(&out, po, |i, _| share[i])
-                        }
-                        None => out,
-                    };
-                    (out, timing)
+        let (fix, timing) = match (&mut difix, &opts.fixed) {
+            (Some(difix), _) => {
+                if let Some(file) = opts.refs.as_ref().map(|d| d.join(format!("{stem}.png")))
+                    && file.is_file()
+                {
+                    let p = image::read_png(&file)?;
+                    photo = Some(image::fit(&p, opts.width, opts.height));
                 }
-                (None, Some(dir)) => {
-                    let raw = dir.join(format!("{stem}-difix.png"));
-                    let file = if raw.is_file() {
-                        raw
-                    } else {
-                        dir.join(format!("{stem}.png"))
-                    };
-                    let img = image::read_png(&file)?;
-                    (image::fit(&img, opts.width, opts.height), Timing::default())
-                }
-                (None, None) => unreachable!("the model is loaded unless --fixed is given"),
-            };
+                difix.polish(&src, photo.as_ref())?
+            }
+            (None, Some(dir)) => {
+                let raw = dir.join(format!("{stem}-difix.png"));
+                let file = if raw.is_file() {
+                    raw
+                } else {
+                    dir.join(format!("{stem}.png"))
+                };
+                let img = image::read_png(&file)?;
+                (image::fit(&img, opts.width, opts.height), Timing::default())
+            }
+            (None, None) => unreachable!("the model is loaded unless --fixed is given"),
+        };
+        // Only what comes out: the model fed its own pictures starts to
+        // invent things (paving, kerbs) and drifts off in colour.
+        let last = prev.as_ref().map(|(ps, po)| followed(ps, po, &src));
+        let fix = match &last {
+            Some(l) if opts.carry > 0.0 => {
+                image::mix(&fix, &l.polished, |i, _| opts.carry * l.trust[i])
+            }
+            _ => fix,
+        };
         let out = match (&prev, opts.smooth > 0.0) {
             (Some((ps, po)), true) => {
                 image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
@@ -433,10 +408,10 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
             sum_in += di;
             sum_out += dout;
             pairs += 1;
-            let (moved, t) = followed(ps, po, &src);
-            let (was, _) = followed(ps, ps, &src);
-            flicker.0 += image::mean_diff_where(&was, &src, &t);
-            flicker.1 += image::mean_diff_where(&moved, &out, &t);
+            if let Some(l) = &last {
+                flicker.0 += image::mean_diff_where(&l.render, &src, &l.trust);
+                flicker.1 += image::mean_diff_where(&l.polished, &out, &l.trust);
+            }
         }
         println!("{line}");
         // The first frame pays for shader compilation; leave it out.

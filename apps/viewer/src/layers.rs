@@ -1,8 +1,8 @@
 //! The picture in layers (`--shot` with `--layer`), so diffusion polishes
 //! the street alone and the cars go over it, sharp, afterwards
-//! (`tdash over`): everything as usual; the street with the cars' shadows
-//! but no cars, traffic lights or path; and everything but the path with
-//! what was hidden in one loud colour, which tells where it shows.
+//! (`tdash over`): everything as usual; the street with no
+//! cars, shadows under them, traffic lights or path; and the cars and
+//! traffic lights in one loud colour, which tells where they show.
 
 use crate::lights::Head;
 use crate::objects::Pooled;
@@ -18,7 +18,7 @@ pub enum Layer {
     Cars,
 }
 
-/// A shadow under a car: it stays on the street.
+/// A shadow under a car.
 #[derive(Component)]
 pub struct Shadow;
 
@@ -38,20 +38,22 @@ impl Plugin for LayersPlugin {
         if self.0 == Layer::Street {
             app.add_systems(PostUpdate, hide::<With<OnTop>>.before(before));
         } else {
-            app.add_systems(PostUpdate, hide::<With<PathAhead>>.before(before))
+            app.add_systems(PostUpdate, hide::<SeeThrough>.before(before))
                 .add_systems(PostStartup, loud)
                 .add_systems(PostUpdate, flat);
         }
     }
 }
 
+/// What the street shows through.
+type SeeThrough = Or<(With<PathAhead>, With<Shadow>)>;
 type Roots = Or<(With<EgoCar>, With<Pooled>, With<Head>, With<PathAhead>)>;
 
 fn mark(
     mut commands: Commands,
     roots: Query<Entity, Roots>,
     children: Query<&Children>,
-    meshes: Query<(), (With<Mesh3d>, Without<Shadow>)>,
+    meshes: Query<(), With<Mesh3d>>,
 ) {
     for root in &roots {
         for e in std::iter::once(root).chain(children.iter_descendants(root)) {
@@ -84,7 +86,10 @@ fn loud(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>)
 /// Every frame: lamps and paint change their material as they go.
 fn flat(
     loud: Res<Loud>,
-    mut pieces: Query<&mut MeshMaterial3d<StandardMaterial>, (With<OnTop>, Without<PathAhead>)>,
+    mut pieces: Query<
+        &mut MeshMaterial3d<StandardMaterial>,
+        (With<OnTop>, Without<PathAhead>, Without<Shadow>),
+    >,
 ) {
     for mut m in &mut pieces {
         if m.0 != loud.0 {
