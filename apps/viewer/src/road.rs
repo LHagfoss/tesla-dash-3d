@@ -158,15 +158,50 @@ fn setup(
             )),
         ));
     }
-    commands.spawn((
-        Mesh3d(meshes.add(asphalt_mesh)),
-        MeshMaterial3d(surface(
-            &mut materials,
-            Color::srgb(0.27, 0.275, 0.28),
-            0.92,
-            0.3,
-        )),
-    ));
+    // Under a photographed road, asphalt no camera saw takes its colour.
+    let photo = photo_asphalt(&drive_dir.0);
+    let asphalt = match photo {
+        Some([r, g, b]) => materials.add(StandardMaterial {
+            base_color: Color::srgb_u8(r, g, b),
+            unlit: true,
+            ..default()
+        }),
+        None => surface(&mut materials, Color::srgb(0.27, 0.275, 0.28), 0.92, 0.3),
+    };
+    commands.spawn((Mesh3d(meshes.add(asphalt_mesh)), MeshMaterial3d(asphalt)));
+}
+
+/// The usual colour of the road in the photographic atlas: the middle of
+/// its fully seen, near-grey pixels.
+fn photo_asphalt(drive_dir: &std::path::Path) -> Option<[u8; 3]> {
+    let mut paths: Vec<_> = std::fs::read_dir(drive_dir.join("stages/ground/tiles"))
+        .ok()?
+        .flatten()
+        .map(|f| f.path())
+        .collect();
+    paths.sort();
+    let step = (paths.len() / 40).max(1);
+    let mut seen: [Vec<u8>; 3] = Default::default();
+    for path in paths.iter().step_by(step) {
+        let Ok((_, rgba)) = crate::atlas::read_tile(path) else {
+            continue;
+        };
+        for p in rgba.chunks_exact(4).step_by(97) {
+            let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+            if p[3] == 255 && hi - lo < 14 {
+                for k in 0..3 {
+                    seen[k].push(p[k]);
+                }
+            }
+        }
+    }
+    if seen[0].is_empty() {
+        return None;
+    }
+    Some(seen.map(|mut v| {
+        let mid = v.len() / 2;
+        *v.select_nth_unstable(mid).1
+    }))
 }
 
 pub fn build_profile(

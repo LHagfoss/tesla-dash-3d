@@ -127,12 +127,21 @@ fn body(rgb: &[u8], (w, h): (u32, u32), [x0, y0, x1, y1]: [f32; 4]) -> Option<[f
 }
 
 /// Stretches a colour away from mid grey: boxes also hold road, glass and
-/// haze, which pull every car towards it.
+/// haze, which pull every car towards it. A faint tint is the sky in grey
+/// or white paint, or the camera's own, and goes; so does any violet,
+/// which cars are not.
 fn vivid(c: [u8; 3]) -> [u8; 3] {
     let c = c.map(f32::from);
     let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
     let to = ((luma - 118.0) * 1.9 + 118.0).clamp(24.0, 232.0);
-    c.map(|v| ((v - luma) * 1.6 + to).clamp(0.0, 255.0) as u8)
+    let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+    let violet = c[2] > c[0] && c[0] > c[1];
+    let keep = if violet {
+        0.0
+    } else {
+        ((tint - 14.0) / 20.0).clamp(0.0, 1.0)
+    };
+    c.map(|v| ((v - luma) * 1.6 * keep + to).clamp(0.0, 255.0) as u8)
 }
 
 /// Weighted middle value of each channel.

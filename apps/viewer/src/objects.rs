@@ -14,7 +14,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
-use tdash_core::objects::{Class, ObjectTrack, STAGE_DIR, TRACKS_FILE, Tracks};
+use tdash_core::objects::{Class, ObjectTrack, STAGE_DIR, TRACKS_FILE, TrackPoint, Tracks};
 use tdash_core::track::{Pose, angle_diff_deg};
 
 /// Show a track this long before its first and after its last point,
@@ -42,6 +42,11 @@ const PROP_LINGER_S: f64 = 8.0;
 /// A light closer than this to our path hangs over the road, from a mast
 /// arm reaching out from a pole beside it, metres.
 const OVER_ROAD_M: f32 = 6.5;
+/// Two cars whose middles are closer than this along and across the road
+/// are one car followed twice, metres.
+const DOUBLE_M: (f64, f64) = (3.8, 1.6);
+/// What is left of a track cut short is drawn from this many points.
+const MIN_POINTS: usize = 5;
 
 pub struct ObjectsPlugin;
 
@@ -350,6 +355,38 @@ impl Objects {
                 && t.points.iter().any(|p| real.covers(p.east, p.north)))
         });
     }
+
+    /// Cuts a vehicle's track short where it stands inside another one or
+    /// inside our own car: the same car followed twice. The one followed
+    /// longer stays.
+    pub fn drop_doubles(&mut self, ours: &tdash_core::track::Track) {
+        let vehicle = |t: &ObjectTrack| matches!(t.class, Class::Car | Class::Truck | Class::Bus);
+        self.tracks
+            .sort_by_key(|t| std::cmp::Reverse(t.points.len()));
+        for i in 0..self.tracks.len() {
+            let (kept, rest) = self.tracks.split_at_mut(i);
+            let t = &mut rest[0];
+            if !vehicle(t) {
+                continue;
+            }
+            t.points.retain(|p| {
+                let me = ours.at(p.t_s);
+                !inside(p, me.east, me.north, me.heading)
+                    && !kept.iter().filter(|k| vehicle(k)).any(|k| {
+                        sample(k, p.t_s).is_some_and(|(q, _)| inside(p, q.east, q.north, q.heading))
+                    })
+            });
+        }
+        self.tracks.retain(|t| t.points.len() >= MIN_POINTS);
+    }
+}
+
+/// Whether a car's middle is inside another one's body, or nearly.
+fn inside(p: &TrackPoint, east: f64, north: f64, heading: f64) -> bool {
+    let (de, dn) = (p.east - east, p.north - north);
+    let (sin, cos) = heading.sin_cos();
+    let (along, across) = (de * sin + dn * cos, de * cos - dn * sin);
+    along.abs() < DOUBLE_M.0 && across.abs() < DOUBLE_M.1
 }
 
 fn toggle(keys: Res<ButtonInput<KeyCode>>, mut objects: ResMut<Objects>) {

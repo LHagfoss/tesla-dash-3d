@@ -288,6 +288,12 @@ fn tile_image(size: u32, data: Vec<u8>, levels: u32) -> Image {
 
 /// A square RGBA PNG and its mip chain, each level averaged by alpha.
 fn decode(path: &Path) -> anyhow::Result<(u32, Vec<u8>, u32)> {
+    let (size, buf) = read_tile(path)?;
+    Ok(with_mips(buf, size))
+}
+
+/// The side and the pixels of a square RGBA PNG.
+pub fn read_tile(path: &Path) -> anyhow::Result<(u32, Vec<u8>)> {
     let mut reader = png::Decoder::new(BufReader::new(File::open(path)?)).read_info()?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf)?;
@@ -296,7 +302,7 @@ fn decode(path: &Path) -> anyhow::Result<(u32, Vec<u8>, u32)> {
     if info.color_type != png::ColorType::Rgba || info.height != size || !size.is_power_of_two() {
         anyhow::bail!("not a square RGBA tile with a power-of-two side");
     }
-    Ok(with_mips(buf, size))
+    Ok((size, buf))
 }
 
 /// `level0` followed by every smaller level down to 1x1.

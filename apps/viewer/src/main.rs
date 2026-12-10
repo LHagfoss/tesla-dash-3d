@@ -303,6 +303,7 @@ fn main() -> Result<()> {
     let real = real::Real::load(&args.drive, &replay.track);
     let mut objects = objects::Objects::load(&args.drive);
     objects.drop_props(&real, &replay.track);
+    objects.drop_doubles(&replay.track);
 
     let mut app = App::new();
     let plugins = DefaultPlugins.set(WindowPlugin {
