@@ -279,43 +279,47 @@ pub struct Options {
     /// Photographs to polish by, named like the frames that bring in a new
     /// one; they go with the two-picture model.
     pub refs: Option<std::path::PathBuf>,
-    /// Temporal smoothing strength, 0 (off) to 1; see [`image::smooth`].
-    pub smooth: f32,
-    /// Take the model's outputs from this folder (`<name>-difix.png`, or
-    /// `<name>.png`) instead of running it, to tune smoothing without the
-    /// GPU.
+    /// Take the model's outputs (a run with `carry` 0) from this folder
+    /// instead of running it, to tune `carry` without the GPU.
     pub fixed: Option<std::path::PathBuf>,
 }
 
 /// The last frame counts for less the worse it matches, down to nothing
 /// this far off (of 255).
 const CARRY_TAU: f32 = 14.0;
-/// The frame before, moved to where the scene is in this one.
-struct Followed {
-    render: image::Rgb,
-    polished: image::Rgb,
+/// How the picture moved from the frame before to this one.
+struct Moved {
+    flow: Vec<[f32; 2]>,
     /// How far to trust it at each pixel, by the renders before and now.
     trust: Vec<f32>,
+    /// What the movement does not explain of the change, 0 to 255.
+    off: f64,
 }
 
-fn followed(before: &image::Rgb, polished: &image::Rgb, now: &image::Rgb) -> Followed {
-    let f = flow::flow(before, now);
-    let render = flow::carry(before, &f);
-    let trust = flow::trust(&render, now, CARRY_TAU);
-    Followed {
-        render,
-        polished: flow::carry(polished, &f),
-        trust,
+impl Moved {
+    fn of(before: &image::Rgb, now: &image::Rgb) -> Moved {
+        let flow = flow::flow(before, now);
+        let render = flow::carry(before, &flow);
+        let trust = flow::trust(&render, now, CARRY_TAU);
+        let off = image::mean_diff_where(&render, now, &trust);
+        Moved { flow, trust, off }
     }
 }
 
-/// Input change (mean absolute, 0-255) at which smoothing stops.
-const SMOOTH_TAU: f32 = 12.0;
+/// `f` of every item, all at once.
+fn each<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U> + Sync) -> Result<Vec<U>> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = items.iter().map(|i| s.spawn(|| f(i))).collect();
+        jobs.into_iter()
+            .map(|j| j.join().expect("a thread of `each`"))
+            .collect()
+    })
+}
 
-/// Polishes PNG frames (sorted by name) into `opts.out`: `<name>.png` the
-/// result and `<name>-pair.png` input above output. Prints the time per
-/// stage and how much each frame changes from the one before, in and out
-/// (more change out than in is flicker the model added).
+/// Polishes PNG frames (sorted by name) into `opts.out`, under the same
+/// names. Prints the time per stage and how much each frame changes from
+/// the one before, in and out (more change out than in is flicker the
+/// model added).
 pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()> {
     if opts.width % 64 != 0 || opts.height % 64 != 0 {
         bail!("width and height must be multiples of 64");
@@ -346,81 +350,73 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
     let (mut sum_in, mut sum_out, mut pairs) = (0.0, 0.0, 0);
     let mut flicker = (0.0, 0.0);
     let mut total = Timing::default();
-    for (i, path) in files.iter().enumerate() {
-        let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-        let (fix, timing) = match (&mut difix, &opts.fixed) {
-            (Some(difix), _) => {
-                if let Some(file) = opts.refs.as_ref().map(|d| d.join(format!("{stem}.png")))
-                    && file.is_file()
-                {
-                    let p = image::read_png(&file)?;
-                    photo = Some(image::fit(&p, opts.width, opts.height));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut done = 0;
+    for files in files.chunks(cores) {
+        // While the model polishes, the other cores follow the movement.
+        let srcs = each(files, |path| {
+            Ok(image::fit(&image::read_png(path)?, opts.width, opts.height))
+        })?;
+        let befores: Vec<Option<&image::Rgb>> = std::iter::once(prev.as_ref().map(|p| &p.0))
+            .chain(srcs.iter().map(Some))
+            .take(srcs.len())
+            .collect();
+        let pairs_of: Vec<_> = befores.into_iter().zip(&srcs).collect();
+        let (moves, fixes) = std::thread::scope(|s| -> Result<_> {
+            let moves = s.spawn(|| each(&pairs_of, |(a, b)| Ok(a.map(|a| Moved::of(a, b)))));
+            let mut fixes = Vec::with_capacity(files.len());
+            for (path, src) in files.iter().zip(&srcs) {
+                let name = path.file_name().context("a frame's name")?;
+                fixes.push(match (&mut difix, &opts.fixed) {
+                    (Some(difix), _) => {
+                        if let Some(file) = opts.refs.as_ref().map(|d| d.join(name))
+                            && file.is_file()
+                        {
+                            let p = image::read_png(&file)?;
+                            photo = Some(image::fit(&p, opts.width, opts.height));
+                        }
+                        difix.polish(src, photo.as_ref())?
+                    }
+                    (None, Some(dir)) => {
+                        let img = image::read_png(&dir.join(name))?;
+                        (image::fit(&img, opts.width, opts.height), Timing::default())
+                    }
+                    (None, None) => unreachable!("the model is loaded unless --fixed is given"),
+                });
+            }
+            Ok((moves.join().expect("following the movement")?, fixes))
+        })?;
+        let mut outs = Vec::with_capacity(files.len());
+        for (((path, src), moved), (fix, timing)) in files.iter().zip(srcs).zip(moves).zip(fixes) {
+            // Only what comes out: the model fed its own pictures starts
+            // to invent things (paving, kerbs) and drifts off in colour.
+            let out = match (&prev, &moved) {
+                (Some((_, po)), Some(m)) => {
+                    let was = flow::carry(po, &m.flow);
+                    let out = image::mix(&fix, &was, |i, _| opts.carry * m.trust[i]);
+                    flicker.0 += m.off;
+                    flicker.1 += image::mean_diff_where(&was, &out, &m.trust);
+                    out
                 }
-                difix.polish(&src, photo.as_ref())?
+                _ => fix,
+            };
+            if let Some((ps, po)) = &prev {
+                sum_in += image::mean_abs_diff(ps, &src);
+                sum_out += image::mean_abs_diff(po, &out);
+                pairs += 1;
             }
-            (None, Some(dir)) => {
-                let raw = dir.join(format!("{stem}-difix.png"));
-                let file = if raw.is_file() {
-                    raw
-                } else {
-                    dir.join(format!("{stem}.png"))
-                };
-                let img = image::read_png(&file)?;
-                (image::fit(&img, opts.width, opts.height), Timing::default())
+            // The first frame pays for shader compilation; leave it out.
+            if done > 0 || inputs.len() == 1 {
+                total.encode += timing.encode;
+                total.unet += timing.unet;
+                total.decode += timing.decode;
             }
-            (None, None) => unreachable!("the model is loaded unless --fixed is given"),
-        };
-        // Only what comes out: the model fed its own pictures starts to
-        // invent things (paving, kerbs) and drifts off in colour.
-        let last = prev.as_ref().map(|(ps, po)| followed(ps, po, &src));
-        let fix = match &last {
-            Some(l) if opts.carry > 0.0 => {
-                image::mix(&fix, &l.polished, |i, _| opts.carry * l.trust[i])
-            }
-            _ => fix,
-        };
-        let out = match (&prev, opts.smooth > 0.0) {
-            (Some((ps, po)), true) => {
-                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
-                image::smooth(ps, po, &src, &fix, opts.smooth, SMOOTH_TAU)
-            }
-            (None, true) => {
-                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
-                fix
-            }
-            _ => fix,
-        };
-        image::write_png(&opts.out.join(format!("{stem}.png")), &out)?;
-        let changed = image::mean_abs_diff(&src, &out);
-        let mut line = format!(
-            "enhance: {stem}: encode {:.0} ms, unet {:.0} ms, decode {:.0} ms, changed {changed:.1}",
-            timing.encode * 1e3,
-            timing.unet * 1e3,
-            timing.decode * 1e3,
-        );
-        if let Some((ps, po)) = &prev {
-            let (di, dout) = (
-                image::mean_abs_diff(ps, &src),
-                image::mean_abs_diff(po, &out),
-            );
-            line += &format!(", step in {di:.1} out {dout:.1}");
-            sum_in += di;
-            sum_out += dout;
-            pairs += 1;
-            if let Some(l) = &last {
-                flicker.0 += image::mean_diff_where(&l.render, &src, &l.trust);
-                flicker.1 += image::mean_diff_where(&l.polished, &out, &l.trust);
-            }
+            done += 1;
+            outs.push((opts.out.join(path.file_name().expect("seen")), out.copy()));
+            prev = Some((src, out));
         }
-        println!("{line}");
-        // The first frame pays for shader compilation; leave it out.
-        if i > 0 || files.len() == 1 {
-            total.encode += timing.encode;
-            total.unet += timing.unet;
-            total.decode += timing.decode;
-        }
-        prev = Some((src, out));
+        each(&outs, |(path, out)| image::write_png(path, out))?;
+        println!("enhance: {done} of {} frames", inputs.len());
     }
     let n = (files.len().max(2) - 1) as f64;
     println!(

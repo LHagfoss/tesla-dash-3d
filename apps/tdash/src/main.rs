@@ -100,8 +100,8 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Polish rendered frames (PNG) with one step of Difix, into `--out`:
-    /// each result and an input-over-output pair, with timings and flicker
+    /// Polish rendered frames (PNG) with one step of Difix, into `--out`,
+    /// with timings and flicker
     Enhance {
         /// PNG frames, processed in name order
         #[arg(required = true)]
@@ -119,16 +119,12 @@ enum Command {
         half: bool,
         /// How much of the last polished frame, moved along with the
         /// scene, is mixed into the next, 0 (off) to 1: steadier
-        #[arg(long, default_value_t = 0.5)]
+        #[arg(long, default_value_t = 0.7)]
         carry: f32,
         /// Photographs to polish by (`tdash refs`), named like the frames;
         /// needs the `difix_ref` model
         #[arg(long)]
         refs: Option<PathBuf>,
-        /// Temporal smoothing, 0 (off) to 1: keep more of the last output
-        /// where the input did not move
-        #[arg(long, default_value_t = 0.0)]
-        smooth: f32,
         /// Reuse the model's outputs from this folder instead of running it
         #[arg(long)]
         fixed: Option<PathBuf>,
@@ -314,7 +310,6 @@ fn main() -> Result<()> {
             half,
             carry,
             refs,
-            smooth,
             fixed,
         } => tdash_enhance::polish_files(
             &frames,
@@ -326,7 +321,6 @@ fn main() -> Result<()> {
                 half,
                 carry,
                 refs,
-                smooth,
                 fixed,
             },
         ),
