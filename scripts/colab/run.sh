@@ -1,30 +1,35 @@
 #!/bin/bash
-# On a rented Linux GPU (after setup.sh): boxes, poses, road, then the
-# windows given as arguments (their start seconds). Each stage is skipped
-# when its output is there. Results land in /content/out.
+# On the rented GPU (after or during setup.sh): boxes, traffic lights, then
+# the windows given as arguments (their start seconds), then the road. Each
+# stage is skipped when its output is there. Results land in /content/out,
+# whole or not at all, for `saver` to fetch: the machine can vanish.
 export LD_LIBRARY_PATH=/usr/lib64-nvidia:$LD_LIBRARY_PATH QUIET=0
-export BRUSH=/content/brush/target/release/brush-cli
+export BRUSH=/content/bin/brush-cli
 cd /content/tdash || exit 1
-T=target/release/tdash D=data/drives/.dev-calib O=/content/out
-mkdir -p $O/splat
+T=/content/bin/tdash D=data/drives/.dev-calib O=/content/out
+mkdir -p $O target/release; until [ -x $T ] && grep -q 'SETUP data' /content/data.log; do sleep 3; done
+ln -sf $T target/release/tdash
 say() { echo "RUN $(date +%T) $*"; }
+keep() { tar czf $O/$1.part -C $D/stages "${@:2}" && mv $O/$1.part $O/$1.tgz; }
 if [ ! -f $D/.boxes ]; then
 	say boxes
 	$T objects $D --model data/models/rfdetr/rfdetr_medium.onnx &&
-		$T paint $D && touch $D/.boxes || { say FAIL boxes; exit 1; }
-	tar czf $O/objects.tgz -C $D/stages objects
+		$T paint $D && $T lights $D && touch $D/.boxes || { say FAIL boxes; exit 1; }
+	keep objects objects
+	say DONE boxes
 fi
+until [ -x $BRUSH ]; do sleep 3; done
 for t in "$@"; do
 	n=w$t-30
 	[ -f $D/stages/splat/$n/.whole ] && continue
 	say window $n
 	sh scripts/splat-drive.sh $D 30 15000 "$t" $((t + 30)) || { say FAIL $n; continue; }
-	(cd $D/stages/splat/$n && tar czf $O/splat/$n.tgz splat.ply origin.json)
+	keep splat-$n splat/$n/splat.ply splat/$n/origin.json
+	keep calib calib
 	say DONE $n
 done
 if [ ! -f $D/.ground ]; then
 	say road
-	$T ground $D && touch $D/.ground || say FAIL road
-	tar czf $O/ground.tgz -C $D/stages ground calib
+	$T ground $D && touch $D/.ground && keep ground ground || say FAIL road
 fi
 say ALL DONE
