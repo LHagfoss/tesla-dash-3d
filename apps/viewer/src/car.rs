@@ -89,18 +89,33 @@ pub fn body_meshes(shape: &Shape) -> (Mesh, Mesh) {
         let (hw, belt) = (profile(shape.half_w, s), profile(shape.belt, s));
         let screen = shape.screens.iter().any(|&(a, b)| s > a && s < b);
         let cabin = top > belt + 0.12;
-        for j in 0..RING {
+        let sill = belt + 0.03;
+        let at = |j: usize| {
             let phi = j as f32 / RING as f32 * TAU;
             let se = |v: f32| v.signum() * v.abs().powf(2.0 / ROUNDNESS);
             let (cx, cy) = (se(phi.cos()), se(phi.sin()));
-            let y = (top + bottom) / 2.0 + cy * (top - bottom) / 2.0;
+            (cx, cy, (top + bottom) / 2.0 + cy * (top - bottom) / 2.0)
+        };
+        // The vertex nearest the window sill on each side sits on it, so
+        // the glass ends in a line instead of steps.
+        let on_sill = [0..RING / 4, RING / 4..RING / 2].map(|side| {
+            side.min_by(|&a, &b| {
+                let off = |j| (at(j).2 - sill).abs();
+                off(a).total_cmp(&off(b))
+            })
+        });
+        for j in 0..RING {
+            let (cx, cy, mut y) = at(j);
+            if cabin && on_sill.contains(&Some(j)) {
+                y = sill;
+            }
             let above = ((y - belt) / (top - belt).max(0.05)).clamp(0.0, 1.0);
             let x = hw * cx * (1.0 - (1.0 - TUMBLEHOME) * above);
             pos.push([x, y, z]);
             // Glass: the cabin above the beltline, but a painted roof
             // between the screens.
             let roof = !screen && cy > 0.9 && cx.abs() < 0.8;
-            glassy.push(cabin && y > belt + 0.03 && !roof);
+            glassy.push(cabin && y >= sill && !roof);
         }
     }
     let mut body_idx = Vec::new();
@@ -144,6 +159,43 @@ pub fn body_meshes(shape: &Shape) -> (Mesh, Mesh) {
         .with_computed_smooth_normals()
     };
     (mesh(body_idx), mesh(glass_idx))
+}
+
+/// A dark patch the size of the car that fades out around it.
+fn contact_shadow(shape: &Shape) -> Mesh {
+    let half = Vec2::new(profile(shape.half_w, 0.5), shape.length / 2.0);
+    let rings = [(0.9, 0.7), (1.08, 0.6), (1.3, 0.28), (1.75, 0.0)];
+    let around = 40;
+    let mut pos = vec![[0.0, 0.0, 0.0]];
+    let mut colour = vec![[0.0, 0.0, 0.0, 0.65]];
+    for (scale, alpha) in rings {
+        // The fade is as wide at the sides as at the ends.
+        let r = half + Vec2::splat((scale - 1.0) * half.x);
+        for k in 0..around {
+            let a = k as f32 / around as f32 * TAU;
+            let se = |v: f32| v.signum() * v.abs().powf(0.5);
+            pos.push([r.x * se(a.cos()), 0.0, r.y * se(a.sin())]);
+            colour.push([0.0, 0.0, 0.0, alpha]);
+        }
+    }
+    let mut idx = Vec::new();
+    for k in 0..around {
+        let n = (k + 1) % around;
+        idx.extend([0, 1 + n, 1 + k]);
+        for ring in 0..rings.len() as u32 - 1 {
+            let (a, b) = (1 + ring * around + k, 1 + ring * around + n);
+            idx.extend([a, b, a + around, b, b + around, a + around]);
+        }
+    }
+    let up = vec![[0.0, 1.0, 0.0]; pos.len()];
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, up)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colour)
+    .with_inserted_indices(Indices::U32(idx))
 }
 
 /// Paint and lamp materials of a car, so systems can change them.
@@ -201,6 +253,21 @@ pub fn spawn(
         ..default()
     });
     parent.spawn((Mesh3d(meshes.add(body)), MeshMaterial3d(paint.clone())));
+    // The photographed road takes no shadows: a soft dark patch under the
+    // car keeps it on the ground.
+    let under = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        depth_bias: 50.0,
+        ..default()
+    });
+    parent.spawn((
+        Mesh3d(meshes.add(contact_shadow(shape))),
+        MeshMaterial3d(under),
+        Transform::from_xyz(0.0, 0.06, 0.0),
+        NotShadowCaster,
+    ));
     parent.spawn((Mesh3d(meshes.add(glass)), MeshMaterial3d(glass_mat)));
 
     let tyre = materials.add(StandardMaterial {

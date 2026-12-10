@@ -557,7 +557,7 @@ fn draw(
         let Ok((_, _, mut tf, mut vis)) = pool.get_mut(e) else {
             continue;
         };
-        tf.translation = world(pose);
+        tf.translation = world(pose) + Vec3::Y * crate::scene::ON_ROAD_M;
         tf.rotation = yaw_of(pose);
         tf.scale = stand_in_scale(*class, *size, *ease);
         *vis = Visibility::Inherited;

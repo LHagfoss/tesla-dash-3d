@@ -32,6 +32,8 @@ const STEP_M: f64 = 1.0;
 const STEERING_RATIO: f32 = 15.0;
 /// Overcast sky, as the cameras saw it (what splat training paints it).
 const GREY_SKY: Color = Color::srgb(0.651, 0.671, 0.682);
+/// The photographed road lies this high, and cars stand on it, metres.
+pub const ON_ROAD_M: f32 = 0.02;
 const NIGHT_SKY: Color = Color::srgb(0.012, 0.016, 0.026);
 /// Blue of the planned path while the car steers itself.
 pub const ASSIST_BLUE: Color = Color::srgb(0.16, 0.48, 1.0);
@@ -453,7 +455,7 @@ fn move_car(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let pose = replay.track.at(replay.t);
-    car.translation = world(&pose);
+    car.translation = world(&pose) + Vec3::Y * ON_ROAD_M;
     car.rotation = yaw_of(&pose);
 
     let s = replay.sample();
