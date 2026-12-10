@@ -75,6 +75,20 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
+    /// Save real photographs to polish a clip's frames by (`enhance --refs`)
+    Refs {
+        drive: PathBuf,
+        /// Drive time of the first frame, seconds
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        step: f64,
+        /// How many frames the clip has
+        #[arg(long)]
+        count: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Lay the cars over the polished street, from three renders of the
     /// same frames (`tdash-viewer --shot .. --layer all|street|cars`)
     Over {
@@ -107,6 +121,10 @@ enum Command {
         /// scene, is mixed into the next, 0 (off) to 1: steadier
         #[arg(long, default_value_t = 0.5)]
         carry: f32,
+        /// Photographs to polish by (`tdash refs`), named like the frames;
+        /// needs the `difix_ref` model
+        #[arg(long)]
+        refs: Option<PathBuf>,
         /// Temporal smoothing, 0 (off) to 1: keep more of the last output
         /// where the input did not move
         #[arg(long, default_value_t = 0.0)]
@@ -263,6 +281,19 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Refs {
+            drive,
+            start,
+            step,
+            count,
+            out,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(&drive)?);
+            let n = tdash_splat::refs::run(&drive, &d, &track, (start, step, count), &out)?;
+            println!("{n} photographs");
+            Ok(())
+        }
         Command::Over {
             all,
             street,
@@ -282,6 +313,7 @@ fn main() -> Result<()> {
             height,
             half,
             carry,
+            refs,
             smooth,
             fixed,
         } => tdash_enhance::polish_files(
@@ -293,6 +325,7 @@ fn main() -> Result<()> {
                 height,
                 half,
                 carry,
+                refs,
                 smooth,
                 fixed,
             },

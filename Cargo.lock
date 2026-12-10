@@ -6671,6 +6671,7 @@ dependencies = [
  "candle-transformers",
  "png",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

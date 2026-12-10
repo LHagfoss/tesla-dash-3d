@@ -31,6 +31,7 @@ use tdash_perceive::rig::Fitted;
 pub mod ground;
 pub mod lights;
 pub mod paint;
+pub mod refs;
 
 pub const STAGE_DIR: &str = "stages/splat";
 /// Where a window sits in the world, next to its `transforms.json`.

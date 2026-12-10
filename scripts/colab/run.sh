@@ -5,7 +5,7 @@
 # whole or not at all, for `saver` to fetch: the machine can vanish.
 export LD_LIBRARY_PATH=/usr/lib64-nvidia:$LD_LIBRARY_PATH QUIET=0
 export BRUSH=/content/bin/brush-cli
-cd /content/tdash || exit 1
+until [ -d /content/tdash/scripts ]; do sleep 1; done; cd /content/tdash
 T=/content/bin/tdash D=data/drives/.dev-calib O=/content/out
 mkdir -p $O target/release; until [ -x $T ] && grep -q 'SETUP data' /content/data.log; do sleep 3; done
 ln -sf $T target/release/tdash

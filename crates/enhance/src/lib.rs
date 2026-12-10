@@ -20,6 +20,7 @@ pub mod flow;
 pub mod image;
 pub mod over;
 mod tokenizer;
+mod two_view;
 mod vae;
 
 /// The timestep Difix was trained at.
@@ -30,9 +31,43 @@ const SCALING: f64 = 0.18215;
 pub struct Difix {
     device: Device,
     vae: vae::Vae,
-    unet: sd::unet_2d::UNet2DConditionModel,
+    unet: Unet,
     unet_dtype: DType,
     prompt: Tensor,
+}
+
+/// The model for a frame alone, or for a frame and a photograph.
+enum Unet {
+    One(sd::unet_2d::UNet2DConditionModel),
+    Two(two_view::unet_2d::UNet2DConditionModel),
+}
+
+/// The Stable Diffusion 2.1 UNet.
+fn two_view_config() -> two_view::unet_2d::UNet2DConditionModelConfig {
+    let block = |out_channels, use_cross_attn, attention_head_dim| two_view::unet_2d::BlockConfig {
+        out_channels,
+        use_cross_attn,
+        attention_head_dim,
+    };
+    two_view::unet_2d::UNet2DConditionModelConfig {
+        blocks: vec![
+            block(320, Some(1), 5),
+            block(640, Some(1), 10),
+            block(1280, Some(1), 20),
+            block(1280, None, 20),
+        ],
+        center_input_sample: false,
+        cross_attention_dim: 1024,
+        downsample_padding: 1,
+        flip_sin_to_cos: true,
+        freq_shift: 0.,
+        layers_per_block: 2,
+        mid_block_scale_factor: 1.,
+        norm_eps: 1e-5,
+        norm_num_groups: 32,
+        sliced_attention_size: None,
+        use_linear_projection: true,
+    }
 }
 
 /// Seconds spent in each stage of the last [`Difix::run`].
@@ -47,7 +82,8 @@ impl Difix {
     /// Loads the model from a diffusers folder (`unet/`, `vae/`,
     /// `text_encoder/`, `tokenizer/`) onto the GPU. `half` runs the UNet in
     /// f16 and the VAE too (its config asks for f32: check for banding).
-    pub fn load(dir: &Path, half: bool) -> Result<Difix> {
+    /// `two` is for the model that also takes a photograph.
+    pub fn load(dir: &Path, half: bool, two: bool) -> Result<Difix> {
         let device = if cfg!(feature = "cuda") {
             Device::new_cuda(0)?
         } else {
@@ -75,16 +111,24 @@ impl Difix {
         .context("loading the VAE")?;
         // Only the UNet part of the SD 2.1 config is used; its sizes are
         // filled in per call from the input.
-        let cfg = sd::StableDiffusionConfig::v2_1(None, None, None);
-        let unet = cfg
-            .build_unet(
-                dir.join("unet/diffusion_pytorch_model.safetensors"),
-                &device,
-                4,
-                false,
-                unet_dtype,
-            )
-            .context("loading the UNet")?;
+        let file = dir.join("unet/diffusion_pytorch_model.safetensors");
+        let unet = if two {
+            let vs = unsafe {
+                candle_nn::VarBuilder::from_mmaped_safetensors(&[file], unet_dtype, &device)?
+            };
+            two_view::unet_2d::UNet2DConditionModel::new(vs, 4, 4, false, two_view_config())
+                .map(Unet::Two)
+        } else {
+            sd::StableDiffusionConfig::v2_1(None, None, None)
+                .build_unet(file, &device, 4, false, unet_dtype)
+                .map(Unet::One)
+        }
+        .context("loading the UNet")?;
+        let prompt = if two {
+            Tensor::cat(&[&prompt, &prompt], 0)?
+        } else {
+            prompt
+        };
         Ok(Difix {
             device,
             vae,
@@ -100,7 +144,9 @@ impl Difix {
 
     /// Polishes one image, `[1, 3, h, w]` in -1..1 (h and w multiples of
     /// 64), returning the same shape.
-    pub fn run(&self, image: &Tensor) -> Result<(Tensor, Timing)> {
+    /// With the two-picture model, `photo` is the second one (the image
+    /// itself if there is none).
+    pub fn run(&self, image: &Tensor, photo: Option<&Tensor>) -> Result<(Tensor, Timing)> {
         let (_, c, h, w) = image.dims4()?;
         if c != 3 || h % 64 != 0 || w % 64 != 0 {
             bail!("difix wants [1, 3, h, w] with h and w multiples of 64, got {c}x{h}x{w}");
@@ -109,15 +155,31 @@ impl Difix {
         let t0 = std::time::Instant::now();
         let x = image.to_device(&self.device)?.to_dtype(self.unet_dtype)?;
         let (z, skips) = self.vae.encode(&x)?;
+        let z = match &self.unet {
+            Unet::One(_) => z,
+            Unet::Two(_) => {
+                let y = match photo {
+                    Some(p) => {
+                        let p = p.to_device(&self.device)?.to_dtype(self.unet_dtype)?;
+                        self.vae.encode(&p)?.0
+                    }
+                    None => z.clone(),
+                };
+                Tensor::cat(&[&z, &y], 0)?
+            }
+        };
         let z = (z.to_dtype(DType::F32)? * SCALING)?;
         sync(&self.device)?;
         timing.encode = t0.elapsed().as_secs_f64();
 
         let t1 = std::time::Instant::now();
-        let eps = self
-            .unet
-            .forward(&z.to_dtype(self.unet_dtype)?, TIMESTEP as f64, &self.prompt)?
-            .to_dtype(DType::F32)?;
+        let (zz, t) = (z.to_dtype(self.unet_dtype)?, TIMESTEP as f64);
+        let eps = match &self.unet {
+            Unet::One(u) => u.forward(&zz, t, &self.prompt)?,
+            Unet::Two(u) => u.forward(&zz, t, &self.prompt)?,
+        }
+        .to_dtype(DType::F32)?;
+        let (z, eps) = (z.narrow(0, 0, 1)?, eps.narrow(0, 0, 1)?);
         let a = alpha_bar(TIMESTEP);
         let x0 = ((z - (eps * (1.0 - a).sqrt())?)? / a.sqrt())?;
         sync(&self.device)?;
@@ -178,6 +240,9 @@ pub struct Options {
     /// How much of the last polished frame, moved along with the scene, goes
     /// into the model and into what comes out: 0 (none) to 1.
     pub carry: f32,
+    /// Photographs to polish by, named like the frames that bring in a new
+    /// one; they go with the two-picture model.
+    pub refs: Option<std::path::PathBuf>,
     /// Temporal smoothing strength, 0 (off) to 1; see [`image::smooth`].
     pub smooth: f32,
     /// Take the model's outputs from this folder (`<name>-difix.png`, or
@@ -216,7 +281,7 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
         Some(_) => None,
         None => {
             let t = std::time::Instant::now();
-            let difix = Difix::load(&opts.model, opts.half)?;
+            let difix = Difix::load(&opts.model, opts.half, opts.refs.is_some())?;
             println!(
                 "enhance: model loaded in {:.1} s on {:?}",
                 t.elapsed().as_secs_f64(),
@@ -228,6 +293,7 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
     let mut files = inputs.to_vec();
     files.sort();
     let mut prev: Option<(image::Rgb, image::Rgb)> = None;
+    let mut photo: Option<Tensor> = None;
     let (mut sum_in, mut sum_out, mut pairs) = (0.0, 0.0, 0);
     let mut total = Timing::default();
     for (i, path) in files.iter().enumerate() {
@@ -253,7 +319,14 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
                             }),
                             None => src.copy(),
                         };
-                    let (out, timing) = difix.run(&image::to_tensor(&start, difix.device())?)?;
+                    if let Some(file) = opts.refs.as_ref().map(|d| d.join(format!("{stem}.png")))
+                        && file.is_file()
+                    {
+                        let p = image::fit(&image::read_png(&file)?, opts.width, opts.height);
+                        photo = Some(image::to_tensor(&p, difix.device())?);
+                    }
+                    let (out, timing) =
+                        difix.run(&image::to_tensor(&start, difix.device())?, photo.as_ref())?;
                     let out = image::from_tensor(&out)?;
                     let out = match &last {
                         Some((po, t)) => {
