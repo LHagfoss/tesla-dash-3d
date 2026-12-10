@@ -50,7 +50,6 @@ fn lay(all: &Rgb, street: &Rgb, cars: &Rgb, polished: &Rgb) -> Result<Rgb> {
     if all.data.len() != street.data.len() || all.data.len() != cars.data.len() {
         bail!("the renders differ in size");
     }
-    let (w, h) = (all.width as usize, all.height as usize);
     let under = image::fit(polished, all.width, all.height);
     let hard: Vec<f32> = street
         .data
@@ -61,25 +60,19 @@ fn lay(all: &Rgb, street: &Rgb, cars: &Rgb, polished: &Rgb) -> Result<Rgb> {
             ((f32::from(d) - FROM) / (FULL - FROM)).clamp(0.0, 1.0)
         })
         .collect();
-    let mut data = Vec::with_capacity(all.data.len());
-    for y in 0..h {
-        for x in 0..w {
-            // A little soft at the edge.
-            let (mut sum, mut n) = (0.0, 0.0);
-            for yy in y.saturating_sub(1)..(y + 2).min(h) {
-                for xx in x.saturating_sub(1)..(x + 2).min(w) {
-                    sum += hard[yy * w + xx];
-                    n += 1.0;
-                }
-            }
-            let a = sum / n;
-            let i = (y * w + x) * 3;
-            for k in 0..3 {
-                let v = f32::from(all.data[i + k]) * a + f32::from(under.data[i + k]) * (1.0 - a);
-                data.push(v.round() as u8);
-            }
-        }
-    }
+    // Where no car is, what polishing changed goes onto the full picture,
+    // so the see-through path shows the polished street under it.
+    let data = all
+        .data
+        .iter()
+        .zip(&street.data)
+        .zip(&under.data)
+        .enumerate()
+        .map(|(i, ((&all, &street), &under))| {
+            let change = f32::from(under) - f32::from(street);
+            (f32::from(all) + (1.0 - hard[i / 3]) * change).round() as u8
+        })
+        .collect();
     Ok(Rgb {
         width: all.width,
         height: all.height,

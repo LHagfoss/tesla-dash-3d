@@ -263,8 +263,9 @@ fn stream(
         Err(_) => Vec::new(),
     };
     for (i, cloud) in done {
-        w.loading[i] = false;
+        // One that does not read stays "loading": trying again won't help.
         let Some(cloud) = cloud else { continue };
+        w.loading[i] = false;
         let win = &w.list[i];
         info!("splats: {} from {}", cloud.len(), win.ply.display());
         let [e, n] = win.origin;

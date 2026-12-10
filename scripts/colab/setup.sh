@@ -25,7 +25,7 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal > rust.log 2>&1; 
 mkdir -p bin; [ -f bin.tgz ] && tar xzf bin.tgz -C bin
 cd tdash; export CUDA_HOME=/usr/local/cuda
 if [ ! -x ../bin/tdash ]; then
-  cargo build --release -p tdash --features cuda > ../tdash.log 2>&1 && cp target/release/tdash ../bin/ || echo "FAIL tdash"
+  cargo build --release -p tdash --features cuda > ../tdash.log 2>&1 && cp -L target/release/tdash target/release/*.so ../bin/ || echo "FAIL tdash"
 fi
 echo "SETUP tdash $(date +%T)"
 if [ ! -x ../bin/brush-cli ]; then

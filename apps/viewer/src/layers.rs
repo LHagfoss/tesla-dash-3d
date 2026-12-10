@@ -1,12 +1,14 @@
 //! The picture in layers (`--shot` with `--layer`), so diffusion polishes
 //! the street alone and the cars go over it, sharp, afterwards
 //! (`tdash over`): everything as usual; the street with the cars' shadows
-//! but no cars and no path; and everything with the cars in one loud
-//! colour, which tells where they show.
+//! but no cars, traffic lights or path; and everything but the path with
+//! what was hidden in one loud colour, which tells where it shows.
 
+use crate::lights::Head;
 use crate::objects::Pooled;
 use crate::scene::{EgoCar, PathAhead};
 use bevy::camera::visibility::VisibilitySystems;
+use bevy::ecs::query::QueryFilter;
 use bevy::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -20,7 +22,7 @@ pub enum Layer {
 #[derive(Component)]
 pub struct Shadow;
 
-/// A piece of a car, or the path.
+/// A piece of a car, a traffic light or the path.
 #[derive(Component)]
 struct OnTop;
 
@@ -31,19 +33,19 @@ impl Plugin for LayersPlugin {
         if self.0 == Layer::All {
             return;
         }
+        let before = VisibilitySystems::VisibilityPropagate;
         app.add_systems(PostStartup, mark);
         if self.0 == Layer::Street {
-            app.add_systems(
-                PostUpdate,
-                hide.before(VisibilitySystems::VisibilityPropagate),
-            );
+            app.add_systems(PostUpdate, hide::<With<OnTop>>.before(before));
         } else {
-            app.add_systems(PostStartup, flat.after(mark));
+            app.add_systems(PostUpdate, hide::<With<PathAhead>>.before(before))
+                .add_systems(PostStartup, loud)
+                .add_systems(PostUpdate, flat);
         }
     }
 }
 
-type Roots = Or<(With<EgoCar>, With<Pooled>, With<PathAhead>)>;
+type Roots = Or<(With<EgoCar>, With<Pooled>, With<Head>, With<PathAhead>)>;
 
 fn mark(
     mut commands: Commands,
@@ -60,25 +62,33 @@ fn mark(
     }
 }
 
-fn hide(mut pieces: Query<&mut Visibility, With<OnTop>>) {
+fn hide<F: QueryFilter>(mut pieces: Query<&mut Visibility, F>) {
     for mut v in &mut pieces {
         *v = Visibility::Hidden;
     }
 }
 
-fn flat(
-    mut commands: Commands,
-    pieces: Query<Entity, (With<OnTop>, Without<PathAhead>)>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let loud = materials.add(StandardMaterial {
+#[derive(Resource)]
+struct Loud(Handle<StandardMaterial>);
+
+fn loud(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+    commands.insert_resource(Loud(materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.0, 1.0),
         unlit: true,
         double_sided: true,
         cull_mode: None,
         ..default()
-    });
-    for e in &pieces {
-        commands.entity(e).insert(MeshMaterial3d(loud.clone()));
+    })));
+}
+
+/// Every frame: lamps and paint change their material as they go.
+fn flat(
+    loud: Res<Loud>,
+    mut pieces: Query<&mut MeshMaterial3d<StandardMaterial>, (With<OnTop>, Without<PathAhead>)>,
+) {
+    for mut m in &mut pieces {
+        if m.0 != loud.0 {
+            m.0 = loud.0.clone();
+        }
     }
 }

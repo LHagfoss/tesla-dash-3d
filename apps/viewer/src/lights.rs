@@ -36,6 +36,10 @@ impl LightsPlugin {
 #[derive(Resource)]
 struct Found(Vec<Light>);
 
+/// A whole traffic light.
+#[derive(Component)]
+pub struct Head;
+
 /// Which lamp of which light.
 #[derive(Component)]
 struct LampOf(usize, Lamp);
@@ -91,6 +95,7 @@ fn setup(
         };
         commands
             .spawn((
+                Head,
                 Transform::from_translation(world(&pose) + Vec3::Y * l.up as f32)
                     .with_rotation(yaw_of(&pose)),
                 Visibility::default(),

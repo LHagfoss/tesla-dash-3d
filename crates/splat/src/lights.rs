@@ -115,7 +115,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track) -> Result<usize> {
                 let Some(x) = cross(&sights, &[i, j]) else {
                     continue;
                 };
-                if !likely(&sights[i], x) || !likely(&sights[j], x) {
+                if !likely(cal.focal, &sights[i], x) || !likely(cal.focal, &sights[j], x) {
                     continue;
                 }
                 let of = sightings(cal, &sights, x);
@@ -270,9 +270,9 @@ fn cross(sights: &[Sight], of: &[usize]) -> Option<ba::V3> {
 }
 
 /// Whether a light could hang at `x`, going by how tall it was seen.
-fn likely(s: &Sight, x: ba::V3) -> bool {
+fn likely(focal: f64, s: &Sight, x: ba::V3) -> bool {
     let ahead: f64 = (0..3).map(|i| (x[i] - s.from[i]) * s.ray[i]).sum();
-    let head = s.tall / 1815.0 * ahead;
+    let head = s.tall / focal * ahead;
     (3.0..FAR_M).contains(&ahead)
         && (UP_M.0..UP_M.1).contains(&x[2])
         && (HEAD_M.0..HEAD_M.1).contains(&head)
@@ -284,7 +284,7 @@ fn sightings(cal: &tdash_calib::Calibrated, sights: &[Sight], x: ba::V3) -> Vec<
     let mut out: Vec<usize> = Vec::new();
     let mut last = (f64::MIN, f64::MAX);
     for (i, s) in sights.iter().enumerate() {
-        if s.taken || !likely(s, x) {
+        if s.taken || !likely(cal.focal, s, x) {
             continue;
         }
         let q = ba::apply_t(&s.axes, std::array::from_fn(|k| x[k] - s.from[k]));
