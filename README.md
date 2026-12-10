@@ -54,7 +54,9 @@ that off. [More on footage](docs/research/01-footage-access.md).
 | Car colours | `tdash paint <drive>` | |
 | Street | `scripts/splat-drive.sh <drive>` | [splat](crates/splat/REPORT.md) |
 | Road | `tdash ground <drive>` | [splat](crates/splat/REPORT.md) |
+| Check it all | `tdash check <drive>` | |
 | Polished clip | `scripts/polish-clip.sh <drive> <start> <secs> <fps>` | [enhance](crates/enhance/REPORT.md) |
+| Polished drive | `scripts/polish-drive.sh <drive>` | |
 
 The models are downloaded separately ([which ones](THIRD_PARTY.md)), and the
 street needs [Brush](https://github.com/ArthurBrussee/brush). It all runs on a
@@ -64,7 +66,7 @@ quicker:
 | | M5 Pro (throttled to stay quiet) | NVIDIA L4 |
 |---|---|---|
 | Street, per 30 s of driving | about 40 min | 13 to 30 min |
-| Polish, per frame | 12 to 22 s | about 7 s |
+| Polish, per frame | 12 to 22 s | 0.6 s |
 
 ### Viewer keys
 

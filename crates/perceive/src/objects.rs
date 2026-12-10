@@ -7,15 +7,15 @@ use crate::kalman::{Cue, Meas, Tracker};
 use crate::rig::glam_lite::Vec3;
 use crate::rig::{self, Mount};
 use anyhow::{Context, Result, bail};
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 use tdash_core::camera::FrontCalib;
 use tdash_core::objects::{Class, DETECTIONS_FILE, Placed, STAGE_DIR, TRACKS_FILE, Tracks};
 use tdash_core::track::{Pose, Track};
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 
 pub struct Options {
     pub model: PathBuf,
@@ -72,7 +72,9 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
 
     let dir = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&dir)?;
-    let mut raw = BufWriter::new(File::create(dir.join(DETECTIONS_FILE))?);
+    let dets_path = dir.join(DETECTIONS_FILE);
+    let mut raw = save::Part::new(&dets_path)?;
+    let mut boxes_n = 0;
     let mut placed: Vec<Placed> = Vec::new();
     let frame_len = side * side * 3;
     let mut buf = vec![0u8; frame_len];
@@ -174,6 +176,7 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                     }
                     serde_json::to_writer(&mut raw, &p)?;
                     raw.write_all(b"\n")?;
+                    boxes_n += 1;
                     if !p.unplaced {
                         step.push(p);
                     }
@@ -196,7 +199,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             let _ = f.child.wait();
         }
     }
-    raw.flush()?;
+    save::shrunk("boxes", boxes_n, save::lines(&dets_path))?;
+    raw.keep()?;
     eprintln!(
         "objects: {images} images in {:.0} s ({:.0} ms each), {placed_n} placed boxes",
         started.elapsed().as_secs_f64(),
@@ -325,7 +329,7 @@ fn write_tracks(
             lens: c.mount.lens,
         })
         .collect();
-    fs::write(dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
+    save::write(&dir.join(RIG_FILE), serde_json::to_vec_pretty(&fitted)?)?;
 
     let tracker = run_tracker(&placed, cams, track);
     if let Some(path) = std::env::var_os("TDASH_DUMP_TRACKING") {
@@ -364,7 +368,12 @@ fn write_tracks(
         rate_hz: opts.rate_hz,
         tracks,
     };
-    fs::write(dir.join(TRACKS_FILE), serde_json::to_vec(&out)?)?;
+    let path = dir.join(TRACKS_FILE);
+    let old = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Tracks>(&b).ok());
+    save::shrunk("tracks", n, old.map(|o| o.tracks.len()))?;
+    save::write(&path, serde_json::to_vec(&out)?)?;
     if !durations.is_empty() {
         eprintln!(
             "objects: {n} tracks, lasting {:.1} s median, {:.1} s at p90",
@@ -706,62 +715,62 @@ const BESIDE_SD_M: f32 = 0.7;
 /// A box at least this share of the image wide is right beside us.
 const BESIDE_WIDE: f32 = 0.15;
 
-/// A vehicle so close beside us that its wheels are below the picture: it
-/// is in the next lane, and the box's left and right ends say how far
-/// along. One end is out of the picture as often as not; the car's length
+/// A box this near the picture's edge is cut off by it, pixels.
+const EDGE_PX: f32 = 3.0;
+/// Sideways to the visible wheels of a car in the next lane, metres.
+const NEXT_LANE_M: std::ops::Range<f32> = 1.2..4.6;
+
+/// A vehicle so close beside us that it is cut off by the picture, its
+/// wheels below it or one end beside it: it is in the next lane, and the
+/// box's left and right ends say how far along. One end is out of the picture as often as not; the car's length
 /// then gives the other.
 fn beside(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
     let side = match cam.camera {
         Camera::LeftPillar | Camera::LeftRepeater => 1.0f32,
         Camera::RightPillar | Camera::RightRepeater => -1.0,
+        // From the front, the side it is leaving the picture on.
+        Camera::Front if p.bbox[0] < EDGE_PX => 1.0,
+        Camera::Front if p.bbox[2] > cam.width - EDGE_PX => -1.0,
         _ => return None,
     };
     let [x0, y0, x1, y1] = p.bbox;
-    if !matches!(p.class, Class::Car | Class::Truck | Class::Bus)
-        || x1 - x0 < BESIDE_WIDE * cam.width
-    {
+    if !matches!(p.class, Class::Car | Class::Truck | Class::Bus) {
         return None;
     }
     let m = &cam.mount;
-    // How far ahead the ray through a column meets the car's near side.
-    let reach = |u: f32| {
-        let r = m.ray(u, (y0 + y1) / 2.0, cam.width, cam.height, cam.focal);
-        let t = (side * BESIDE_NEAR_M - m.pos.y) / r.y;
-        (r.y * side > 0.15 && t > 0.0).then_some(m.pos.x + t * r.x)
+    let ray = |u: f32| m.ray(u, (y0 + y1) / 2.0, cam.width, cam.height, cam.focal);
+    // How far round from straight ahead a column looks.
+    let round = |u: f32| (ray(u).y * side).atan2(ray(u).x);
+    // How far ahead the ray through a column meets the car's rear or front
+    // end: the corner seen outermost is on the car's near side, unless the
+    // whole car is beyond the camera that way, when it is on the far side.
+    let reach = |u: f32, rear: bool| {
+        let r = ray(u);
+        let at = |y: f32| {
+            let t = (side * y - m.pos.y) / r.y;
+            (r.y * side > 0.15 && t > 0.0).then_some(m.pos.x + t * r.x)
+        };
+        let near = at(BESIDE_NEAR_M)?;
+        if (near > m.pos.x) == rear {
+            at(2.0 * BESIDE_M - BESIDE_NEAR_M)
+        } else {
+            Some(near)
+        }
     };
     let len = p.class.size().0;
-    // The end towards the front is the one further ahead.
-    let cut = |u: f32| u < 3.0 || u > cam.width - 3.0;
-    let ends = [x0, x1].map(|u| reach(u).filter(|_| !cut(u)));
-    let (x, sd) = match ends {
+    let cut = |u: f32| u < EDGE_PX || u > cam.width - EDGE_PX;
+    let (rear, front) = if round(x0) > round(x1) {
+        (x0, x1)
+    } else {
+        (x1, x0)
+    };
+    let end = |u: f32, rear: bool| reach(u, rear).filter(|_| !cut(u));
+    let (x, sd) = match [end(rear, true), end(front, false)] {
         [Some(a), Some(b)] => ((a + b) / 2.0, 0.8),
-        [Some(a), None] | [None, Some(a)] => {
-            // Which way the box runs on from the end in view.
-            let into = m.ray(
-                (x0 + x1) / 2.0,
-                (y0 + y1) / 2.0,
-                cam.width,
-                cam.height,
-                cam.focal,
-            );
-            let end = m.ray(
-                if ends[0].is_some() { x0 } else { x1 },
-                (y0 + y1) / 2.0,
-                cam.width,
-                cam.height,
-                cam.focal,
-            );
-            let on = into.x.atan2(into.y.abs()) > end.x.atan2(end.y.abs());
-            (a + if on { len / 2.0 } else { -len / 2.0 }, 1.2)
-        }
+        [Some(a), None] => (a + len / 2.0, 1.2),
+        [None, Some(b)] => (b - len / 2.0, 1.2),
         [None, None] => {
-            let mid = m.ray(
-                (x0 + x1) / 2.0,
-                (y0 + y1) / 2.0,
-                cam.width,
-                cam.height,
-                cam.focal,
-            );
+            let mid = ray((x0 + x1) / 2.0);
             let t = (side * BESIDE_M - m.pos.y) / mid.y;
             if mid.y * side < 0.15 || t <= 0.0 {
                 return None;
@@ -816,10 +825,25 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
     let b = p.bbox;
     // Boxes cut off by the image bottom have no ground contact or height.
     if b[3] > cam.height * 0.985 {
-        return beside(cam, ci, p, pose);
+        let wide = b[2] - b[0] >= BESIDE_WIDE * cam.width;
+        return wide.then(|| beside(cam, ci, p, pose)).flatten();
     }
-    let q = cues(cam, b, p.class)?;
+    let mut q = cues(cam, b, p.class)?;
     let m = &cam.mount;
+    // Boxes cut by an image side: the middle is not the object's middle.
+    let cut = b[0] < EDGE_PX || b[2] > cam.width - EDGE_PX;
+    if cut && p.class.on_ground() {
+        // Part of a car, or a bumper for its wheels, both look too far
+        // away, so the nearer of the two is closer to the truth.
+        let near = q.ground.into_iter().chain(q.size).reduce(f32::min)?;
+        let lane = NEXT_LANE_M.contains(&(m.pos.y + q.dir.1 * near).abs());
+        if lane && let Some(x) = beside(cam, ci, p, pose) {
+            return Some(x);
+        }
+        q.ground = q.ground.filter(|g| *g <= near);
+        q.size = q.size.filter(|s| *s <= near);
+        q.angle = None;
+    }
     // The rear fisheye is poor away from its axis (near the horizon at
     // its top corners); the repeaters see those directions better.
     if cam.camera == Camera::Back && q.dir.0 > -(BACK_CONE.cos()) {
@@ -838,8 +862,6 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
     };
     let (range, range_sd) = (range * cam.scale, range_sd * cam.scale / cam.trust);
     let cue_ground = ground.map(|(g, gs)| (g * cam.scale, gs * cam.scale));
-    // Boxes cut by an image side: the middle is not the object's middle.
-    let cut = b[0] < 3.0 || b[2] > cam.width - 3.0;
     let (ux, uy) = q.dir;
     let (len, wid, _) = p.class.size();
     let push = ux.abs() * len / 2.0 + uy.abs() * wid / 2.0;

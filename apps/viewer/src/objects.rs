@@ -118,7 +118,7 @@ impl Objects {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     /// One of [`MODELS`].
     Model(usize),
     Car,
@@ -141,7 +141,7 @@ fn kind_of(c: Class) -> Kind {
 }
 
 #[derive(Component)]
-struct Pooled(Kind);
+pub struct Pooled(Kind);
 
 /// The parts of a pooled light or sign moved per object: the pole, the arm
 /// out to the light, and the light or plate itself.

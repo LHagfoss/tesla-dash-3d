@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use tdash_core::Camera;
 use tdash_ingest as ingest;
 
+mod check;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -50,6 +52,9 @@ enum Command {
     /// Give the tracked vehicles their own colours, from the footage
     /// (again after `tdash objects`, with or without `--retrack`)
     Paint { drive: PathBuf },
+    /// Find the traffic lights and what they showed, into
+    /// `stages/objects/lights.json` (run after `calibrate` and `objects`)
+    Lights { drive: PathBuf },
     /// Detect cars, trucks, cyclists and people on every camera (RF-DETR),
     /// place them on the road and track them, into `stages/objects/`
     Objects {
@@ -72,8 +77,33 @@ enum Command {
         #[arg(long)]
         retrack: bool,
     },
-    /// Polish rendered frames (PNG) with one step of Difix, into `--out`:
-    /// each result and an input-over-output pair, with timings and flicker
+    /// Save real photographs to polish a clip's frames by (`enhance --refs`)
+    Refs {
+        drive: PathBuf,
+        /// Drive time of the first frame, seconds
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        step: f64,
+        /// How many frames the clip has
+        #[arg(long)]
+        count: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Lay the cars over the polished street, from three renders of the
+    /// same frames (`tdash-viewer --shot .. --layer all|street|cars`)
+    Over {
+        all: PathBuf,
+        street: PathBuf,
+        cars: PathBuf,
+        /// The street's frames after `tdash enhance`
+        polished: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Polish rendered frames (PNG) with one step of Difix, into `--out`,
+    /// with timings and flicker
     Enhance {
         /// PNG frames, processed in name order
         #[arg(required = true)]
@@ -89,10 +119,14 @@ enum Command {
         /// Run the UNet in f16
         #[arg(long)]
         half: bool,
-        /// Temporal smoothing, 0 (off) to 1: keep more of the last output
-        /// where the input did not move
-        #[arg(long, default_value_t = 0.0)]
-        smooth: f32,
+        /// How much of the last polished frame, moved along with the
+        /// scene, is mixed into the next, 0 (off) to 1: steadier
+        #[arg(long, default_value_t = 0.7)]
+        carry: f32,
+        /// Photographs to polish by (`tdash refs`), named like the frames;
+        /// needs the `difix_ref` model
+        #[arg(long)]
+        refs: Option<PathBuf>,
         /// Reuse the model's outputs from this folder instead of running it
         #[arg(long)]
         fixed: Option<PathBuf>,
@@ -157,6 +191,10 @@ enum Command {
         #[arg(long)]
         secs: Option<f64>,
     },
+    /// Whether every stage of a drive is there, whole and good enough
+    Check { drive: PathBuf },
+    /// How far the road as solved lies from the road as drawn
+    Road { drive: PathBuf },
     /// Clean a trained splat (faint and huge splats, floaters over our own
     /// road, anything far off the path) into the window's `splat.ply`
     SplatClean {
@@ -212,6 +250,13 @@ fn main() -> Result<()> {
             println!("{n} vehicles have their colour");
             Ok(())
         }
+        Command::Lights { drive } => {
+            let d = ingest::read_drive(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(&drive)?);
+            let n = tdash_splat::lights::run(&drive, &d, &track)?;
+            println!("{n} traffic lights");
+            Ok(())
+        }
         Command::Objects {
             drive,
             model,
@@ -238,6 +283,30 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Refs {
+            drive,
+            start,
+            step,
+            count,
+            out,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(&drive)?);
+            let n = tdash_splat::refs::run(&drive, &d, &track, (start, step, count), &out)?;
+            println!("{n} photographs");
+            Ok(())
+        }
+        Command::Over {
+            all,
+            street,
+            cars,
+            polished,
+            out,
+        } => {
+            let n = tdash_enhance::over::run(&all, &street, &cars, &polished, &out)?;
+            println!("{n} frames");
+            Ok(())
+        }
         Command::Enhance {
             frames,
             out,
@@ -245,7 +314,8 @@ fn main() -> Result<()> {
             width,
             height,
             half,
-            smooth,
+            carry,
+            refs,
             fixed,
         } => tdash_enhance::polish_files(
             &frames,
@@ -255,7 +325,8 @@ fn main() -> Result<()> {
                 width,
                 height,
                 half,
-                smooth,
+                carry,
+                refs,
                 fixed,
             },
         ),
@@ -351,6 +422,36 @@ fn main() -> Result<()> {
             tdash_splat::ground::build(&drive, &d, &track, &opts)?;
             Ok(())
         }
+        Command::Check { drive } => match check::run(&drive)? {
+            0 => Ok(()),
+            n => bail!("{n} of the stages are not right"),
+        },
+        Command::Road { drive } => {
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let (_, poses) =
+                tdash_calib::load(&drive).context("not calibrated (`tdash calibrate`)")?;
+            println!(
+                "window   own lane: points, over flat, over road, within 15 cm  | left 3-8 m | right 3-8 m"
+            );
+            for c in tdash_calib::road::check(&track, &poses) {
+                let [own, left, right] = c.bands;
+                println!(
+                    "{:6.1} s {:6} {:+6.2} m {:+6.2} m {:3.0} -> {:3.0} % | {:+.2} -> {:+.2} m | {:+.2} -> {:+.2} m",
+                    c.from,
+                    own.0,
+                    own.1,
+                    own.2,
+                    100.0 * c.close[0],
+                    100.0 * c.close[1],
+                    left.1,
+                    left.2,
+                    right.1,
+                    right.2,
+                );
+            }
+            Ok(())
+        }
         Command::SplatClean {
             drive,
             window,
@@ -359,7 +460,9 @@ fn main() -> Result<()> {
             let samples = ingest::read_telemetry(&drive)?;
             let track = tdash_core::track::Track::from_samples(&samples);
             let opts = tdash_splat::CleanOptions::default();
-            let (kept, total) = tdash_splat::clean(&window, &input, &track, &opts)?;
+            let found = tdash_calib::load(&drive);
+            let poses = found.as_ref().map(|(_, p)| p);
+            let (kept, total) = tdash_splat::clean(&window, &input, &track, poses, &opts)?;
             eprintln!(
                 "splat: kept {kept} of {total} splats ({:.0} %)",
                 100.0 * kept as f64 / total.max(1) as f64

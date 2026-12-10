@@ -2,14 +2,14 @@
 
 use crate::openpilot::{self, Driving, FrontCam, RATE_HZ, Warp};
 use anyhow::{Context, Result, bail};
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::fs;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 use tdash_core::camera::FrontCalib;
 use tdash_core::lanes::{FRAMES_FILE, MANIFEST_FILE, Manifest, STAGE_DIR};
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 
 /// openpilot's narrow view has a 910 px focal length; decoding the front
 /// camera at the width that gives it about the same focal length keeps the
@@ -53,7 +53,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, opts: &Options) -> Result<usize> {
 
     let dir = drive_dir.join(STAGE_DIR);
     fs::create_dir_all(&dir)?;
-    let mut out = BufWriter::new(File::create(dir.join(FRAMES_FILE))?);
+    let frames = dir.join(FRAMES_FILE);
+    let mut out = save::Part::new(&frames)?;
     let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
     let frame_len = width * height * 3 / 2;
     let mut written = 0;
@@ -106,7 +107,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, opts: &Options) -> Result<usize> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    out.flush()?;
+    save::shrunk("lane steps", written, save::lines(&frames))?;
+    out.keep()?;
     let manifest = Manifest {
         model: opts.model.display().to_string(),
         model_sha256: sha256_hex(&opts.model).unwrap_or_default(),
@@ -117,8 +119,8 @@ pub fn run(drive_dir: &Path, drive: &Drive, opts: &Options) -> Result<usize> {
         rate_hz: RATE_HZ,
         frames: written,
     };
-    fs::write(
-        dir.join(MANIFEST_FILE),
+    save::write(
+        &dir.join(MANIFEST_FILE),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     eprintln!(

@@ -11,6 +11,34 @@ pub struct Rgb {
     pub data: Vec<u8>,
 }
 
+impl Rgb {
+    pub fn copy(&self) -> Rgb {
+        Rgb {
+            width: self.width,
+            height: self.height,
+            data: self.data.clone(),
+        }
+    }
+}
+
+/// `a` with a share of `b`, 0 to 1, by the pixel's place and colour in `a`.
+pub fn mix(a: &Rgb, b: &Rgb, share: impl Fn(usize, &[u8]) -> f32) -> Rgb {
+    let mut out = a.copy();
+    for (i, (p, q)) in out
+        .data
+        .chunks_exact_mut(3)
+        .zip(b.data.chunks_exact(3))
+        .enumerate()
+    {
+        let s = share(i, p);
+        for k in 0..3 {
+            let v = f32::from(p[k]);
+            p[k] = (v + s * (f32::from(q[k]) - v)).round() as u8;
+        }
+    }
+    out
+}
+
 pub fn read_png(path: &Path) -> Result<Rgb> {
     let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
     let mut dec = png::Decoder::new(std::io::BufReader::new(file));
@@ -133,6 +161,22 @@ pub fn from_tensor(t: &Tensor) -> Result<Rgb> {
     })
 }
 
+/// Mean absolute difference (0 to 255) over the pixels with a weight.
+pub fn mean_diff_where(a: &Rgb, b: &Rgb, weight: &[f32]) -> f64 {
+    let (mut sum, mut n) = (0.0, 1e-9);
+    for ((a, b), w) in a
+        .data
+        .chunks_exact(3)
+        .zip(b.data.chunks_exact(3))
+        .zip(weight)
+    {
+        let d: f64 = (0..3).map(|k| f64::from(a[k].abs_diff(b[k]))).sum();
+        sum += d / 3.0 * f64::from(*w);
+        n += f64::from(*w);
+    }
+    sum / n
+}
+
 /// Mean absolute difference per channel value, 0-255.
 pub fn mean_abs_diff(a: &Rgb, b: &Rgb) -> f64 {
     let n = a.data.len().min(b.data.len()).max(1);
@@ -144,85 +188,9 @@ pub fn mean_abs_diff(a: &Rgb, b: &Rgb) -> f64 {
         / n as f64
 }
 
-/// Temporal smoothing of a polished frame: where the input barely moved
-/// since the last frame, keep more of the last output, so the model's
-/// frame-to-frame jitter on still content (road, sky, the car) goes; where
-/// it moved, take the new output. Per pixel, with `d` the mean input change
-/// over a 3x3 box (0-255): `w = strength * max(0, 1 - d / tau)`, out =
-/// fix + w (prev_out - fix).
-pub fn smooth(prev_in: &Rgb, prev_out: &Rgb, src: &Rgb, fix: &Rgb, strength: f32, tau: f32) -> Rgb {
-    let (w, h) = (src.width as i64, src.height as i64);
-    let same = [prev_in, prev_out, fix]
-        .iter()
-        .all(|i| i.width == src.width && i.height == src.height);
-    if !same || strength <= 0.0 {
-        return Rgb {
-            width: fix.width,
-            height: fix.height,
-            data: fix.data.clone(),
-        };
-    }
-    // Per-pixel input change, then a 3x3 mean so single noisy pixels do
-    // not decide.
-    let change: Vec<f32> = src
-        .data
-        .chunks_exact(3)
-        .zip(prev_in.data.chunks_exact(3))
-        .map(|(a, b)| {
-            (0..3)
-                .map(|c| (f32::from(a[c]) - f32::from(b[c])).abs())
-                .sum::<f32>()
-                / 3.0
-        })
-        .collect();
-    let mut data = Vec::with_capacity(fix.data.len());
-    for y in 0..h {
-        for x in 0..w {
-            let (mut sum, mut n) = (0.0, 0.0);
-            for yy in (y - 1).max(0)..=(y + 1).min(h - 1) {
-                for xx in (x - 1).max(0)..=(x + 1).min(w - 1) {
-                    sum += change[(yy * w + xx) as usize];
-                    n += 1.0;
-                }
-            }
-            let weight = strength * (1.0 - sum / n / tau).max(0.0);
-            let i = ((y * w + x) * 3) as usize;
-            for c in 0..3 {
-                let (f, p) = (f32::from(fix.data[i + c]), f32::from(prev_out.data[i + c]));
-                data.push((f + weight * (p - f)).round().clamp(0.0, 255.0) as u8);
-            }
-        }
-    }
-    Rgb {
-        width: fix.width,
-        height: fix.height,
-        data,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn flat(v: u8) -> Rgb {
-        Rgb {
-            width: 4,
-            height: 4,
-            data: vec![v; 48],
-        }
-    }
-
-    #[test]
-    fn still_input_keeps_the_last_output() {
-        let out = smooth(&flat(100), &flat(50), &flat(100), &flat(60), 0.8, 10.0);
-        assert!(out.data.iter().all(|&v| v == 52), "{:?}", &out.data[..3]);
-    }
-
-    #[test]
-    fn moving_input_takes_the_new_output() {
-        let out = smooth(&flat(0), &flat(50), &flat(200), &flat(60), 0.8, 10.0);
-        assert!(out.data.iter().all(|&v| v == 60));
-    }
 
     #[test]
     fn fit_crops_to_the_centre() {

@@ -7,10 +7,10 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use tdash_core::Drive;
 use tdash_core::objects::{
     Class, DETECTIONS_FILE, ObjectTrack, Placed, STAGE_DIR as OBJECTS_DIR, TRACKS_FILE, Tracks,
 };
+use tdash_core::{Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
@@ -20,8 +20,15 @@ const MIN_BOX_PX: f32 = 28.0;
 const NEAR_M: f64 = 3.0;
 /// A detection belongs to a frame this close in time, seconds.
 const SAME_S: f64 = 0.06;
+/// How near the picture's edge a box counts as cut off, pixels, and what it
+/// is worth next to a whole one.
+const EDGE_PX: f32 = 4.0;
+const CUT_WORTH: f32 = 0.02;
 /// Vehicles seen in fewer boxes than this keep the plain colour.
 const MIN_BOXES: usize = 3;
+
+/// How bright grey paint looks in the footage.
+const GREY: f32 = 110.0;
 
 /// Writes each vehicle's colour into `tracks.json`; returns how many.
 pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
@@ -58,9 +65,16 @@ pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
                         continue;
                     };
                     if let Some(c) = body(&rgb, (cam.w, cam.h), b) {
+                        // A car cut off by the picture's edge shows mostly
+                        // wheels and door sills.
+                        let cut = b[0] < EDGE_PX
+                            || b[1] < EDGE_PX
+                            || b[2] > cam.w as f32 - EDGE_PX
+                            || b[3] > cam.h as f32 - EDGE_PX;
+                        let worth = if cut { CUT_WORTH } else { 1.0 };
                         seen.entry(id)
                             .or_default()
-                            .push((c, (b[3] - b[1]).min(200.0)));
+                            .push((c, (b[3] - b[1]).min(200.0) * worth));
                     }
                 }
             }
@@ -76,7 +90,7 @@ pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
             .map(|s| vivid(middle(s)));
         n += usize::from(t.paint.is_some());
     }
-    fs::write(&path, serde_json::to_vec(&tracks)?)?;
+    save::write(&path, serde_json::to_vec(&tracks)?)?;
     Ok(n)
 }
 
@@ -133,13 +147,16 @@ fn body(rgb: &[u8], (w, h): (u32, u32), [x0, y0, x1, y1]: [f32; 4]) -> Option<[f
 fn vivid(c: [u8; 3]) -> [u8; 3] {
     let c = c.map(f32::from);
     let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
-    let to = ((luma - 118.0) * 1.9 + 118.0).clamp(24.0, 232.0);
+    // Measured under a grey sky: black paint reads 40 to 60, grey about 100
+    // and white only 135 to 165, so the bright half is stretched harder.
+    let slope = if luma > GREY { 4.0 } else { 1.9 };
+    let to = ((luma - GREY) * slope + GREY).clamp(24.0, 232.0);
     let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
     let violet = c[2] > c[0] && c[0] > c[1];
     let keep = if violet {
         0.0
     } else {
-        ((tint - 14.0) / 20.0).clamp(0.0, 1.0)
+        ((tint - 9.0) / 15.0).clamp(0.0, 1.0)
     };
     c.map(|v| ((v - luma) * 1.6 * keep + to).clamp(0.0, 255.0) as u8)
 }

@@ -6669,8 +6669,10 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "ort",
  "png",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

@@ -9,9 +9,12 @@ publish.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 png = "0.18"
+# Already there through candle; the copied model code uses its spans.
+tracing = "0.1"
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
+ort = { version = "=2.0.0-rc.15", features = ["cuda"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11.1", features = ["metal"] }
@@ -20,4 +23,4 @@ candle-transformers = { version = "0.11.1", features = ["metal"] }
 
 [features]
 # NVIDIA GPUs (a rented Linux machine).
-cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cuda = ["dep:ort", "candle-core/cudnn", "candle-nn/cuda", "candle-transformers/cuda"]

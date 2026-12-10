@@ -98,7 +98,7 @@ pub struct EgoCar;
 struct Headlight;
 
 #[derive(Component)]
-struct PathAhead;
+pub struct PathAhead;
 
 /// The drawn lane paint; hidden while the camera ground shows real paint.
 #[derive(Component)]
@@ -127,6 +127,7 @@ pub fn setup(
     mut images: ResMut<Assets<Image>>,
     mut glass_materials: ResMut<Assets<GlassMaterial>>,
     window: Single<&Window, With<PrimaryWindow>>,
+    drive_dir: Option<Res<crate::road::RoadDriveDir>>,
 ) {
     let path = resample(&replay);
     let night = look.night;
@@ -139,17 +140,26 @@ pub fn setup(
     }
     let center = (lo + hi) / 2.0;
     let size = (hi - lo).max(Vec3::splat(1.0)) + Vec3::splat(4000.0);
+    // The photographed land's colour, where there is one.
+    let land = drive_dir.and_then(|d| crate::road::photo_land(&d));
     commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(size.x, size.z))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: if night {
-                Color::srgb(0.035, 0.04, 0.045)
-            } else {
-                Color::srgb(0.4, 0.42, 0.39)
+        MeshMaterial3d(materials.add(match land {
+            Some([r, g, b]) => StandardMaterial {
+                base_color: Color::srgb_u8(r, g, b),
+                unlit: true,
+                ..default()
             },
-            perceptual_roughness: 1.0,
-            reflectance: 0.2,
-            ..default()
+            None => StandardMaterial {
+                base_color: if night {
+                    Color::srgb(0.035, 0.04, 0.045)
+                } else {
+                    Color::srgb(0.4, 0.42, 0.39)
+                },
+                perceptual_roughness: 1.0,
+                reflectance: 0.2,
+                ..default()
+            },
         })),
         Transform::from_xyz(center.x, -0.03, center.z),
     ));
@@ -334,12 +344,14 @@ pub fn setup(
                 Exposure::OVERCAST,
                 Tonemapping::None,
                 EnvironmentMapLight {
-                    intensity: 4500.0,
+                    intensity: 5200.0,
                     ..EnvironmentMapLight::hemispherical_gradient(
                         &mut images,
-                        Color::srgb(0.80, 0.82, 0.84),
-                        Color::srgb(0.62, 0.64, 0.65),
-                        Color::srgb(0.25, 0.26, 0.26),
+                        Color::srgb(0.85, 0.87, 0.89),
+                        // Cars are seen from behind and the side: a dimmer
+                        // horizon makes white ones grey.
+                        Color::srgb(0.80, 0.81, 0.82),
+                        Color::srgb(0.42, 0.43, 0.43),
                     )
                 },
                 DistanceFog {
@@ -462,7 +474,6 @@ fn move_car(
     path: Res<Path>,
     look: Res<Look>,
     lamps: Res<EgoLamps>,
-    time: Res<Time>,
     mut car: Single<&mut Transform, (With<EgoCar>, Without<Steer>, Without<Spin>)>,
     mut steer: Query<&mut Transform, (With<Steer>, Without<Spin>)>,
     mut spin: Query<&mut Transform, (With<Spin>, Without<Steer>)>,
@@ -486,7 +497,8 @@ fn move_car(
         w.rotation = Quat::from_rotation_x(roll);
     }
 
-    let blink_on = (time.elapsed_secs() * 3.0).fract() < 0.55;
+    // By the drive's clock, so every render of a moment shows the same.
+    let blink_on = (replay.t * 3.0).fract() < 0.55;
     let l = &lamps.0;
     let set = |materials: &mut Assets<StandardMaterial>, h: &Handle<StandardMaterial>, c| {
         if let Some(mut m) = materials.get_mut(h) {

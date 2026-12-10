@@ -1,6 +1,7 @@
 //! A photographic road atlas from all six cameras: every camera's frames
 //! laid on a flat ground grid in world metres, so the road beside and
 //! behind the car is the real one too, not only what the front camera saw.
+//! Hills and banked bends come out flat: see `tdash_calib::road`.
 //!
 //! - Frames at the detection rate (`tdash objects`, 5 Hz), so each frame
 //!   has its own road-user boxes to mask out; our own car is masked by its
@@ -28,16 +29,18 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
-use tdash_calib::Calibrated;
+use tdash_calib::{Calibrated, road::Road};
 use tdash_core::objects::{DETECTIONS_FILE, Placed, STAGE_DIR as OBJECTS_DIR};
 use tdash_core::track::{Pose, Track};
-use tdash_core::{Camera, Drive};
+use tdash_core::{Camera, Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::{Fitted, Mount};
 
 pub const STAGE_DIR: &str = "stages/ground";
 pub const MANIFEST_FILE: &str = "ground.json";
 pub const TILES_DIR: &str = "tiles";
+/// The coarse ground that lies under the sharp one (see [`Grid`]).
+pub const WIDE_DIR: &str = "wide";
 /// Cells per tile side and cell size: 512 x 5 cm = 25.6 m tiles.
 pub const TILE_PX: usize = 512;
 pub const CELL_M: f64 = 0.05;
@@ -49,17 +52,71 @@ const RATE_HZ: f64 = 5.0;
 /// Width every camera is read at, pixels (the side cameras' own width; the
 /// front at half its width is still sharper than a 5 cm cell out to 13 m).
 const WIDTH: u32 = 1448;
-/// How far from each camera the ground is taken, metres (flat-road error
-/// grows with distance), and how far ahead the front camera starts.
-const FRONT_FAR_M: f64 = 32.0;
 const FRONT_NEAR_M: f64 = 3.0;
-const FRONT_HALF_W_M: f64 = 18.0;
-const SIDE_FAR_M: f64 = 16.0;
-/// Pixels per metre a cell needs for full weight, and the least kept.
-const SHARP_PPM: f32 = 20.0;
-const MIN_PPM: f32 = 3.0;
+
+/// A ground to lay frames on: how fine, and how far from each camera it is
+/// taken (what stands up, and a road that is not flat, show up further from
+/// their place the further away they are).
+pub(crate) struct Grid {
+    px: usize,
+    front_far_m: f64,
+    front_half_w_m: f64,
+    side_far_m: f64,
+    /// Pixels per metre a cell needs for full weight, and the least kept.
+    sharp_ppm: f32,
+    min_ppm: f32,
+    /// Weight fades to nothing over the last this many metres of a reach.
+    fade_m: f64,
+    min_weight: f32,
+}
+
+impl Grid {
+    fn cell_m(&self) -> f64 {
+        TILE_M / self.px as f64
+    }
+}
+
+/// The road, sharp.
+const SHARP: Grid = Grid {
+    px: TILE_PX,
+    front_far_m: 32.0,
+    front_half_w_m: 18.0,
+    side_far_m: 16.0,
+    sharp_ppm: 20.0,
+    min_ppm: 3.0,
+    fade_m: 5.0,
+    min_weight: 1e-5,
+};
+
+/// The verges and what lies past them, coarse (20 cm cells): the right
+/// colours where the sharp road ends, for the splats to stand on.
+const WIDE: Grid = Grid {
+    px: 128,
+    front_far_m: 45.0,
+    front_half_w_m: 24.0,
+    side_far_m: 24.0,
+    sharp_ppm: 6.0,
+    min_ppm: 0.4,
+    fade_m: 10.0,
+    min_weight: 1e-8,
+};
+/// A coarse cell is sure of its colour at this total weight; below it, it
+/// takes some of its neighbourhood's.
+const WIDE_SURE: f32 = 0.004;
+/// What stands up (hedges, trees, fences) is smeared over the ground behind
+/// it, and under a grey sky it is darker than any ground: colours up to the
+/// first brightness count for nothing, from the second in full.
+const SMEAR_LUMA: [f32; 2] = [64.0, 96.0];
+/// Sharp cells of at least this weight were seen from near by, where there
+/// is no smear.
+const NEAR_WEIGHT: f32 = 0.3;
+/// How far past the last cell seen the coarse ground goes on, and over how
+/// much of that it fades, metres.
+const WIDE_GROW_M: f32 = 24.0;
+const WIDE_FADE_M: f32 = 14.0;
+
 /// Sharper views win this steeply (power of the pixels per metre, which
-/// counts only up to `SHARP_PPM`: more pixels than cells add nothing, and
+/// counts only up to `Grid::sharp_ppm`: more pixels than cells add nothing, and
 /// the side cameras' view right beside the car shows its shadow).
 const SHARP_POWER: i32 = 3;
 /// Weight per camera: the side and rear lenses are softer and their colour
@@ -70,8 +127,6 @@ const TRUST_BACK: f32 = 0.15;
 /// reflection in the windscreen: their weight fades in over this share of
 /// the height.
 const HOOD_FADE: f32 = 0.12;
-/// Weight fades to nothing over the last this many metres of a reach.
-const REACH_FADE_M: f64 = 5.0;
 /// The image row (0 top, 1 bottom) whose moment stands for the road's.
 const GROUND_ROW: f64 = 0.75;
 /// Front image rows below this share of the height show the bonnet.
@@ -111,6 +166,9 @@ pub struct Manifest {
     pub tile_m: f64,
     /// Tile indices (east, north) that have a file.
     pub tiles: Vec<[i32; 2]>,
+    /// The same of the coarse ground.
+    #[serde(default)]
+    pub wide: Vec<[i32; 2]>,
 }
 
 pub struct Options {
@@ -153,9 +211,9 @@ struct Tile {
 }
 
 impl Tile {
-    fn new() -> Tile {
+    fn new(px: usize) -> Tile {
         Tile {
-            acc: vec![[0.0; 4]; TILE_PX * TILE_PX],
+            acc: vec![[0.0; 4]; px * px],
             touched: f64::MIN,
         }
     }
@@ -171,17 +229,27 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
     let mut dets = read_detections(&drive_dir.join(OBJECTS_DIR).join(DETECTIONS_FILE))?;
     dets.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
     let out = drive_dir.join(STAGE_DIR);
-    let tiles_dir = out.join(TILES_DIR);
-    if tiles_dir.is_dir() {
-        fs::remove_dir_all(&tiles_dir)?;
+    // Built beside the old one, which it replaces when it is whole.
+    let part = out.join("part");
+    let tiles_dir = part.join(TILES_DIR);
+    let wide_dir = part.join(WIDE_DIR);
+    for dir in [&tiles_dir, &wide_dir] {
+        if dir.is_dir() {
+            fs::remove_dir_all(dir)?;
+        }
+        fs::create_dir_all(dir)?;
     }
-    fs::create_dir_all(&tiles_dir)?;
     let end = opts.secs.map_or(f64::INFINITY, |s| opts.from + s);
 
     // Front first: the others are matched to what it laid down.
     let mut cams: Vec<Cam> = rig.into_iter().map(Cam::new).collect();
     cams.sort_by_key(|c| c.fitted.camera != Camera::Front);
     let found = tdash_calib::load(drive_dir);
+    let roads: Vec<Road> = found
+        .iter()
+        .flat_map(|(_, p)| &p.windows)
+        .map(|w| Road::new(track, w))
+        .collect();
     for cam in &mut cams {
         cam.still = still_mask(drive, cam)?;
         cam.exact = found
@@ -196,6 +264,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
 
     let started = Instant::now();
     let mut tiles: HashMap<(i32, i32), Tile> = HashMap::new();
+    let mut wide: HashMap<(i32, i32), Tile> = HashMap::new();
     let mut written: HashMap<(i32, i32), ()> = HashMap::new();
     let (mut frames, mut cells) = (0usize, 0usize);
     let mut rgb = Vec::new();
@@ -232,8 +301,13 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
                     (Some(c), Some(_)) => Some(c.at(track, window, t, GROUND_ROW)),
                     _ => None,
                 };
+                let road = found
+                    .as_ref()
+                    .and_then(|(_, p)| p.index(t))
+                    .map(|i| &roads[i]);
                 cam.untint(&mut rgb);
-                cells += lay(cam, &rgb, &mask, &pose, t, &mut tiles);
+                cells += lay(cam, &rgb, &mask, road, &pose, t, &SHARP, &mut tiles);
+                lay(cam, &rgb, &mask, road, &pose, t, &WIDE, &mut wide);
                 frames += 1;
             }
             if !alive {
@@ -282,15 +356,29 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         tile_px: TILE_PX,
         tile_m: TILE_M,
         tiles: list,
+        wide: write_wide(&wide, &wide_dir)?,
     };
-    fs::write(
-        out.join(MANIFEST_FILE),
+    let old = fs::read(out.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok());
+    save::shrunk("road tiles", written.len(), old.map(|o| o.tiles.len()))?;
+    for name in [TILES_DIR, WIDE_DIR] {
+        let dir = out.join(name);
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::rename(part.join(name), dir)?;
+    }
+    fs::remove_dir_all(&part)?;
+    save::write(
+        &out.join(MANIFEST_FILE),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     eprintln!(
-        "ground: {frames} frames, {:.1} M cell samples, {} tiles in {:.0} s, into {}",
+        "ground: {frames} frames, {:.1} M cell samples, {} tiles and {} coarse ones in {:.0} s, into {}",
         cells as f64 / 1e6,
         written.len(),
+        manifest.wide.len(),
         started.elapsed().as_secs_f64(),
         out.display()
     );
@@ -348,12 +436,12 @@ impl Cam {
         }
     }
 
-    /// Where a spot on the road (metres east and north) lands in the
+    /// Where a spot on the road (metres east, north and up) lands in the
     /// working image, by the measured camera and motion.
-    fn seen(&self, e: f64, n: f64) -> Option<(f32, f32)> {
+    fn seen(&self, e: f64, n: f64, up: f64) -> Option<(f32, f32)> {
         let (p, a) = self.view.as_ref()?;
         let c = self.exact.as_ref()?;
-        let q = tdash_calib::ba::apply_t(a, [e - p[0], n - p[1], -p[2]]);
+        let q = tdash_calib::ba::apply_t(a, [e - p[0], n - p[1], up - p[2]]);
         let z = f64::from(self.w) / tdash_calib::see::W as f64;
         let [u, v] = tdash_calib::ba::lens(&c.cam().p, q)?.map(|x| x * z);
         (u >= 0.0 && v >= 0.0 && u < f64::from(self.w) - 1.0 && v < f64::from(self.h) - 1.0)
@@ -383,20 +471,20 @@ impl Cam {
 
     /// Ground the camera may see, as a box in the car frame (forward
     /// min/max, left min/max).
-    fn reach(&self) -> [f64; 4] {
+    fn reach(&self, grid: &Grid) -> [f64; 4] {
         if self.fitted.camera == Camera::Front {
             [
                 self.pos[0] + FRONT_NEAR_M,
-                self.pos[0] + FRONT_FAR_M,
-                -FRONT_HALF_W_M,
-                FRONT_HALF_W_M,
+                self.pos[0] + grid.front_far_m,
+                -grid.front_half_w_m,
+                grid.front_half_w_m,
             ]
         } else {
             [
-                self.pos[0] - SIDE_FAR_M,
-                self.pos[0] + SIDE_FAR_M,
-                self.pos[1] - SIDE_FAR_M,
-                self.pos[1] + SIDE_FAR_M,
+                self.pos[0] - grid.side_far_m,
+                self.pos[0] + grid.side_far_m,
+                self.pos[1] - grid.side_far_m,
+                self.pos[1] + grid.side_far_m,
             ]
         }
     }
@@ -421,7 +509,7 @@ impl Feed {
         // The same frames `tdash objects` detected on: the file's start,
         // or the first step at or after `from`.
         let start = set.file_start_s(file);
-        let local = (from - start).max(0.0);
+        let local = ((from - start) * RATE_HZ - 1e-6).ceil().max(0.0) / RATE_HZ;
         let mut child = Command::new("ffmpeg")
             .args([
                 "-nostdin",
@@ -573,17 +661,20 @@ fn frame_mask(cam: &Cam, dets: &[Placed], t: f64) -> Vec<bool> {
 type Obs = (u32, [f32; 3], f32);
 
 /// Lays one frame onto the tiles it sees; returns how many cells it fed.
+#[allow(clippy::too_many_arguments)]
 fn lay(
     cam: &mut Cam,
     rgb: &[u8],
     mask: &[bool],
+    road: Option<&Road>,
     pose: &Pose,
     t: f64,
+    grid: &Grid,
     tiles: &mut HashMap<(i32, i32), Tile>,
 ) -> usize {
     let (sh, ch) = pose.heading.sin_cos();
     // The reach box's corners in the world, and the tiles they cover.
-    let [x0, x1, y0, y1] = cam.reach();
+    let [x0, x1, y0, y1] = cam.reach(grid);
     let corners = [(x0, y0), (x0, y1), (x1, y0), (x1, y1)]
         .map(|(x, y)| (pose.east + x * sh - y * ch, pose.north + x * ch + y * sh));
     let (emin, emax) = corners
@@ -608,7 +699,17 @@ fn lay(
                 s.spawn(move || {
                     (
                         key,
-                        observe(cam_ref, rgb, mask, pose, key, bounds, [x0, x1, y0, y1]),
+                        observe(
+                            cam_ref,
+                            rgb,
+                            mask,
+                            road,
+                            pose,
+                            grid,
+                            key,
+                            bounds,
+                            [x0, x1, y0, y1],
+                        ),
                     )
                 })
             })
@@ -620,7 +721,7 @@ fn lay(
     // channel from the cells both saw. (A gain and offset fitted by least
     // squares, or by matching spreads, swung wildly: the overlaps mix grass
     // and road a little out of register.)
-    if cam.fitted.camera != Camera::Front {
+    if cam.fitted.camera != Camera::Front && grid.px == TILE_PX {
         let (mut a, mut o, mut n) = ([0.0f64; 3], [0.0f64; 3], 0usize);
         for (key, obs) in &work {
             let Some(tile) = tiles.get(key) else { continue };
@@ -652,7 +753,7 @@ fn lay(
         if obs.is_empty() {
             continue;
         }
-        let tile = tiles.entry(key).or_insert_with(Tile::new);
+        let tile = tiles.entry(key).or_insert_with(|| Tile::new(grid.px));
         tile.touched = t;
         fed += obs.len();
         for (i, c, w) in obs {
@@ -667,33 +768,37 @@ fn lay(
 }
 
 /// The cells of tile `key` this frame sees well enough.
+#[allow(clippy::too_many_arguments)]
 fn observe(
     cam: &Cam,
     rgb: &[u8],
     mask: &[bool],
+    road: Option<&Road>,
     pose: &Pose,
+    grid: &Grid,
     key: (i32, i32),
     (emin, emax, nmin, nmax): (f64, f64, f64, f64),
     [x0, x1, y0, y1]: [f64; 4],
 ) -> Vec<Obs> {
     let (sh, ch) = pose.heading.sin_cos();
+    let (px, cell) = (grid.px, grid.cell_m());
     let te = f64::from(key.0) * TILE_M;
     let tn = f64::from(key.1) * TILE_M;
     // Columns and rows of the tile inside the reach's world box.
-    let col = |e: f64| ((e - te) / CELL_M).floor();
-    let row = |n: f64| ((tn + TILE_M - n) / CELL_M).floor();
-    let c0 = col(emin).clamp(0.0, TILE_PX as f64) as usize;
-    let c1 = (col(emax) + 1.0).clamp(0.0, TILE_PX as f64) as usize;
-    let r0 = row(nmax).clamp(0.0, TILE_PX as f64) as usize;
-    let r1 = (row(nmin) + 1.0).clamp(0.0, TILE_PX as f64) as usize;
+    let col = |e: f64| ((e - te) / cell).floor();
+    let row = |n: f64| ((tn + TILE_M - n) / cell).floor();
+    let c0 = col(emin).clamp(0.0, px as f64) as usize;
+    let c1 = (col(emax) + 1.0).clamp(0.0, px as f64) as usize;
+    let r0 = row(nmax).clamp(0.0, px as f64) as usize;
+    let r1 = (row(nmin) + 1.0).clamp(0.0, px as f64) as usize;
     let mut out = Vec::new();
     let (w, h) = (cam.w as usize, cam.h as usize);
     let border = BORDER * cam.w as f32;
     let height = cam.pos[2] as f32;
     for r in r0..r1 {
-        let n = tn + TILE_M - (r as f64 + 0.5) * CELL_M;
+        let n = tn + TILE_M - (r as f64 + 0.5) * cell;
         for c in c0..c1 {
-            let e = te + (c as f64 + 0.5) * CELL_M;
+            let e = te + (c as f64 + 0.5) * cell;
             let (de, dn) = (e - pose.east, n - pose.north);
             let x = de * sh + dn * ch;
             let y = -de * ch + dn * sh;
@@ -705,16 +810,16 @@ fn observe(
             }
             let dist = (x - cam.pos[0]).hypot(y - cam.pos[1]);
             let far = if cam.fitted.camera == Camera::Front {
-                FRONT_FAR_M
+                grid.front_far_m
             } else {
-                SIDE_FAR_M
+                grid.side_far_m
             };
             if dist > far {
                 continue;
             }
-            let fade = ((far - dist) / REACH_FADE_M).min(1.0) as f32;
+            let fade = ((far - dist) / grid.fade_m).min(1.0) as f32;
             let spot = if cam.view.is_some() {
-                cam.seen(e, n)
+                cam.seen(e, n, road.map_or(0.0, |r| r.height(e, n)))
             } else {
                 cam.project([x, y, 0.0])
             };
@@ -728,7 +833,7 @@ fn observe(
             // Pixels per metre along the view, the coarser direction.
             let d2 = (dist * dist) as f32 + height * height;
             let ppm = cam.focal as f32 * height / d2;
-            if ppm < MIN_PPM {
+            if ppm < grid.min_ppm {
                 continue;
             }
             let edge = (u.min(cam.w as f32 - u).min(v).min(cam.h as f32 - v) / border).min(1.0);
@@ -737,17 +842,17 @@ fn observe(
             } else {
                 1.0
             };
-            let weight = (ppm.min(SHARP_PPM) / SHARP_PPM).powi(SHARP_POWER)
+            let weight = (ppm.min(grid.sharp_ppm) / grid.sharp_ppm).powi(SHARP_POWER)
                 * edge
                 * edge
                 * fade
                 * fade
                 * low
                 * cam.trust;
-            if weight < 1e-5 {
+            if weight < grid.min_weight {
                 continue;
             }
-            out.push(((r * TILE_PX + c) as u32, bilinear(rgb, w, u, v), weight));
+            out.push(((r * px + c) as u32, bilinear(rgb, w, u, v), weight));
         }
     }
     out
@@ -819,6 +924,153 @@ fn flush(
     Ok(())
 }
 
+/// The coarse ground as tiles without holes: what no camera saw, or saw
+/// badly, takes the colour of what lies around it, and past the last cell
+/// seen it fades out. Returns the tiles written.
+fn write_wide(tiles: &HashMap<(i32, i32), Tile>, dir: &Path) -> Result<Vec<[i32; 2]>> {
+    let mut keys: Vec<(i32, i32)> = tiles
+        .keys()
+        .flat_map(|&(i, j)| (-1..=1).flat_map(move |a| (-1..=1).map(move |b| (i + a, j + b))))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = Vec::new();
+    for key in keys {
+        let rgba = wide_tile(key, tiles);
+        if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            continue;
+        }
+        let side = WIDE.px as u32;
+        let path = dir.join(format!("{}_{}.png", key.0, key.1));
+        write_png(&path, side, side, png::ColorType::Rgba, &rgba)?;
+        out.push([key.0, key.1]);
+    }
+    Ok(out)
+}
+
+fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
+    let n = WIDE.px;
+    let side = 3 * n;
+    // This tile and its neighbours, rows north first: colour times how sure
+    // it is, and that.
+    let mut base = vec![[0.0f32; 4]; side * side];
+    for di in 0..3usize {
+        for dj in 0..3usize {
+            let k = (key.0 + di as i32 - 1, key.1 + 1 - dj as i32);
+            let Some(tile) = tiles.get(&k) else { continue };
+            for (i, a) in tile.acc.iter().enumerate().filter(|(_, a)| a[3] > 0.0) {
+                let c = [0, 1, 2].map(|k| a[k] / a[3]);
+                let sure = ((a[3] / WIDE_SURE).min(1.0) * ground_like(c)).max(0.01);
+                let c = asphalt(c);
+                base[(dj * n + i / n) * side + di * n + i % n] =
+                    [c[0] * sure, c[1] * sure, c[2] * sure, sure];
+            }
+        }
+    }
+    // How far each 3.2 m block is from one with something seen in it.
+    const BLOCK: usize = 16;
+    let bs = side / BLOCK;
+    let seen: Vec<(usize, usize)> = (0..bs * bs)
+        .map(|b| (b % bs, b / bs))
+        .filter(|&(x, y)| {
+            (0..BLOCK * BLOCK)
+                .any(|i| base[(y * BLOCK + i / BLOCK) * side + x * BLOCK + i % BLOCK][3] > 0.0)
+        })
+        .collect();
+    let block_m = (BLOCK as f64 * WIDE.cell_m()) as f32;
+    let reach: Vec<f32> = (0..bs * bs)
+        .map(|b| {
+            let (x, y) = ((b % bs) as f32, (b / bs) as f32);
+            let d = seen
+                .iter()
+                .map(|&(u, v)| (u as f32 - x).hypot(v as f32 - y))
+                .fold(f32::MAX, f32::min);
+            ((WIDE_GROW_M - d * block_m) / WIDE_FADE_M).clamp(0.0, 1.0)
+        })
+        .collect();
+
+    // Averages of ever larger squares, then back down: a cell not sure of
+    // its colour takes the rest from the square it lies in.
+    let mut levels = vec![(side, base)];
+    while levels.last().is_some_and(|l| l.0 % 2 == 0) {
+        let (s, l) = levels.last().expect("at least the first");
+        let h = s / 2;
+        let next = (0..h * h)
+            .map(|i| {
+                let (x, y) = (2 * (i % h), 2 * (i / h));
+                let mut a = [0.0f32; 4];
+                for j in [
+                    y * s + x,
+                    y * s + x + 1,
+                    (y + 1) * s + x,
+                    (y + 1) * s + x + 1,
+                ] {
+                    for (a, v) in a.iter_mut().zip(l[j]) {
+                        *a += v;
+                    }
+                }
+                // Four sure cells make a sure square; one makes a half.
+                let k = (a[3] / 2.0).min(1.0) / a[3].max(1e-9);
+                a.map(|v| v * k)
+            })
+            .collect();
+        levels.push((h, next));
+    }
+    let (mut s, mut below) = {
+        let (s, l) = levels.pop().expect("at least the first");
+        let mut sum = [0.0f32; 4];
+        for c in &l {
+            for (a, v) in sum.iter_mut().zip(c) {
+                *a += v;
+            }
+        }
+        let mean = [0, 1, 2].map(|k| sum[k] / sum[3].max(1e-9));
+        let full: Vec<[f32; 3]> = l
+            .iter()
+            .map(|c| [0, 1, 2].map(|k| c[k] + (1.0 - c[3]) * mean[k]))
+            .collect();
+        (s, full)
+    };
+    while let Some((t, l)) = levels.pop() {
+        below = (0..t * t)
+            .map(|i| {
+                let under = smooth(&below, s, i % t, i / t);
+                [0, 1, 2].map(|k| l[i][k] + (1.0 - l[i][3]) * under[k])
+            })
+            .collect();
+        s = t;
+    }
+    let alpha: Vec<[f32; 3]> = reach.iter().map(|&r| [r; 3]).collect();
+    let alpha = (0..side.ilog2() as usize - bs.ilog2() as usize).fold((bs, alpha), |(s, l), _| {
+        let t = 2 * s;
+        let next = (0..t * t).map(|i| smooth(&l, s, i % t, i / t)).collect();
+        (t, next)
+    });
+    (0..n * n)
+        .flat_map(|i| {
+            let at = (n + i / n) * side + n + i % n;
+            let c = below[at].map(|v| v.round().clamp(0.0, 255.0) as u8);
+            [c[0], c[1], c[2], (alpha.1[at][0] * 255.0).round() as u8]
+        })
+        .collect()
+}
+
+/// A picture of side `s` at a pixel of one twice as large.
+fn smooth(l: &[[f32; 3]], s: usize, x: usize, y: usize) -> [f32; 3] {
+    let at = |v: usize| {
+        let c = (v as f32 + 0.5) / 2.0 - 0.5;
+        let lo = c.floor();
+        let clamp = |q: f32| q.clamp(0.0, s as f32 - 1.0) as usize;
+        (clamp(lo), clamp(lo + 1.0), c - lo)
+    };
+    let ((x0, x1, fx), (y0, y1, fy)) = (at(x), at(y));
+    [0, 1, 2].map(|k| {
+        let top = l[y0 * s + x0][k] * (1.0 - fx) + l[y0 * s + x1][k] * fx;
+        let low = l[y1 * s + x0][k] * (1.0 - fx) + l[y1 * s + x1][k] * fx;
+        top * (1.0 - fy) + low * fy
+    })
+}
+
 /// Colour and coverage per cell; empty cells take a neighbour's colour (at
 /// zero alpha) so filtering does not pull dark fringes in.
 /// Faint colour is the lenses' tint, which changes across the picture, on a
@@ -831,6 +1083,12 @@ fn asphalt(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| luma + (v - luma) * keep)
 }
 
+/// How far a colour is from being a smear of something that stands up.
+fn ground_like(c: [f32; 3]) -> f32 {
+    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
+    ((luma - SMEAR_LUMA[0]) / (SMEAR_LUMA[1] - SMEAR_LUMA[0])).clamp(0.0, 1.0)
+}
+
 fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
     let n = TILE_PX;
     let mut out = vec![0u8; n * n * 4];
@@ -839,11 +1097,14 @@ fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
         if a[3] <= 0.0 {
             continue;
         }
-        let c = asphalt([0, 1, 2].map(|k| a[k] / a[3]));
+        let c = [0, 1, 2].map(|k| a[k] / a[3]);
+        let near = (a[3] / NEAR_WEIGHT).min(1.0);
+        let ground = near + (1.0 - near) * ground_like(c);
+        let c = asphalt(c);
         for k in 0..3 {
             out[i * 4 + k] = c[k].round().clamp(0.0, 255.0) as u8;
         }
-        out[i * 4 + 3] = ((a[3] / FULL_WEIGHT).min(1.0) * 255.0).round() as u8;
+        out[i * 4 + 3] = ((a[3] / FULL_WEIGHT).min(1.0) * ground * 255.0).round() as u8;
         have[i] = true;
     }
     for _ in 0..4 {
@@ -939,5 +1200,25 @@ mod tests {
         let rgba = to_rgba(&acc);
         assert_eq!(&rgba[0..4], &[100, 50, 25, 255]);
         assert_eq!(&rgba[4..8], &[100, 50, 25, 0]);
+    }
+
+    #[test]
+    fn the_coarse_ground_has_no_holes() {
+        // One cell seen well, in the middle of its tile.
+        let mut tile = Tile::new(WIDE.px);
+        let c = [40.0, 120.0, 60.0].map(|v: f32| v * 2.0);
+        tile.acc[WIDE.px * WIDE.px / 2 + WIDE.px / 2] = [c[0], c[1], c[2], 2.0];
+        let tiles = HashMap::from([((0, 0), tile)]);
+        let rgba = wide_tile((0, 0), &tiles);
+        let (px, _) = rgba.as_chunks::<4>();
+        // Around it: its colour, opaque.
+        for p in px.iter().filter(|p| p[3] > 0) {
+            assert!(p[0].abs_diff(40) < 2 && p[1].abs_diff(120) < 2, "{p:?}");
+        }
+        assert_eq!(px[WIDE.px * WIDE.px / 2 + WIDE.px / 2][3], 255);
+        // A neighbour takes the colour over the border, and fades.
+        let next = wide_tile((1, 0), &tiles);
+        let (px, _) = next.as_chunks::<4>();
+        assert!(px.iter().any(|p| p[3] > 0) && px.iter().any(|p| p[3] == 0));
     }
 }

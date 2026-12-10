@@ -5,8 +5,9 @@
 //! rather than taken from candle, because candle's Metal conv2d unfolds its
 //! whole input first (im2col): a 3x3 conv over 256 channels at 576x1024
 //! needs a 5.4 GB buffer and the VAE peaked at 18.5 GB. [`Conv`] runs in
-//! row strips so the unfolded buffer stays near [`STRIP_BYTES`]. The middle
-//! blocks (1/8 size) are candle's.
+//! row strips so the unfolded buffer stays near [`STRIP_BYTES`]. On NVIDIA
+//! cuDNN unfolds nothing, so convs run whole. The middle blocks (1/8 size)
+//! are candle's.
 
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
@@ -53,11 +54,33 @@ impl Conv {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if x.device().is_cuda() {
+            return self.forward_whole(x);
+        }
         let budget = std::env::var("TDASH_STRIP_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map_or(STRIP_BYTES, |mb| mb << 20);
         self.forward_in_strips(x, budget)
+    }
+
+    fn forward_whole(&self, x: &Tensor) -> Result<Tensor> {
+        let [t, b, l, r] = self.pad;
+        let y = if [b, l, r] == [t; 3] {
+            x.conv2d(&self.weight, t, self.stride, 1, 1)?
+        } else {
+            x.pad_with_zeros(2, t, b)?.pad_with_zeros(3, l, r)?.conv2d(
+                &self.weight,
+                0,
+                self.stride,
+                1,
+                1,
+            )?
+        };
+        Ok(match &self.bias {
+            Some(b) => y.broadcast_add(b)?,
+            None => y,
+        })
     }
 
     /// `forward` with strips whose unfolded input stays near `budget`
@@ -113,7 +136,8 @@ impl Conv {
 struct Upsample {
     /// `phases[a][b]` gives output rows of parity `a`, columns of parity `b`.
     phases: [[Conv; 2]; 2],
-    bias: Option<Tensor>,
+    /// The 3x3 conv itself, for NVIDIA.
+    conv: Conv,
 }
 
 impl Upsample {
@@ -145,12 +169,15 @@ impl Upsample {
         };
         Ok(Upsample {
             phases: [[phase(0, 0)?, phase(0, 1)?], [phase(1, 0)?, phase(1, 1)?]],
-            bias: conv.bias,
+            conv,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (n, _, h, w) = x.dims4()?;
+        if x.device().is_cuda() {
+            return self.conv.forward(&x.upsample_nearest2d(2 * h, 2 * w)?);
+        }
         let mut rows = Vec::with_capacity(2);
         for pair in &self.phases {
             let (even, odd) = (pair[0].forward(x)?, pair[1].forward(x)?);
@@ -161,7 +188,7 @@ impl Upsample {
         let c = rows[0].dim(1)?;
         // Rows interleaved: (n, c, h, 2, 2w) read as (n, c, 2h, 2w).
         let y = Tensor::stack(&rows, 3)?.reshape((n, c, 2 * h, 2 * w))?;
-        Ok(match &self.bias {
+        Ok(match &self.conv.bias {
             Some(b) => y.broadcast_add(b)?,
             None => y,
         })

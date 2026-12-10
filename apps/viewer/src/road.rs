@@ -72,7 +72,7 @@ impl Plugin for RoadPlugin {
 }
 
 #[derive(Resource)]
-struct RoadDriveDir(PathBuf);
+pub struct RoadDriveDir(PathBuf);
 
 /// Per-`PathPoint` road geometry in `PathPoint::left` coordinates (positive =
 /// left of ego, negative = right of ego).
@@ -175,10 +175,24 @@ fn setup(
     commands.spawn((Mesh3d(meshes.add(asphalt_mesh)), MeshMaterial3d(asphalt)));
 }
 
+/// The usual colour of the land around the road, by the coarse ground.
+pub fn photo_land(drive_dir: &RoadDriveDir) -> Option<[u8; 3]> {
+    usual(&drive_dir.0.join("stages/ground/wide"), |_| true)
+}
+
 /// The usual colour of the road in the photographic atlas: the middle of
 /// its fully seen, near-grey pixels.
 fn photo_asphalt(drive_dir: &std::path::Path) -> Option<[u8; 3]> {
-    let mut paths: Vec<_> = std::fs::read_dir(drive_dir.join("stages/ground/tiles"))
+    usual(&drive_dir.join("stages/ground/tiles"), |p| {
+        let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+        hi - lo < 14
+    })
+}
+
+/// The middle of the fully seen pixels `counts` picks from a folder of
+/// ground tiles.
+fn usual(tiles: &std::path::Path, counts: impl Fn(&[u8]) -> bool) -> Option<[u8; 3]> {
+    let mut paths: Vec<_> = std::fs::read_dir(tiles)
         .ok()?
         .flatten()
         .map(|f| f.path())
@@ -191,8 +205,7 @@ fn photo_asphalt(drive_dir: &std::path::Path) -> Option<[u8; 3]> {
             continue;
         };
         for p in rgba.chunks_exact(4).step_by(97) {
-            let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
-            if p[3] == 255 && hi - lo < 14 {
+            if p[3] == 255 && counts(p) {
                 for k in 0..3 {
                     seen[k].push(p[k]);
                 }

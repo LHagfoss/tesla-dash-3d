@@ -30,6 +30,12 @@ the older recipe below, and why:
   their stand-ins.
 - 5 frames a second at 960 px, 15 000 steps, 2.5 M splats: 37 min a 30 s
   window at 55 % GPU time; cleaning keeps 24 %.
+- **Hills are taken out** (`docs/decisions/0004`): `splat-clean` lowers every
+  splat by the road's height, and the starting points lie on the real road.
+  Those two windows (180, 210 s) had been cleaned wrongly first, so they
+  were trained again: the fog at 190 s went and trees came back. The raw
+  export is now kept (`raw.ply`); for the other eight that is the first
+  cleaning, hills still in.
 - `splat-clean` keeps the verge (it drops ground only within 9 m of the
   path) and drops sky-coloured fringes.
 
@@ -164,7 +170,14 @@ Tried and dropped:
   Matching means and spreads instead swung from x0.67 to x1.5 frame to
   frame: the overlaps mix grass and road a little out of register.
 
-Limits: a flat road (kerbs, verges and anything standing smear outward);
+Since 2026-12-10 it also follows the road's height (`crates/calib/REPORT.md`).
+The viewer must draw it before the splats (`FIRST` in
+`apps/viewer/src/atlas.rs`): they leave no depth, and for half a day the
+coarse ground painted over every bush. That order comes from Bevy's depth
+bias, which must not reach the drawing (`InOrder`): on an NVIDIA card, unlike
+the Mac, a tile touching the camera sank under the painted road with it.
+
+Limits: beside the road (kerbs, verges and anything standing smear outward);
 the ground beside a car driving alongside us is never seen; poses come from
 speed and heading only on this drive (no GPS).
 

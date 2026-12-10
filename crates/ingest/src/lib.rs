@@ -7,10 +7,11 @@ pub mod scan;
 pub mod sei;
 
 use anyhow::{Context, Result};
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 use tdash_core::{
     Autopilot, Camera, DRIVE_FILE, Drive, Sample, TELEMETRY_FILE, TelemetrySummary, haversine_m,
+    save,
 };
 
 /// Find and group every drive under `folder`. Telemetry is not parsed yet.
@@ -142,13 +143,13 @@ pub fn summarize(samples: &[Sample]) -> TelemetrySummary {
 
 pub fn write_drive(dir: &Path, drive: &Drive, samples: &[Sample]) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::write(dir.join(DRIVE_FILE), serde_json::to_vec_pretty(drive)?)?;
-    let mut w = BufWriter::new(std::fs::File::create(dir.join(TELEMETRY_FILE))?);
+    let mut w = save::Part::new(&dir.join(TELEMETRY_FILE))?;
     for s in samples {
         serde_json::to_writer(&mut w, s)?;
         w.write_all(b"\n")?;
     }
-    w.flush()?;
+    w.keep()?;
+    save::write(&dir.join(DRIVE_FILE), serde_json::to_vec_pretty(drive)?)?;
     Ok(())
 }
 

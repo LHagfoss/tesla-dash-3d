@@ -1,0 +1,18 @@
+#!/bin/bash
+# On the VPS that holds the Colab login: fetch every finished result from
+# the rented GPU as it comes (a session can end without warning), into
+# ~/tdash_colab/out. Looking in every minute also keeps it from idling.
+cd ~/tdash_colab && mkdir -p out
+cat > ls.ipy <<'P'
+import os
+for f in sorted(os.listdir('/content/out')) if os.path.isdir('/content/out') else []:
+    if f.endswith('.tgz') or f.endswith('.mp4'): print('SAVE', os.path.getsize('/content/out/' + f), f)
+P
+while true; do
+	timeout 80 ~/.local/bin/colab exec -s tdash --timeout 60 -f ls.ipy 2>/dev/null | grep '^SAVE' | while read -r _ size f; do
+		[ "$(stat -c %s "out/$f" 2>/dev/null)" = "$size" ] && continue
+		timeout 300 ~/.local/bin/colab download -s tdash "/content/out/$f" "out/$f.part" >/dev/null 2>&1 </dev/null
+		[ "$(stat -c %s "out/$f.part" 2>/dev/null)" = "$size" ] && mv "out/$f.part" "out/$f" && echo "$(date +%T) saved $f $size"
+	done
+	sleep 60
+done

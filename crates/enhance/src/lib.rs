@@ -16,8 +16,13 @@ use candle_core::{DType, Device, Module, Tensor};
 use candle_transformers::models::stable_diffusion as sd;
 use std::path::Path;
 
+pub mod flow;
 pub mod image;
+#[cfg(feature = "cuda")]
+mod onnx;
+pub mod over;
 mod tokenizer;
+mod two_view;
 mod vae;
 
 /// The timestep Difix was trained at.
@@ -28,9 +33,43 @@ const SCALING: f64 = 0.18215;
 pub struct Difix {
     device: Device,
     vae: vae::Vae,
-    unet: sd::unet_2d::UNet2DConditionModel,
+    unet: Unet,
     unet_dtype: DType,
     prompt: Tensor,
+}
+
+/// The model for a frame alone, or for a frame and a photograph.
+enum Unet {
+    One(sd::unet_2d::UNet2DConditionModel),
+    Two(two_view::unet_2d::UNet2DConditionModel),
+}
+
+/// The Stable Diffusion 2.1 UNet.
+fn two_view_config() -> two_view::unet_2d::UNet2DConditionModelConfig {
+    let block = |out_channels, use_cross_attn, attention_head_dim| two_view::unet_2d::BlockConfig {
+        out_channels,
+        use_cross_attn,
+        attention_head_dim,
+    };
+    two_view::unet_2d::UNet2DConditionModelConfig {
+        blocks: vec![
+            block(320, Some(1), 5),
+            block(640, Some(1), 10),
+            block(1280, Some(1), 20),
+            block(1280, None, 20),
+        ],
+        center_input_sample: false,
+        cross_attention_dim: 1024,
+        downsample_padding: 1,
+        flip_sin_to_cos: true,
+        freq_shift: 0.,
+        layers_per_block: 2,
+        mid_block_scale_factor: 1.,
+        norm_eps: 1e-5,
+        norm_num_groups: 32,
+        sliced_attention_size: None,
+        use_linear_projection: true,
+    }
 }
 
 /// Seconds spent in each stage of the last [`Difix::run`].
@@ -45,7 +84,8 @@ impl Difix {
     /// Loads the model from a diffusers folder (`unet/`, `vae/`,
     /// `text_encoder/`, `tokenizer/`) onto the GPU. `half` runs the UNet in
     /// f16 and the VAE too (its config asks for f32: check for banding).
-    pub fn load(dir: &Path, half: bool) -> Result<Difix> {
+    /// `two` is for the model that also takes a photograph.
+    pub fn load(dir: &Path, half: bool, two: bool) -> Result<Difix> {
         let device = if cfg!(feature = "cuda") {
             Device::new_cuda(0)?
         } else {
@@ -73,16 +113,24 @@ impl Difix {
         .context("loading the VAE")?;
         // Only the UNet part of the SD 2.1 config is used; its sizes are
         // filled in per call from the input.
-        let cfg = sd::StableDiffusionConfig::v2_1(None, None, None);
-        let unet = cfg
-            .build_unet(
-                dir.join("unet/diffusion_pytorch_model.safetensors"),
-                &device,
-                4,
-                false,
-                unet_dtype,
-            )
-            .context("loading the UNet")?;
+        let file = dir.join("unet/diffusion_pytorch_model.safetensors");
+        let unet = if two {
+            let vs = unsafe {
+                candle_nn::VarBuilder::from_mmaped_safetensors(&[file], unet_dtype, &device)?
+            };
+            two_view::unet_2d::UNet2DConditionModel::new(vs, 4, 4, false, two_view_config())
+                .map(Unet::Two)
+        } else {
+            sd::StableDiffusionConfig::v2_1(None, None, None)
+                .build_unet(file, &device, 4, false, unet_dtype)
+                .map(Unet::One)
+        }
+        .context("loading the UNet")?;
+        let prompt = if two {
+            Tensor::cat(&[&prompt, &prompt], 0)?
+        } else {
+            prompt
+        };
         Ok(Difix {
             device,
             vae,
@@ -98,7 +146,9 @@ impl Difix {
 
     /// Polishes one image, `[1, 3, h, w]` in -1..1 (h and w multiples of
     /// 64), returning the same shape.
-    pub fn run(&self, image: &Tensor) -> Result<(Tensor, Timing)> {
+    /// With the two-picture model, `photo` is the second one (the image
+    /// itself if there is none).
+    pub fn run(&self, image: &Tensor, photo: Option<&Tensor>) -> Result<(Tensor, Timing)> {
         let (_, c, h, w) = image.dims4()?;
         if c != 3 || h % 64 != 0 || w % 64 != 0 {
             bail!("difix wants [1, 3, h, w] with h and w multiples of 64, got {c}x{h}x{w}");
@@ -107,15 +157,31 @@ impl Difix {
         let t0 = std::time::Instant::now();
         let x = image.to_device(&self.device)?.to_dtype(self.unet_dtype)?;
         let (z, skips) = self.vae.encode(&x)?;
+        let z = match &self.unet {
+            Unet::One(_) => z,
+            Unet::Two(_) => {
+                let y = match photo {
+                    Some(p) => {
+                        let p = p.to_device(&self.device)?.to_dtype(self.unet_dtype)?;
+                        self.vae.encode(&p)?.0
+                    }
+                    None => z.clone(),
+                };
+                Tensor::cat(&[&z, &y], 0)?
+            }
+        };
         let z = (z.to_dtype(DType::F32)? * SCALING)?;
         sync(&self.device)?;
         timing.encode = t0.elapsed().as_secs_f64();
 
         let t1 = std::time::Instant::now();
-        let eps = self
-            .unet
-            .forward(&z.to_dtype(self.unet_dtype)?, TIMESTEP as f64, &self.prompt)?
-            .to_dtype(DType::F32)?;
+        let (zz, t) = (z.to_dtype(self.unet_dtype)?, TIMESTEP as f64);
+        let eps = match &self.unet {
+            Unet::One(u) => u.forward(&zz, t, &self.prompt)?,
+            Unet::Two(u) => u.forward(&zz, t, &self.prompt)?,
+        }
+        .to_dtype(DType::F32)?;
+        let (z, eps) = (z.narrow(0, 0, 1)?, eps.narrow(0, 0, 1)?);
         let a = alpha_bar(TIMESTEP);
         let x0 = ((z - (eps * (1.0 - a).sqrt())?)? / a.sqrt())?;
         sync(&self.device)?;
@@ -130,6 +196,40 @@ impl Difix {
         sync(&self.device)?;
         timing.decode = t2.elapsed().as_secs_f64();
         Ok((out, timing))
+    }
+}
+
+/// What runs the model.
+enum Engine {
+    Candle(Box<Difix>),
+    /// The whole model in one go: its time counts as the UNet's.
+    #[cfg(feature = "cuda")]
+    Onnx(onnx::Onnx),
+}
+
+impl Engine {
+    fn polish(
+        &mut self,
+        img: &image::Rgb,
+        photo: Option<&image::Rgb>,
+    ) -> Result<(image::Rgb, Timing)> {
+        match self {
+            Engine::Candle(d) => {
+                let photo = photo.map(|p| image::to_tensor(p, d.device())).transpose()?;
+                let (out, timing) = d.run(&image::to_tensor(img, d.device())?, photo.as_ref())?;
+                Ok((image::from_tensor(&out)?, timing))
+            }
+            #[cfg(feature = "cuda")]
+            Engine::Onnx(o) => {
+                let t = std::time::Instant::now();
+                let out = o.run(img, photo)?;
+                let timing = Timing {
+                    unet: t.elapsed().as_secs_f64(),
+                    ..Timing::default()
+                };
+                Ok((out, timing))
+            }
+        }
     }
 }
 
@@ -173,111 +273,150 @@ pub struct Options {
     pub width: u32,
     pub height: u32,
     pub half: bool,
-    /// Temporal smoothing strength, 0 (off) to 1; see [`image::smooth`].
-    pub smooth: f32,
-    /// Take the model's outputs from this folder (`<name>-difix.png`, or
-    /// `<name>.png`) instead of running it, to tune smoothing without the
-    /// GPU.
+    /// How much of the last polished frame, moved along with the scene, goes
+    /// into the next: 0 (none) to 1.
+    pub carry: f32,
+    /// Photographs to polish by, named like the frames that bring in a new
+    /// one; they go with the two-picture model.
+    pub refs: Option<std::path::PathBuf>,
+    /// Take the model's outputs (a run with `carry` 0) from this folder
+    /// instead of running it, to tune `carry` without the GPU.
     pub fixed: Option<std::path::PathBuf>,
 }
 
-/// Input change (mean absolute, 0-255) at which smoothing stops.
-const SMOOTH_TAU: f32 = 12.0;
+/// The last frame counts for less the worse it matches, down to nothing
+/// this far off (of 255).
+const CARRY_TAU: f32 = 14.0;
+/// How the picture moved from the frame before to this one.
+struct Moved {
+    flow: Vec<[f32; 2]>,
+    /// How far to trust it at each pixel, by the renders before and now.
+    trust: Vec<f32>,
+    /// What the movement does not explain of the change, 0 to 255.
+    off: f64,
+}
 
-/// Polishes PNG frames (sorted by name) into `opts.out`: `<name>.png` the
-/// result and `<name>-pair.png` input above output. Prints the time per
-/// stage and how much each frame changes from the one before, in and out
-/// (more change out than in is flicker the model added).
+impl Moved {
+    fn of(before: &image::Rgb, now: &image::Rgb) -> Moved {
+        let flow = flow::flow(before, now);
+        let render = flow::carry(before, &flow);
+        let trust = flow::trust(&render, now, CARRY_TAU);
+        let off = image::mean_diff_where(&render, now, &trust);
+        Moved { flow, trust, off }
+    }
+}
+
+/// `f` of every item, all at once.
+fn each<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U> + Sync) -> Result<Vec<U>> {
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = items.iter().map(|i| s.spawn(|| f(i))).collect();
+        jobs.into_iter()
+            .map(|j| j.join().expect("a thread of `each`"))
+            .collect()
+    })
+}
+
+/// Polishes PNG frames (sorted by name) into `opts.out`, under the same
+/// names. Prints the time per stage and how much each frame changes from
+/// the one before, in and out (more change out than in is flicker the
+/// model added).
 pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()> {
     if opts.width % 64 != 0 || opts.height % 64 != 0 {
         bail!("width and height must be multiples of 64");
     }
     std::fs::create_dir_all(&opts.out)?;
-    let difix = match &opts.fixed {
+    let mut difix = match &opts.fixed {
         Some(_) => None,
+        #[cfg(feature = "cuda")]
+        None if opts.model.join(onnx::FILE).is_file() => Some(Engine::Onnx(onnx::Onnx::load(
+            &opts.model.join(onnx::FILE),
+            opts.refs.is_some(),
+        )?)),
         None => {
             let t = std::time::Instant::now();
-            let difix = Difix::load(&opts.model, opts.half)?;
+            let difix = Difix::load(&opts.model, opts.half, opts.refs.is_some())?;
             println!(
                 "enhance: model loaded in {:.1} s on {:?}",
                 t.elapsed().as_secs_f64(),
                 difix.device()
             );
-            Some(difix)
+            Some(Engine::Candle(Box::new(difix)))
         }
     };
     let mut files = inputs.to_vec();
     files.sort();
     let mut prev: Option<(image::Rgb, image::Rgb)> = None;
+    let mut photo: Option<image::Rgb> = None;
     let (mut sum_in, mut sum_out, mut pairs) = (0.0, 0.0, 0);
+    let mut flicker = (0.0, 0.0);
     let mut total = Timing::default();
-    for (i, path) in files.iter().enumerate() {
-        let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-        let (fix, timing) = match (&difix, &opts.fixed) {
-            (Some(difix), _) => {
-                let (out, timing) = difix.run(&image::to_tensor(&src, difix.device())?)?;
-                (image::from_tensor(&out)?, timing)
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut done = 0;
+    for files in files.chunks(cores) {
+        // While the model polishes, the other cores follow the movement.
+        let srcs = each(files, |path| {
+            Ok(image::fit(&image::read_png(path)?, opts.width, opts.height))
+        })?;
+        let befores: Vec<Option<&image::Rgb>> = std::iter::once(prev.as_ref().map(|p| &p.0))
+            .chain(srcs.iter().map(Some))
+            .take(srcs.len())
+            .collect();
+        let pairs_of: Vec<_> = befores.into_iter().zip(&srcs).collect();
+        let (moves, fixes) = std::thread::scope(|s| -> Result<_> {
+            let moves = s.spawn(|| each(&pairs_of, |(a, b)| Ok(a.map(|a| Moved::of(a, b)))));
+            let mut fixes = Vec::with_capacity(files.len());
+            for (path, src) in files.iter().zip(&srcs) {
+                let name = path.file_name().context("a frame's name")?;
+                fixes.push(match (&mut difix, &opts.fixed) {
+                    (Some(difix), _) => {
+                        if let Some(file) = opts.refs.as_ref().map(|d| d.join(name))
+                            && file.is_file()
+                        {
+                            let p = image::read_png(&file)?;
+                            photo = Some(image::fit(&p, opts.width, opts.height));
+                        }
+                        difix.polish(src, photo.as_ref())?
+                    }
+                    (None, Some(dir)) => {
+                        let img = image::read_png(&dir.join(name))?;
+                        (image::fit(&img, opts.width, opts.height), Timing::default())
+                    }
+                    (None, None) => unreachable!("the model is loaded unless --fixed is given"),
+                });
             }
-            (None, Some(dir)) => {
-                let raw = dir.join(format!("{stem}-difix.png"));
-                let file = if raw.is_file() {
-                    raw
-                } else {
-                    dir.join(format!("{stem}.png"))
-                };
-                let img = image::read_png(&file)?;
-                (image::fit(&img, opts.width, opts.height), Timing::default())
+            Ok((moves.join().expect("following the movement")?, fixes))
+        })?;
+        let mut outs = Vec::with_capacity(files.len());
+        for (((path, src), moved), (fix, timing)) in files.iter().zip(srcs).zip(moves).zip(fixes) {
+            // Only what comes out: the model fed its own pictures starts
+            // to invent things (paving, kerbs) and drifts off in colour.
+            let out = match (&prev, &moved) {
+                (Some((_, po)), Some(m)) => {
+                    let was = flow::carry(po, &m.flow);
+                    let out = image::mix(&fix, &was, |i, _| opts.carry * m.trust[i]);
+                    flicker.0 += m.off;
+                    flicker.1 += image::mean_diff_where(&was, &out, &m.trust);
+                    out
+                }
+                _ => fix,
+            };
+            if let Some((ps, po)) = &prev {
+                sum_in += image::mean_abs_diff(ps, &src);
+                sum_out += image::mean_abs_diff(po, &out);
+                pairs += 1;
             }
-            (None, None) => unreachable!("the model is loaded unless --fixed is given"),
-        };
-        let out = match (&prev, opts.smooth > 0.0) {
-            (Some((ps, po)), true) => {
-                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
-                image::smooth(ps, po, &src, &fix, opts.smooth, SMOOTH_TAU)
+            // The first frame pays for shader compilation; leave it out.
+            if done > 0 || inputs.len() == 1 {
+                total.encode += timing.encode;
+                total.unet += timing.unet;
+                total.decode += timing.decode;
             }
-            (None, true) => {
-                image::write_png(&opts.out.join(format!("{stem}-difix.png")), &fix)?;
-                fix
-            }
-            _ => fix,
-        };
-        image::write_png(&opts.out.join(format!("{stem}.png")), &out)?;
-        let mut pair = src.data.clone();
-        pair.extend_from_slice(&out.data);
-        image::write_png(
-            &opts.out.join(format!("{stem}-pair.png")),
-            &image::Rgb {
-                width: src.width,
-                height: src.height * 2,
-                data: pair,
-            },
-        )?;
-        let changed = image::mean_abs_diff(&src, &out);
-        let mut line = format!(
-            "enhance: {stem}: encode {:.0} ms, unet {:.0} ms, decode {:.0} ms, changed {changed:.1}",
-            timing.encode * 1e3,
-            timing.unet * 1e3,
-            timing.decode * 1e3,
-        );
-        if let Some((ps, po)) = &prev {
-            let (di, dout) = (
-                image::mean_abs_diff(ps, &src),
-                image::mean_abs_diff(po, &out),
-            );
-            line += &format!(", step in {di:.1} out {dout:.1}");
-            sum_in += di;
-            sum_out += dout;
-            pairs += 1;
+            done += 1;
+            outs.push((opts.out.join(path.file_name().expect("seen")), out.copy()));
+            prev = Some((src, out));
         }
-        println!("{line}");
-        // The first frame pays for shader compilation; leave it out.
-        if i > 0 || files.len() == 1 {
-            total.encode += timing.encode;
-            total.unet += timing.unet;
-            total.decode += timing.decode;
-        }
-        prev = Some((src, out));
+        each(&outs, |(path, out)| image::write_png(path, out))?;
+        println!("enhance: {done} of {} frames", inputs.len());
     }
     let n = (files.len().max(2) - 1) as f64;
     println!(
@@ -293,6 +432,11 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
             sum_in / pairs as f64,
             sum_out / pairs as f64,
             sum_out / sum_in.max(1e-9)
+        );
+        println!(
+            "enhance: flicker (change besides movement) in {:.2}, out {:.2}",
+            flicker.0 / pairs as f64,
+            flicker.1 / pairs as f64
         );
     }
     Ok(())

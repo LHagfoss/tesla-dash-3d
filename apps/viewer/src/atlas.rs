@@ -1,6 +1,7 @@
 //! The photographic road atlas from all six cameras (`tdash ground`), laid
 //! on the ground as 25.6 m tiles streamed in around the car.
 //!
+//! Under it lies a coarse one that reaches further and has no holes.
 //! Tiles are decoded on a worker thread with their mipmaps (averaged by
 //! alpha, so the edge of what was seen does not darken far away) and drawn
 //! unlit: the photograph already holds the light. `G` cycles the atlas, the
@@ -11,9 +12,16 @@ use crate::scene::world;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{
+    ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
+};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+    TextureDimension, TextureFormat,
+};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -28,8 +36,17 @@ const LOAD_M: f32 = 220.0;
 const DROP_M: f32 = 280.0;
 /// Decodes in flight at once.
 const IN_FLIGHT: usize = 6;
-/// Height above the road surface, metres.
+/// Height above the road surface, metres; the coarse ground under it.
 const LIFT_M: f32 = 0.015;
+const WIDE_LIFT_M: f32 = 0.004;
+/// The ground is drawn before the splats, which leave no depth behind: a
+/// tile drawn after them paints over every bush with ground behind it.
+/// Larger than any distance in the scene. Only for the order ([`InOrder`]).
+const FIRST: f32 = -5000.0;
+const WIDE_FIRST: f32 = -8000.0;
+
+/// A tile: east, north, and whether it is of the coarse ground.
+type Key = (i32, i32, bool);
 
 /// Whether the drive has an atlas and whether it is shown.
 #[derive(Resource)]
@@ -46,7 +63,7 @@ pub struct AtlasPlugin {
 struct Found {
     dir: PathBuf,
     tile_m: f32,
-    tiles: Vec<(i32, i32)>,
+    tiles: Vec<Key>,
 }
 
 impl AtlasPlugin {
@@ -61,34 +78,60 @@ fn find(dir: &Path) -> Option<Found> {
     let bytes = std::fs::read(dir.join(MANIFEST_FILE)).ok()?;
     let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let tile_m = doc["tile_m"].as_f64()? as f32;
-    let tiles = doc["tiles"]
-        .as_array()?
-        .iter()
-        .filter_map(|t| Some((t[0].as_i64()? as i32, t[1].as_i64()? as i32)))
-        .collect();
+    let list = |name: &str, wide: bool| -> Vec<Key> {
+        doc[name]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| Some((t[0].as_i64()? as i32, t[1].as_i64()? as i32, wide)))
+            .collect()
+    };
+    let tiles = [list("tiles", false), list("wide", true)].concat();
     Some(Found {
-        dir: dir.join("tiles"),
+        dir: dir.to_path_buf(),
         tile_m,
         tiles,
     })
 }
 
 /// A decoded tile: its key, size and every mip level, largest first.
-type Decoded = ((i32, i32), u32, Vec<u8>, u32);
+type Decoded = (Key, u32, Vec<u8>, u32);
 
 #[derive(Resource)]
 struct Streamer {
     found: Found,
-    to_worker: Sender<(i32, i32)>,
+    to_worker: Sender<Key>,
     from_worker: Mutex<Receiver<Decoded>>,
-    pending: HashSet<(i32, i32)>,
-    shown: HashMap<(i32, i32), Entity>,
+    pending: HashSet<Key>,
+    shown: HashMap<Key, Entity>,
     mesh: Handle<Mesh>,
     root: Entity,
 }
 
 #[derive(Component)]
 struct AtlasRoot;
+
+/// Takes the depth bias back out of the drawing, leaving only its part in
+/// the order. How much a unit of it is depends on the card: on NVIDIA a
+/// tile reaching the camera sank a metre, under the painted ground.
+#[derive(Asset, AsBindGroup, TypePath, Clone, Default)]
+struct InOrder {}
+
+impl MaterialExtension for InOrder {
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(d) = &mut descriptor.depth_stencil {
+            d.bias = default();
+        }
+        Ok(())
+    }
+}
+
+type Ground = ExtendedMaterial<StandardMaterial, InOrder>;
 
 impl Plugin for AtlasPlugin {
     fn build(&self, app: &mut App) {
@@ -105,7 +148,8 @@ impl Plugin for AtlasPlugin {
             found.tile_m,
             found.dir.display()
         );
-        app.insert_resource(Pending(Some(found)))
+        app.add_plugins(MaterialPlugin::<Ground>::default())
+            .insert_resource(Pending(Some(found)))
             .add_systems(Startup, setup)
             .add_systems(Update, (stream, show).after(crate::advance_clock));
     }
@@ -118,14 +162,16 @@ fn setup(mut commands: Commands, mut pending: ResMut<Pending>, mut meshes: ResMu
     let Some(found) = pending.0.take() else {
         return;
     };
-    let (to_worker, jobs) = channel::<(i32, i32)>();
+    let (to_worker, jobs) = channel::<Key>();
     let (done, from_worker) = channel::<Decoded>();
     let dir = found.dir.clone();
     std::thread::Builder::new()
         .name("road-atlas".into())
         .spawn(move || {
             for key in jobs {
-                let path = dir.join(format!("{}_{}.png", key.0, key.1));
+                let path = dir
+                    .join(if key.2 { "wide" } else { "tiles" })
+                    .join(format!("{}_{}.png", key.0, key.1));
                 match decode(&path) {
                     Ok((size, data, levels)) => {
                         if done.send((key, size, data, levels)).is_err() {
@@ -172,7 +218,7 @@ fn tile_mesh(size: f32) -> Mesh {
     mesh
 }
 
-fn centre(key: (i32, i32), tile_m: f32) -> Vec3 {
+fn centre(key: Key, tile_m: f32) -> Vec3 {
     // World x is east and z is south.
     Vec3::new(
         (key.0 as f32 + 0.5) * tile_m,
@@ -188,7 +234,7 @@ fn stream(
     atlas: Res<RoadAtlas>,
     mut s: ResMut<Streamer>,
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<Ground>>,
 ) {
     if !atlas.on {
         return;
@@ -196,7 +242,7 @@ fn stream(
     let s = &mut *s;
     let car = world(&replay.track.at(replay.t));
     let tile_m = s.found.tile_m;
-    let far: Vec<(i32, i32)> = s
+    let far: Vec<Key> = s
         .shown
         .keys()
         .filter(|&&k| centre(k, tile_m).distance(car) > DROP_M)
@@ -208,7 +254,7 @@ fn stream(
         }
     }
     // Nearest first.
-    let mut want: Vec<(f32, (i32, i32))> = s
+    let mut want: Vec<(f32, Key)> = s
         .found
         .tiles
         .iter()
@@ -234,18 +280,22 @@ fn stream(
             continue;
         }
         let image = images.add(tile_image(size, data, levels));
-        let material = materials.add(StandardMaterial {
-            base_color_texture: Some(image),
-            unlit: true,
-            alpha_mode: AlphaMode::Blend,
-            ..default()
+        let material = materials.add(Ground {
+            base: StandardMaterial {
+                base_color_texture: Some(image),
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                depth_bias: if key.2 { WIDE_FIRST } else { FIRST },
+                ..default()
+            },
+            extension: InOrder {},
         });
         let c = centre(key, tile_m);
         let e = commands
             .spawn((
                 Mesh3d(s.mesh.clone()),
                 MeshMaterial3d(material),
-                Transform::from_xyz(c.x, LIFT_M, c.z),
+                Transform::from_xyz(c.x, if key.2 { WIDE_LIFT_M } else { LIFT_M }, c.z),
                 NotShadowCaster,
                 NotShadowReceiver,
                 ChildOf(s.root),
