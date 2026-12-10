@@ -105,3 +105,13 @@ lights, shadows and path over it: `all + (1 - mask) x (polished - street)`.
 `scripts/polish-clip.sh` does all of it. 10 s of drive at 24 fps on the L4:
 rendering 2.3 min, polishing 2.5 min (6.4 with training beside it), the rest
 0.5 min.
+
+## The whole drive (2026-12-10)
+
+`scripts/polish-drive.sh` on the L4, 5 min at 24 fps in ten pieces of 30 s,
+the next piece rendered while one is polished: about 11 min a piece (0.9 s a
+frame with the render beside it, 0.56 s alone), 5 credits for the drive.
+
+The street is all that is polished, so cars, lights and path can change
+without it: with the frames kept (`KEEP=1`), delete a piece's `all` (and
+`cars`, if shapes moved) and run `polish-clip.sh` again, 2 to 4 min a piece.
