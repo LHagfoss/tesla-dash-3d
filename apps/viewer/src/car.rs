@@ -56,8 +56,8 @@ pub const SALOON: Shape = Shape {
     screens: [(0.27, 0.47), (0.64, 0.86)],
 };
 
-const STATIONS: usize = 64;
-const RING: usize = 56;
+const STATIONS: usize = 120;
+const RING: usize = 96;
 /// Superellipse exponent of the cross-section: higher is boxier.
 const ROUNDNESS: f32 = 5.0;
 /// Glasshouse half-width at the roof, as a share of the body half-width.

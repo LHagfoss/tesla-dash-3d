@@ -128,6 +128,11 @@ fn find(drive_dir: &Path) -> Vec<Window> {
             });
         }
     }
+    // Old-recipe windows are fog next to whole-street ones.
+    let whole = |w: &Window| w.ply.with_file_name(".whole").is_file();
+    if out.iter().any(whole) {
+        out.retain(whole);
+    }
     out.sort_by(|a, b| a.from.total_cmp(&b.from));
     out
 }

@@ -9,7 +9,8 @@
 #   fixed/f-NN.png     polished frames (f-NN-difix.png before smoothing)
 #   render.mp4, polished.mp4, side-by-side.mp4
 # Difix takes about 12-22 s a frame on the M5 Pro and peaks near 17 GB, so
-# run it alone (not next to Brush). Re-running skips the steps whose output
+# run it alone (not next to Brush). QUIET_DUTY (percent, default 65) is the
+# share of the time it works. Re-running skips the steps whose output
 # is there.
 set -eu
 drive=$1
@@ -39,7 +40,7 @@ fi
 
 if [ "$(ls "$clip/fixed" | grep -c -- '-difix.png$')" -lt "$count" ]; then
 	echo "polish-clip: polish $(date +%H:%M)"
-	nice -n 10 "$tdash" enhance "$clip"/raw/f-*.png --out "$clip/fixed" \
+	QUIET_DUTY=${QUIET_DUTY:-65} scripts/quiet.sh "$tdash" enhance "$clip"/raw/f-*.png --out "$clip/fixed" \
 		--smooth "$smooth" >"$clip/enhance.log" 2>&1
 	tail -2 "$clip/enhance.log"
 fi

@@ -188,6 +188,7 @@ fn draw(
     mesh: Option<Single<&Mesh3d, With<LaneMesh>>>,
     lead: Option<Single<(&mut Transform, &mut Visibility), With<LeadCar>>>,
     objects: Res<crate::objects::Objects>,
+    real: Res<crate::real::Real>,
 ) {
     let (Some(mesh), Some(lead)) = (mesh, lead) else {
         return;
@@ -209,7 +210,8 @@ fn draw(
     let at = |x: f32, y: f32| cam + fwd * x + right * y;
 
     let mut strips = Strips::default();
-    if !win.is_empty() {
+    // The photographed road has its own lines.
+    if !win.is_empty() && !real.covers(pose.east, pose.north) {
         let mut line = |ys: &[f32; POINTS], width: f32, rgb: [f32; 3], alpha: f32| {
             if alpha < 0.02 {
                 return;

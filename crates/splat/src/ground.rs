@@ -99,6 +99,8 @@ const GAIN_RATE: f32 = 0.3;
 const GAIN_MAX: f32 = 1.5;
 /// Alpha reaches 1 at this total weight.
 const FULL_WEIGHT: f32 = 0.03;
+/// Colour weaker than this (strongest less weakest channel) is tint.
+const TINT_MAX: f32 = 18.0;
 /// Tiles this far from the car, and not touched for a while, are written.
 const FLUSH_M: f64 = 90.0;
 
@@ -812,6 +814,16 @@ fn flush(
 
 /// Colour and coverage per cell; empty cells take a neighbour's colour (at
 /// zero alpha) so filtering does not pull dark fringes in.
+/// Faint colour is the lenses' tint, which changes across the picture, on a
+/// grey road: it goes. Grass, kerb stones and yellow paint keep theirs.
+fn asphalt(c: [f32; 3]) -> [f32; 3] {
+    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
+    let chroma = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+    let u = ((chroma - TINT_MAX) / TINT_MAX).clamp(0.0, 1.0);
+    let keep = 0.2 + 0.8 * u * u * (3.0 - 2.0 * u);
+    c.map(|v| luma + (v - luma) * keep)
+}
+
 fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
     let n = TILE_PX;
     let mut out = vec![0u8; n * n * 4];
@@ -820,8 +832,9 @@ fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
         if a[3] <= 0.0 {
             continue;
         }
+        let c = asphalt([0, 1, 2].map(|k| a[k] / a[3]));
         for k in 0..3 {
-            out[i * 4 + k] = (a[k] / a[3]).round().clamp(0.0, 255.0) as u8;
+            out[i * 4 + k] = c[k].round().clamp(0.0, 255.0) as u8;
         }
         out[i * 4 + 3] = ((a[3] / FULL_WEIGHT).min(1.0) * 255.0).round() as u8;
         have[i] = true;
