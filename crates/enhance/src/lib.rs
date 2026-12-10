@@ -18,6 +18,8 @@ use std::path::Path;
 
 pub mod flow;
 pub mod image;
+#[cfg(feature = "cuda")]
+mod onnx;
 pub mod over;
 mod tokenizer;
 mod two_view;
@@ -197,6 +199,40 @@ impl Difix {
     }
 }
 
+/// What runs the model.
+enum Engine {
+    Candle(Box<Difix>),
+    /// The whole model in one go: its time counts as the UNet's.
+    #[cfg(feature = "cuda")]
+    Onnx(onnx::Onnx),
+}
+
+impl Engine {
+    fn polish(
+        &mut self,
+        img: &image::Rgb,
+        photo: Option<&image::Rgb>,
+    ) -> Result<(image::Rgb, Timing)> {
+        match self {
+            Engine::Candle(d) => {
+                let photo = photo.map(|p| image::to_tensor(p, d.device())).transpose()?;
+                let (out, timing) = d.run(&image::to_tensor(img, d.device())?, photo.as_ref())?;
+                Ok((image::from_tensor(&out)?, timing))
+            }
+            #[cfg(feature = "cuda")]
+            Engine::Onnx(o) => {
+                let t = std::time::Instant::now();
+                let out = o.run(img, photo)?;
+                let timing = Timing {
+                    unet: t.elapsed().as_secs_f64(),
+                    ..Timing::default()
+                };
+                Ok((out, timing))
+            }
+        }
+    }
+}
+
 fn sync(device: &Device) -> Result<()> {
     device.synchronize()?;
     Ok(())
@@ -265,6 +301,18 @@ fn like_sky(p: &[u8]) -> bool {
         .all(|(a, b)| a.abs_diff(*b) < 14)
 }
 
+/// A polished frame moved to where the scene is in the next one, and how
+/// far to trust it at each pixel, by the renders before and now.
+fn followed(
+    before: &image::Rgb,
+    polished: &image::Rgb,
+    now: &image::Rgb,
+) -> (image::Rgb, Vec<f32>) {
+    let f = flow::flow(before, now);
+    let t = flow::trust(&flow::carry(before, &f), now, CARRY_TAU);
+    (flow::carry(polished, &f), t)
+}
+
 /// Input change (mean absolute, 0-255) at which smoothing stops.
 const SMOOTH_TAU: f32 = 12.0;
 
@@ -277,8 +325,13 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
         bail!("width and height must be multiples of 64");
     }
     std::fs::create_dir_all(&opts.out)?;
-    let difix = match &opts.fixed {
+    let mut difix = match &opts.fixed {
         Some(_) => None,
+        #[cfg(feature = "cuda")]
+        None if opts.model.join(onnx::FILE).is_file() => Some(Engine::Onnx(onnx::Onnx::load(
+            &opts.model.join(onnx::FILE),
+            opts.refs.is_some(),
+        )?)),
         None => {
             let t = std::time::Instant::now();
             let difix = Difix::load(&opts.model, opts.half, opts.refs.is_some())?;
@@ -287,28 +340,25 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
                 t.elapsed().as_secs_f64(),
                 difix.device()
             );
-            Some(difix)
+            Some(Engine::Candle(Box::new(difix)))
         }
     };
     let mut files = inputs.to_vec();
     files.sort();
     let mut prev: Option<(image::Rgb, image::Rgb)> = None;
-    let mut photo: Option<Tensor> = None;
+    let mut photo: Option<image::Rgb> = None;
     let (mut sum_in, mut sum_out, mut pairs) = (0.0, 0.0, 0);
+    let mut flicker = (0.0, 0.0);
     let mut total = Timing::default();
     for (i, path) in files.iter().enumerate() {
         let src = image::fit(&image::read_png(path)?, opts.width, opts.height);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
         let (fix, timing) =
-            match (&difix, &opts.fixed) {
+            match (&mut difix, &opts.fixed) {
                 (Some(difix), _) => {
                     // The last frame where this one can be matched to it.
                     let last = match &prev {
-                        Some((ps, po)) if opts.carry > 0.0 => {
-                            let f = flow::flow(ps, &src);
-                            let t = flow::trust(&flow::carry(ps, &f), &src, CARRY_TAU);
-                            Some((flow::carry(po, &f), t))
-                        }
+                        Some((ps, po)) if opts.carry > 0.0 => Some(followed(ps, po, &src)),
                         _ => None,
                     };
                     let start =
@@ -322,12 +372,13 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
                     if let Some(file) = opts.refs.as_ref().map(|d| d.join(format!("{stem}.png")))
                         && file.is_file()
                     {
-                        let p = image::fit(&image::read_png(&file)?, opts.width, opts.height);
-                        photo = Some(image::to_tensor(&p, difix.device())?);
+                        photo = Some(image::fit(
+                            &image::read_png(&file)?,
+                            opts.width,
+                            opts.height,
+                        ));
                     }
-                    let (out, timing) =
-                        difix.run(&image::to_tensor(&start, difix.device())?, photo.as_ref())?;
-                    let out = image::from_tensor(&out)?;
+                    let (out, timing) = difix.polish(&start, photo.as_ref())?;
                     let out = match &last {
                         Some((po, t)) => {
                             let share: Vec<f32> = src
@@ -382,6 +433,10 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
             sum_in += di;
             sum_out += dout;
             pairs += 1;
+            let (moved, t) = followed(ps, po, &src);
+            let (was, _) = followed(ps, ps, &src);
+            flicker.0 += image::mean_diff_where(&was, &src, &t);
+            flicker.1 += image::mean_diff_where(&moved, &out, &t);
         }
         println!("{line}");
         // The first frame pays for shader compilation; leave it out.
@@ -406,6 +461,11 @@ pub fn polish_files(inputs: &[std::path::PathBuf], opts: &Options) -> Result<()>
             sum_in / pairs as f64,
             sum_out / pairs as f64,
             sum_out / sum_in.max(1e-9)
+        );
+        println!(
+            "enhance: flicker (change besides movement) in {:.2}, out {:.2}",
+            flicker.0 / pairs as f64,
+            flicker.1 / pairs as f64
         );
     }
     Ok(())

@@ -161,6 +161,22 @@ pub fn from_tensor(t: &Tensor) -> Result<Rgb> {
     })
 }
 
+/// Mean absolute difference (0 to 255) over the pixels with a weight.
+pub fn mean_diff_where(a: &Rgb, b: &Rgb, weight: &[f32]) -> f64 {
+    let (mut sum, mut n) = (0.0, 1e-9);
+    for ((a, b), w) in a
+        .data
+        .chunks_exact(3)
+        .zip(b.data.chunks_exact(3))
+        .zip(weight)
+    {
+        let d: f64 = (0..3).map(|k| f64::from(a[k].abs_diff(b[k]))).sum();
+        sum += d / 3.0 * f64::from(*w);
+        n += f64::from(*w);
+    }
+    sum / n
+}
+
 /// Mean absolute difference per channel value, 0-255.
 pub fn mean_abs_diff(a: &Rgb, b: &Rgb) -> f64 {
     let n = a.data.len().min(b.data.len()).max(1);
