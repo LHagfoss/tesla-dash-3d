@@ -5,8 +5,9 @@
 #   scripts/polish-clip.sh data/drives/<id> <start s> [secs=10] [fps=24] [carry=0.7]
 #
 # Out: <drive>/clips/<start>-<secs>.mp4 (frames in the folder of that name).
-# VIEWER and TDASH: the programs, if not the ones in target/. KEEP=1 keeps
-# the frames. Re-running skips the steps whose output is there. On the
+# VIEWER and TDASH: the programs, if not the ones in target/. GAP: seconds
+# the viewer gets per frame (0.1 is enough on an L4). KEEP=1 keeps the
+# frames. Re-running skips the steps whose output is there. On the
 # M5 Pro polishing takes 12-22 s a frame and peaks near 17 GB: run it alone
 # (QUIET_DUTY, percent, is the share of the time it works); on a rented L4
 # 0.6 s.
@@ -35,7 +36,7 @@ for layer in street cars all; do
 	has $layer && continue
 	mkdir -p "$clip/$layer"
 	"$viewer" "$drive" --start "$from" --shot "$clip/$layer/f.png" --shot-clean --offscreen \
-		--shots "$count" --shot-step "$step" --shot-gap 0.3 --layer $layer \
+		--shots "$count" --shot-step "$step" --shot-gap "${GAP:-0.3}" --layer $layer \
 		>"$clip/$layer.log" 2>&1 || true
 	has $layer || { echo "polish-clip: rendering $layer failed"; exit 1; }
 done
