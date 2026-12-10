@@ -42,24 +42,29 @@ GPU jobs), one at a time: the user's fans must stay quiet at night.
   back in makes it invent things. `crates/enhance/REPORT.md`.
 - Cars half out of a camera's picture were placed up to 10 m off and between
   lanes; now in the next lane by the end that shows (0810941).
+- The scene is flat and hills are taken out (`docs/decisions/0004`): road
+  points within 15 cm of the drawn road went from 6 % to about 95 % on the
+  hill. `tdash road <drive>` measures it; `scripts/test-shots.sh <drive> <out>
+  [before]` takes the same 20 stills every time. Judge every change by them.
 
 ## Running / next step
 
-A Colab GPU (L4, session `tdash`, 2.73 credits an hour; the user allows 40
-in all, from 189, so stop at 149) trains the ten 30 s windows in the order
-60 90 120 150 30 0 180 210 240 270, then rebuilds the road. How:
-`scripts/colab/README.md`. `saver` on the VPS fetches what is finished.
+Nothing runs. The Colab session is stopped (the user allows 40 credits in
+all, from 189, so stop at 149). The ten trained windows are in
+`data/drives/.before` as they came, and in `.after` with hills taken out and
+the road rebuilt: `.after` is the one to look at.
 
-1. When all are trained: render the whole drive with `polish-clip.sh` in
-   30 s pieces (`GAP=0.1`, about 2.5 h), join, show the user.
-2. Copy splats, ground, `calib/poses.json` and objects to the drive here.
-3. **Stop the session** (`colab stop -s tdash`) and the saver.
-4. Merge the stack to `main` when the user agrees.
+1. Train 180 and 210 s again (`scripts/colab/README.md`, about an hour, 3
+   credits): their first cleaning threw away the wrong splats. Stop the
+   session after.
+2. Result checks and safe writes, then merge the stack to `main` when the
+   user agrees.
+3. The whole drive with `polish-clip.sh` in 30 s pieces (`GAP=0.1`, 2.5 h).
 
 ## Known issues
 
 - The far carriageway (over 14 m from our path) is noisy splats on grey.
-- Flat grey-green patches left of the road, where no camera looked.
+- Concrete barriers lie flat on the ground at 190 and 235 s.
 - Tall trees smear from above, where no camera looked from.
 - The overcast sky is assumed wherever there are whole-street splats.
 - The night drive (`2025-12-21_20-59-54`, HW3, four cameras) has no rig yet.
