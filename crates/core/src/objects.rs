@@ -89,6 +89,10 @@ pub struct Placed {
     pub north: f64,
     /// Distance from the ego car's centre, metres.
     pub range: f32,
+    /// Seen, but not where it stands (its wheels are out of the picture, or
+    /// it is too far off): a box to mask out, at no position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unplaced: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

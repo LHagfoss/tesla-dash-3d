@@ -285,6 +285,9 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
             if cut > a + 1.0 && cut < from + secs {
                 windows.push((a, cut - a));
                 a = set.offset_s + 0.1;
+            } else if cut <= a + 1.0 && set.offset_s + 0.1 > a {
+                // Only a moment before the clip: start with it.
+                a = set.offset_s + 0.1;
             }
         }
         if from + secs - a > 1.0 {

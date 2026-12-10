@@ -11,6 +11,9 @@ fn main() -> anyhow::Result<()> {
     println!("t,camera,class,score,x0,y0,x1,y1,fwd,left,speed");
     for l in text.lines() {
         let p: Placed = serde_json::from_str(l)?;
+        if p.unplaced {
+            continue;
+        }
         let pose = track.at(p.t_s);
         let (de, dn) = (p.east - pose.east, p.north - pose.north);
         let (sh, ch) = pose.heading.sin_cos();

@@ -84,6 +84,11 @@ const SEED_STEP: u32 = 24;
 const SEED_GROUND_M: f32 = 40.0;
 const SEED_FAR_M: f32 = 15.0;
 
+/// Frames closer together than this along our path are left out, metres,
+/// but one is kept at least this often, seconds.
+const STEP_M: f64 = 0.3;
+const WAIT_S: f64 = 3.0;
+
 /// The window's folder name.
 pub fn window_name(from: f64, secs: f64) -> String {
     format!("w{from:.0}-{secs:.0}")
@@ -111,6 +116,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let all = dets.len();
         dets.retain(|d| {
             !(paint::vehicle(d.class)
+                && !d.unplaced
                 && (opts.from - 1.0..opts.from + opts.secs + 1.0).contains(&d.t_s)
                 && paint::owner(&tracks, d).is_some_and(|id| parked.contains(&id)))
         });
@@ -187,6 +193,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
         let mut names = Vec::new();
         let mut white: Option<[f32; 3]> = None;
         let mut n = 0usize;
+        let mut last: Option<(f64, f64, f64)> = None;
         // A window can span clips: read each clip's part in turn.
         for seg in &segs {
             let mut child = Command::new("ffmpeg")
@@ -213,6 +220,15 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
             while pipe.read_exact(&mut rgb).is_ok() {
                 let t = seg.t0 + k as f64 / opts.rate;
                 k += 1;
+                // Waiting at a light shows the same street again and again,
+                // and the cars waiting with us.
+                let here = track.at(t);
+                if last.is_some_and(|(e, n, s)| {
+                    (here.east - e).hypot(here.north - n) < STEP_M && t - s < WAIT_S
+                }) {
+                    continue;
+                }
+                last = Some((here.east, here.north, t));
                 n += 1;
                 let name = format!("{}_{n:04}", cam_name(cam.camera));
                 if opts.whole {
@@ -859,7 +875,8 @@ impl Default for CleanOptions {
             min_opacity: 0.08,
             max_scale: 3.0,
             corridor: 6.0,
-            corridor_top: 0.4,
+            // No gap above `min_height`: what is left there hovers as specks.
+            corridor_top: 0.3,
             hang: 4.2,
             max_dist: 120.0,
             min_height: 0.3,

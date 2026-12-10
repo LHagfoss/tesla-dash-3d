@@ -2,7 +2,7 @@
 //! road through the rig, merged across cameras, tracked in world space and
 //! smoothed (the replay is offline, so smoothing looks both ways).
 
-use crate::detect::Detector;
+use crate::detect::{Det, Detector};
 use crate::kalman::{Cue, Meas, Tracker};
 use crate::rig::glam_lite::Vec3;
 use crate::rig::{self, Mount};
@@ -143,6 +143,9 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                 images += 1;
                 let pose = track.at(t);
                 for d in &dets[0] {
+                    if driver(d, &dets[0]) {
+                        continue;
+                    }
                     let mut p = Placed {
                         t_s: t,
                         camera: cam.camera,
@@ -152,16 +155,21 @@ pub fn run(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> Re
                         east: 0.0,
                         north: 0.0,
                         range: 0.0,
+                        unplaced: false,
                     };
                     // First placement, before the tilt fit, for checking.
-                    let Some(m) = measure(cam, feed.cam, &p, &pose) else {
-                        continue;
-                    };
-                    (p.east, p.north) = (m.east, m.north);
-                    p.range = (m.east - pose.east).hypot(m.north - pose.north) as f32;
+                    let m = measure(cam, feed.cam, &p, &pose);
+                    if let Some(m) = m {
+                        (p.east, p.north) = (m.east, m.north);
+                        p.range = (m.east - pose.east).hypot(m.north - pose.north) as f32;
+                    } else {
+                        p.unplaced = true;
+                    }
                     serde_json::to_writer(&mut raw, &p)?;
                     raw.write_all(b"\n")?;
-                    step.push(p);
+                    if !p.unplaced {
+                        step.push(p);
+                    }
                 }
             }
             if alive == 0 {
@@ -666,6 +674,131 @@ fn tilt_spread(cam: &Cam, boxes: &[&Placed]) -> f32 {
     hi
 }
 
+/// Someone seen inside a vehicle, not out on the street: most of the box
+/// lies in the vehicle's, well above its wheels.
+fn driver(d: &Det, all: &[Det]) -> bool {
+    d.class == Class::Person
+        && all.iter().any(|v| {
+            let (w, h) = (d.x1 - d.x0, d.y1 - d.y0);
+            let x = d.x1.min(v.x1) - d.x0.max(v.x0);
+            let y = d.y1.min(v.y1) - d.y0.max(v.y0);
+            matches!(v.class, Class::Car | Class::Truck | Class::Bus)
+                && x > 0.0
+                && y > 0.0
+                && x * y > 0.8 * w * h
+                && d.y1 < v.y1 - 0.2 * (v.y1 - v.y0)
+        })
+}
+
+/// Sideways from our middle to the middle of a car in the next lane, and
+/// to its near side, metres.
+const BESIDE_M: f32 = 3.6;
+const BESIDE_NEAR_M: f32 = 2.65;
+/// How far off that may be, metres.
+const BESIDE_SD_M: f32 = 0.7;
+/// A box at least this share of the image wide is right beside us.
+const BESIDE_WIDE: f32 = 0.15;
+
+/// A vehicle so close beside us that its wheels are below the picture: it
+/// is in the next lane, and the box's left and right ends say how far
+/// along. One end is out of the picture as often as not; the car's length
+/// then gives the other.
+fn beside(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
+    let side = match cam.camera {
+        Camera::LeftPillar | Camera::LeftRepeater => 1.0f32,
+        Camera::RightPillar | Camera::RightRepeater => -1.0,
+        _ => return None,
+    };
+    let [x0, y0, x1, y1] = p.bbox;
+    if !matches!(p.class, Class::Car | Class::Truck | Class::Bus)
+        || x1 - x0 < BESIDE_WIDE * cam.width
+    {
+        return None;
+    }
+    let m = &cam.mount;
+    // How far ahead the ray through a column meets the car's near side.
+    let reach = |u: f32| {
+        let r = m.ray(u, (y0 + y1) / 2.0, cam.width, cam.height, cam.focal);
+        let t = (side * BESIDE_NEAR_M - m.pos.y) / r.y;
+        (r.y * side > 0.15 && t > 0.0).then_some(m.pos.x + t * r.x)
+    };
+    let len = p.class.size().0;
+    // The end towards the front is the one further ahead.
+    let cut = |u: f32| u < 3.0 || u > cam.width - 3.0;
+    let ends = [x0, x1].map(|u| reach(u).filter(|_| !cut(u)));
+    let (x, sd) = match ends {
+        [Some(a), Some(b)] => ((a + b) / 2.0, 0.8),
+        [Some(a), None] | [None, Some(a)] => {
+            // Which way the box runs on from the end in view.
+            let into = m.ray(
+                (x0 + x1) / 2.0,
+                (y0 + y1) / 2.0,
+                cam.width,
+                cam.height,
+                cam.focal,
+            );
+            let end = m.ray(
+                if ends[0].is_some() { x0 } else { x1 },
+                (y0 + y1) / 2.0,
+                cam.width,
+                cam.height,
+                cam.focal,
+            );
+            let on = into.x.atan2(into.y.abs()) > end.x.atan2(end.y.abs());
+            (a + if on { len / 2.0 } else { -len / 2.0 }, 1.2)
+        }
+        [None, None] => {
+            let mid = m.ray(
+                (x0 + x1) / 2.0,
+                (y0 + y1) / 2.0,
+                cam.width,
+                cam.height,
+                cam.focal,
+            );
+            let t = (side * BESIDE_M - m.pos.y) / mid.y;
+            if mid.y * side < 0.15 || t <= 0.0 {
+                return None;
+            }
+            (m.pos.x + t * mid.x, 2.0)
+        }
+    };
+    if x.abs() > 15.0 {
+        return None;
+    }
+    let y = side * BESIDE_M;
+    let (sh, ch) = pose.heading.sin_cos();
+    let (fx, fy) = (f64::from(x), f64::from(y));
+    let (along, across) = (f64::from(sd * sd), f64::from(BESIDE_SD_M * BESIDE_SD_M));
+    let (cx, cy) = (f64::from(m.pos.x), f64::from(m.pos.y));
+    Some(Meas {
+        from: [
+            pose.east + cx * sh - cy * ch,
+            pose.north + cx * ch + cy * sh,
+        ],
+        trusted: cam.trust >= 1.0,
+        height: None,
+        elev: None,
+        cue: None,
+        t: p.t_s,
+        cam: ci,
+        class: p.class,
+        score: p.score,
+        east: pose.east + fx * sh - fy * ch,
+        north: pose.north + fx * ch + fy * sh,
+        // Forward is (sin h, cos h) in (east, north), left (-cos h, sin h).
+        cov: [
+            [
+                along * sh * sh + across * ch * ch,
+                (along - across) * sh * ch,
+            ],
+            [
+                (along - across) * sh * ch,
+                along * ch * ch + across * sh * sh,
+            ],
+        ],
+    })
+}
+
 /// Puts a box on the road. Range blends two cues by their uncertainty:
 /// where the box's bottom meets the flat road (sharp close by, poor far
 /// away, where a small tilt error moves it a lot) and the object's typical
@@ -676,7 +809,7 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
     let b = p.bbox;
     // Boxes cut off by the image bottom have no ground contact or height.
     if b[3] > cam.height * 0.985 {
-        return None;
+        return beside(cam, ci, p, pose);
     }
     let q = cues(cam, b, p.class)?;
     let m = &cam.mount;
@@ -929,6 +1062,7 @@ mod tests {
                     east: 0.0,
                     north: 0.0,
                     range: 0.0,
+                    unplaced: false,
                 };
                 measure(&cam, 0, &p, &pose).unwrap()
             })

@@ -32,7 +32,7 @@ pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
         &fs::read(dir.join(RIG_FILE)).context("run `tdash objects` first")?,
     )?;
     let mut dets: Vec<Placed> = crate::read_detections(&dir.join(DETECTIONS_FILE))?;
-    dets.retain(|d| vehicle(d.class));
+    dets.retain(|d| vehicle(d.class) && !d.unplaced);
     dets.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
 
     let mut seen: HashMap<u32, Vec<([f32; 3], f32)>> = HashMap::new();

@@ -4,7 +4,10 @@
 # core choice, so pausing them is what keeps the fans down).
 #
 #   [QUIET_DUTY=50] scripts/quiet.sh <command> [args...]
+#
+# QUIET=0 runs it plainly, at full speed.
 set -eu
+[ "${QUIET:-1}" = 0 ] && exec "$@"
 taskpolicy -b nice -n 10 "$@" &
 pid=$!
 trap 'pkill -CONT -P $pid 2>/dev/null; kill -CONT $pid 2>/dev/null; pkill -P $pid 2>/dev/null; kill $pid 2>/dev/null; exit 130' INT TERM
