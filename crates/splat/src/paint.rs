@@ -20,6 +20,10 @@ const MIN_BOX_PX: f32 = 28.0;
 const NEAR_M: f64 = 3.0;
 /// A detection belongs to a frame this close in time, seconds.
 const SAME_S: f64 = 0.06;
+/// How near the picture's edge a box counts as cut off, pixels, and what it
+/// is worth next to a whole one.
+const EDGE_PX: f32 = 4.0;
+const CUT_WORTH: f32 = 0.02;
 /// Vehicles seen in fewer boxes than this keep the plain colour.
 const MIN_BOXES: usize = 3;
 
@@ -58,9 +62,16 @@ pub fn run(drive_dir: &Path, drive: &Drive) -> Result<usize> {
                         continue;
                     };
                     if let Some(c) = body(&rgb, (cam.w, cam.h), b) {
+                        // A car cut off by the picture's edge shows mostly
+                        // wheels and door sills.
+                        let cut = b[0] < EDGE_PX
+                            || b[1] < EDGE_PX
+                            || b[2] > cam.w as f32 - EDGE_PX
+                            || b[3] > cam.h as f32 - EDGE_PX;
+                        let worth = if cut { CUT_WORTH } else { 1.0 };
                         seen.entry(id)
                             .or_default()
-                            .push((c, (b[3] - b[1]).min(200.0)));
+                            .push((c, (b[3] - b[1]).min(200.0) * worth));
                     }
                 }
             }
@@ -139,7 +150,7 @@ fn vivid(c: [u8; 3]) -> [u8; 3] {
     let keep = if violet {
         0.0
     } else {
-        ((tint - 14.0) / 20.0).clamp(0.0, 1.0)
+        ((tint - 9.0) / 15.0).clamp(0.0, 1.0)
     };
     c.map(|v| ((v - luma) * 1.6 * keep + to).clamp(0.0, 255.0) as u8)
 }
