@@ -344,12 +344,14 @@ pub fn setup(
                 Exposure::OVERCAST,
                 Tonemapping::None,
                 EnvironmentMapLight {
-                    intensity: 4500.0,
+                    intensity: 5200.0,
                     ..EnvironmentMapLight::hemispherical_gradient(
                         &mut images,
-                        Color::srgb(0.80, 0.82, 0.84),
-                        Color::srgb(0.62, 0.64, 0.65),
-                        Color::srgb(0.25, 0.26, 0.26),
+                        Color::srgb(0.85, 0.87, 0.89),
+                        // Cars are seen from behind and the side: a dimmer
+                        // horizon makes white ones grey.
+                        Color::srgb(0.80, 0.81, 0.82),
+                        Color::srgb(0.42, 0.43, 0.43),
                     )
                 },
                 DistanceFog {
