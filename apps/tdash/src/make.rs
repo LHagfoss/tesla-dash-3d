@@ -252,6 +252,15 @@ pub fn run(dir: &Path, opts: &Options) -> Result<usize> {
             println!("WAITS {}: no {}", step.name, missing.join(", no "));
             continue;
         }
+        // One it is made from was left out of date above: making this one
+        // now would only make the old thing again.
+        let first = step.from.iter().map(From::name).find(|f| anew.contains(f));
+        if let (Some(f), false) = (first, opts.dry) {
+            left += 1;
+            anew.push(step.makes.clone());
+            println!("WAITS {}: {f} first", step.name);
+            continue;
+        }
         if opts.dry || step.by_hand.is_some() || (step.long && !opts.long) {
             left += 1;
             anew.push(step.makes.clone());
