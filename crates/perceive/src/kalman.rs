@@ -39,6 +39,21 @@ pub struct Meas {
     pub cue: Option<Cue>,
 }
 
+/// Height of a car nothing more is known about and its spread (a share),
+/// and the two ways of telling it: from road contact, and from its shape.
+const CAR_HEIGHT_M: (f32, f32) = (1.58, 0.15);
+const RANGED_SD: f32 = 0.05;
+const SHAPE_SD: f32 = 0.08;
+/// Boxes either takes.
+const HEIGHT_BOXES: usize = 8;
+/// A road contact counts when the range it gives is this sure, a share.
+const SURE_RANGE: f32 = 0.12;
+/// Seen from behind or ahead: the sine of how far it is turned.
+const FROM_BEHIND_SIN: f64 = 0.17;
+/// A car's outline, mirrors and all, metres.
+const CAR_LENGTH_M: f64 = 4.7;
+const CAR_WIDTH_M: f64 = 1.95;
+
 /// The range cues of one box standing on the road.
 #[derive(Debug, Clone, Copy)]
 pub struct Cue {
@@ -48,6 +63,8 @@ pub struct Cue {
     /// Metres the box spans top to bottom per metre away, if its top is in
     /// view.
     pub span: Option<f32>,
+    /// Angle the box spans side to side, radians, if both sides are in view.
+    pub wide: Option<f32>,
     /// Half the object's depth along the line of sight, added to the
     /// range to reach its middle, metres.
     pub push: f32,
@@ -128,6 +145,10 @@ const OURS: (f64, f64) = (3.8, 1.6);
 const MOVING_MPS: f64 = 3.0;
 /// A "truck" lower than this is drawn as a car (pickups, vans).
 const PICKUP_MAX_M: f32 = 2.3;
+
+/// A truck is at least this tall by its road contacts, and at most that.
+const LORRY_MIN_M: f32 = 2.6;
+const LORRY_MAX_M: f32 = 3.6;
 /// Headings within this of the road's direction (either way) follow it.
 const ROAD_SNAP: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Fastest a heading may turn, radians per second.
@@ -548,15 +569,22 @@ impl Tracker {
                 .map_or(Class::Car, |v| v.0);
             let h_med = median(&o.heights);
             // Pickups and vans come out as trucks; their height tells.
-            if class == Class::Truck && h_med.is_some_and(|h| h < PICKUP_MAX_M) {
+            let lorry = (class == Class::Truck)
+                .then(|| lorry_height(&o.steps))
+                .flatten();
+            if class == Class::Truck && lorry.is_none() && h_med.is_some_and(|h| h < PICKUP_MAX_M) {
                 class = Class::Car;
             }
+            let mut points = resample(&o.steps, &smooth, ego);
             let size = if class.is_prop() {
                 None
             } else {
-                h_med.map(|h| size_from_height(class, h))
+                let seen = (class == Class::Car).then(|| car_height(&o.steps, &points));
+                seen.flatten()
+                    .or(lorry)
+                    .or(h_med)
+                    .map(|h| size_from_height(class, h))
             };
-            let mut points = resample(&o.steps, &smooth, ego);
             if class.family() == Class::Car.family() {
                 if sweeps(&points, &frame) {
                     continue;
@@ -576,6 +604,84 @@ impl Tracker {
         let out = dedupe(out);
         (out, res)
     }
+}
+
+/// How tall a car is, from the boxes that tell it without assuming it:
+/// those whose road contact gives the range well, and those that show it
+/// from behind or ahead, whose shape gives the height whatever the range
+/// (an SUV is nearly as tall as wide, a saloon a quarter less). None when
+/// there are too few of either.
+fn car_height(steps: &[Step], points: &[TrackPoint]) -> Option<f32> {
+    let (mut ground, mut shape) = (Vec::new(), Vec::new());
+    for s in steps {
+        let Some((cue, span)) = s.m.cue.and_then(|c| Some((c, c.span?))) else {
+            continue;
+        };
+        if let Some((g, sd)) = cue.ground
+            && sd < SURE_RANGE * g
+        {
+            ground.push(span * g);
+        }
+        let k = points.partition_point(|p| p.t_s < s.t);
+        let Some((wide, p)) = cue.wide.zip(points.get(k.min(points.len() - 1))) else {
+            continue;
+        };
+        let (de, dn) = (p.east - s.m.from[0], p.north - s.m.from[1]);
+        let turned = p.heading - de.atan2(dn);
+        if turned.sin().abs() < FROM_BEHIND_SIN
+            && let Some((angle, near)) = outline(de.hypot(dn), turned)
+        {
+            shape.push(span / wide * angle * near);
+        }
+    }
+    let (usual, spread) = CAR_HEIGHT_M;
+    let (mut w, mut sum) = (1.0 / (spread * spread), usual.ln() / (spread * spread));
+    let mut known = false;
+    for (heights, sd) in [(ground, RANGED_SD), (shape, SHAPE_SD)] {
+        // Boxes half hidden, or on another car.
+        let Some(h) = median(&heights).filter(|h| (1.2..2.4).contains(h)) else {
+            continue;
+        };
+        if heights.len() < HEIGHT_BOXES {
+            continue;
+        }
+        known = true;
+        w += 1.0 / (sd * sd);
+        sum += h.ln() / (sd * sd);
+    }
+    known.then(|| (sum / w).exp())
+}
+
+/// How tall a truck is, from its boxes' road contacts, if nearly all of
+/// them say truck and it is far taller than any pickup. Seen from afar the
+/// range mostly rests on a typical height between the two.
+fn lorry_height(steps: &[Step]) -> Option<f32> {
+    let trucks = steps.iter().filter(|s| s.m.class == Class::Truck).count();
+    let heights: Vec<f32> = steps
+        .iter()
+        .filter_map(|s| s.m.cue.and_then(|c| Some(c.span? * c.ground?.0)))
+        .collect();
+    let h = median(&heights)?;
+    (heights.len() >= 3 && 4 * trucks >= 3 * steps.len() && h >= LORRY_MIN_M)
+        .then(|| h.min(LORRY_MAX_M))
+}
+
+/// The angle a car `d` metres away fills side to side, turned `turned`
+/// from the line of sight, and how near its nearest corner is.
+fn outline(d: f64, turned: f64) -> Option<(f32, f32)> {
+    let (sin, cos) = turned.sin_cos();
+    let (mut least, mut most, mut near) = (f64::MAX, f64::MIN, f64::MAX);
+    for l in [-CAR_LENGTH_M / 2.0, CAR_LENGTH_M / 2.0] {
+        for w in [-CAR_WIDTH_M / 2.0, CAR_WIDTH_M / 2.0] {
+            let (x, y) = (d + l * cos - w * sin, l * sin + w * cos);
+            if x < 0.5 {
+                return None;
+            }
+            let a = y.atan2(x);
+            (least, most, near) = (least.min(a), most.max(a), near.min(x));
+        }
+    }
+    Some(((most - least) as f32, near as f32))
 }
 
 /// How fast a track usually goes along the road, our way.
@@ -1419,6 +1525,38 @@ mod tests {
         };
         assert_eq!(seen(-20.0), 1);
         assert_eq!(seen(0.0), 0);
+    }
+
+    #[test]
+    fn a_car_seen_from_behind_shows_its_height() {
+        // 1.75 m tall, 20 to 39 m ahead, driving away from us.
+        let (mut steps, mut points) = (Vec::new(), Vec::new());
+        let mut tr = Tracker::default();
+        for k in 0..20 {
+            let (t, d) = (f64::from(k) * 0.2, 20.0 + f64::from(k));
+            let (wide, near) = outline(d, 0.0).unwrap();
+            let mut m = meas(t, 0.0, d);
+            m.cue = Some(Cue {
+                ground: None,
+                span: Some(1.75 / near),
+                wide: Some(wide),
+                push: 2.3,
+                across: 1.0,
+            });
+            tr.frame(&away(t), &[m]);
+            points.push(TrackPoint {
+                t_s: t,
+                east: 0.0,
+                north: d,
+                heading: 0.0,
+            });
+        }
+        for o in tr.done.into_iter().chain(tr.open) {
+            steps.extend(o.steps);
+        }
+        let h = car_height(&steps, &points).unwrap();
+        assert!((1.68..1.78).contains(&h), "{h}");
+        assert!(car_height(&steps[..HEIGHT_BOXES - 1], &points).is_none());
     }
 
     #[test]
