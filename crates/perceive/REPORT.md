@@ -140,7 +140,7 @@ draws the tracks as stand-ins (`O` toggles).
   about as good at any range). The centre is then half the object's
   depth along the line of sight. Each box gets a covariance that is long
   along the line of sight and narrow across it. Boxes cut by the image
-  bottom, on our own footprint, beyond 80 m, or more than 30° off the
+  bottom, on our own footprint, beyond 115 m, or more than 30° off the
   rear camera's axis (its fisheye corners are poor) are dropped.
 - Self-calibration per drive, from the saved boxes (the rig is another
   car's; v1 placed the left repeater's cars about 3x too close):
@@ -380,3 +380,9 @@ and what no box backs up is cut from the tracks (`prune`):
 
 Checked against all six cameras, not only the front one: the dark SUV beside
 us at 48-90 s and the white pickup behind us are real.
+
+## Further out (2026-12-11)
+
+Vehicles are kept out to 115 m instead of 80: 12.9 in the world at once
+instead of 10.7. Ghosts stay as they were (0.7, 2.2 and 3.6 % at 6-15, 15-30
+and 30-45 m), jumps 4 to 5. At 130 m it is 13.5, but 12 jumps.
