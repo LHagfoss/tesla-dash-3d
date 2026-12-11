@@ -7,7 +7,8 @@ Updated: 2026-12-11. `main` is the checkpoint of 2026-12-10; on top of it
 wait stacked pull requests, merged only with the user's OK: 5 (smooth
 jumping), 6 (cars), 7 (empty places), 8 (`tdash make`), 9 (car colours and
 kinds), 10 (trees and clouds far off), 11 (the land far off, the bridge's
-sides, SUVs and lorries), 12 (doubled cars, the oncoming queue).
+sides, SUVs and lorries), 12 (doubled cars, the oncoming queue), 13 (the road
+across the median).
 
 ## Where we are
 
@@ -32,6 +33,7 @@ in order (`tdash make <drive>` runs whatever is out of date):
 | Car colours, traffic lights | `tdash paint <drive>`, `tdash lights <drive>` (again after every `objects`) | |
 | What stands beside the road | `tdash relief <drive>` (40 min; `--again`: seconds) | `crates/splat/REPORT.md` |
 | Photo road, walls | `tdash ground <drive>` (8 min; uses the poses and the relief) | `crates/splat/REPORT.md` |
+| Road across the median | `tdash across <drive>` (seconds; uses the cars and the ground) | same |
 | Trees and clouds far off | `tdash horizon <drive>` (8 min) | same |
 | Street splats | `scripts/splat-drive.sh <drive>` (about 40 min a 30 s window, quiet) | same |
 | Check | `tdash check <drive>` | |

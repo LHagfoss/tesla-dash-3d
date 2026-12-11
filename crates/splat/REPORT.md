@@ -41,6 +41,26 @@ What it took:
 Limits: overcast drives only; trees close by at a standstill smear; nearby
 woods are seen twice, sharp as splats and soft behind them.
 
+## The road across the median (`tdash across`, 2026-12-11)
+
+Between 105 and 122 s the oncoming cars drove on grass, and beside the
+bridge (205-235 s) on a flat grey patch or nothing: our cameras see the far
+carriageway only at a glance, along the top of the grass, or not at all past
+the bridge's wall. Elsewhere the photo road shows it.
+
+But the cars over there were followed, and where they drive there is a road:
+a strip as wide as they spread (7.4-10 m), every 2 m of our path, in our own
+road's colour with the wear of two lanes. On this drive one strip, 4990 m
+long, of which 1530 m are drawn: where the ground already shows grey it
+stays. Where the strip is drawn, past a wall the ground leaves the place
+open, and `splat-clean` drops splats lower than 2 m on it.
+
+A stretch without oncoming cars is bridged up to 120 m, and up to 450 m
+where our own road runs straight: no car came by for 400 m at the bridge.
+
+Limits: the edges are a guess from where the cars drove, without shoulders
+or lane lines; a gap longer than that stays open; traffic on the right only.
+
 ## Empty places (2026-12-11)
 
 Beside the road the photo road showed three wrong things: barriers lay flat

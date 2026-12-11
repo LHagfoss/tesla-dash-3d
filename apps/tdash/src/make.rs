@@ -22,6 +22,8 @@ use tdash_ingest as ingest;
 const MADE_FILE: &str = "stages/made.json";
 /// Made by `tdash ground`.
 const GROUND: &str = "stages/ground/ground.json";
+/// Made by `tdash across`.
+const ACROSS: &str = "stages/across/across.json";
 const DETECTOR: &str = "data/models/rfdetr/rfdetr_medium.onnx";
 const DRIVER: &str = "data/models/openpilot/driving_supercombo.onnx";
 const DEPTH: &str = "data/models/depth/depth_anything_v2_small.onnx";
@@ -150,7 +152,7 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
         ),
         step(
             "road",
-            2,
+            3,
             vec![
                 From::Footage,
                 file(BOXES),
@@ -168,6 +170,14 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
             vec![From::Footage, file(BOXES), file(CAMS), file(POSES)],
             "stages/horizon/horizon.json",
             &[&["horizon", "DRIVE"]],
+            false,
+        ),
+        step(
+            "across",
+            1,
+            vec![file("stages/objects/tracks.json"), file(GROUND)],
+            ACROSS,
+            &[&["across", "DRIVE"]],
             false,
         ),
     ];
@@ -194,7 +204,7 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
         steps.push(step(
             &format!("splats {t:.0} s"),
             2,
-            vec![file(&raw), motion, file(GROUND)],
+            vec![file(&raw), motion, file(GROUND), file(ACROSS)],
             &format!("{win}/splat.ply"),
             &[&["splat-clean", "DRIVE", &w, &r]],
             false,

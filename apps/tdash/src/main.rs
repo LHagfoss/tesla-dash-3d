@@ -222,6 +222,9 @@ enum Command {
     /// Picture what lies far off all round (trees, clouds), from all the
     /// cameras, into `stages/horizon/` (run after `calibrate`)
     Horizon { drive: PathBuf },
+    /// Find the road across the median from the oncoming cars on it, into
+    /// `stages/across/` (run after `ground`)
+    Across { drive: PathBuf },
     /// Run the stages that are out of date, and only those
     Make {
         drive: PathBuf,
@@ -498,6 +501,12 @@ fn main() -> Result<()> {
             println!("{n} pictures of the horizon");
             Ok(())
         }
+        Command::Across { drive } => {
+            let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(&drive)?);
+            let (all, needed) = tdash_splat::across::build(&drive, &track)?;
+            println!("{all:.0} m of road across the median, {needed:.0} m of it not in the ground");
+            Ok(())
+        }
         Command::Make {
             drive,
             dry,
@@ -557,7 +566,9 @@ fn main() -> Result<()> {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<ground::Manifest>(&b).ok())
                 .map_or(Vec::new(), |m| m.walls);
-            let (kept, total) = tdash_splat::clean(&window, &input, &track, poses, &walls, &opts)?;
+            let across = tdash_splat::across::Across::load(&drive);
+            let (kept, total) =
+                tdash_splat::clean(&window, &input, &track, poses, &walls, &across, &opts)?;
             eprintln!(
                 "splat: kept {kept} of {total} splats ({:.0} %)",
                 100.0 * kept as f64 / total.max(1) as f64

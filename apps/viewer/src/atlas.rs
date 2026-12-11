@@ -45,6 +45,8 @@ const WIDE_LIFT_M: f32 = 0.004;
 /// Larger than any distance in the scene. Only for the order ([`InOrder`]).
 const FIRST: f32 = -5000.0;
 const WIDE_FIRST: f32 = -8000.0;
+/// The road across the median ([`crate::across`]) goes between the two.
+pub const ACROSS_FIRST: f32 = -6500.0;
 
 /// A tile: east, north, and whether it is of the coarse ground.
 type Key = (i32, i32, bool);
@@ -116,7 +118,7 @@ pub struct AtlasRoot;
 /// the order. How much a unit of it is depends on the card: on NVIDIA a
 /// tile reaching the camera sank a metre, under the painted ground.
 #[derive(Asset, AsBindGroup, TypePath, Clone, Default)]
-struct InOrder {}
+pub struct InOrder {}
 
 impl MaterialExtension for InOrder {
     fn specialize(
@@ -132,7 +134,7 @@ impl MaterialExtension for InOrder {
     }
 }
 
-type Ground = ExtendedMaterial<StandardMaterial, InOrder>;
+pub type Ground = ExtendedMaterial<StandardMaterial, InOrder>;
 
 impl Plugin for AtlasPlugin {
     fn build(&self, app: &mut App) {
