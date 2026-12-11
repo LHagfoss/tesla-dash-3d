@@ -1,5 +1,49 @@
 # Splats of the surroundings (M5)
 
+## Empty places (2026-12-11)
+
+Beside the road the photo road showed three wrong things: barriers lay flat
+as dark streaks, what they hide was painted with their smear, and past the
+verge everything was dead grey.
+
+**`tdash relief`** finds what stands beside the road. Every fourth frame of
+the front and side cameras goes through Depth Anything V2 small (Apache-2.0)
+in straightened pictures; the road surface and the calibration's points give
+each picture its scale; every pixel votes for a height in its 0.5 m cell.
+Whole drive: 1644 of 2246 pictures fitted (median miss under 8 %), 1.22 M
+cells, 0.40 M with something standing, 43 min quietly. The votes are kept:
+`--again` counts them anew in seconds.
+
+**Walls** (`crates/splat/src/walls.rs`): the cheapest line along our path
+through low standing cells (0.45-1.75 m) on either side. The share of the
+line with a clean face (nothing standing before it) tells walls from bushes
+without doubt: the bridge's barriers 0.87 (832 m) and 0.89 (957 m), bushes
+0.62-0.72. The cameras' frames are laid on it upright, the top edge is found
+in the picture, and the viewer draws face, top and back.
+
+**The road photo** takes those walls as they stand, so ground behind one is
+left to the next frame that sees over it. Behind anything else that may
+stand, a look counts for a fiftieth, and on the coarse ground next to nothing
+unless it is as bright as a road: bushes' smears are dark, a carriageway seen
+under the trees is not.
+Dark grass keeps its green (colour is judged against brightness), and the
+coarse ground fills what nobody saw from the greenery near by rather than
+from the road. 470 s quietly for the drive, of which most is the walls' and
+the shadows' share.
+
+Tried and dropped:
+
+- A cell counts from three frames on: at 24 m/s the bridge's barriers are in
+  one or two and came out as dashes. One frame is enough for a line.
+- Leaving *all* ground behind standing cells unpainted: half a median went
+  (trees' crowns stand too, and nothing hides below them), lawns got holes.
+- Taking broad low "standing" areas for rising ground before the walls were
+  found: it ate the bridge (119 pictures of wall became 16).
+
+Still empty: past the bridge's barriers (water and marsh, seen by no camera
+from closer than its own lens height allows), and the guard rail before it
+(185-192 s), too thin and see-through for the depth model.
+
 ## The recipe now: the whole street (2026-12-10)
 
 `scripts/splat-drive.sh <drive>` after `tdash calibrate`. What changed from

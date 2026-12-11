@@ -6720,6 +6720,7 @@ dependencies = [
  "bevy_gaussian_splatting",
  "clap",
  "png",
+ "serde",
  "serde_json",
  "tdash-core",
  "tdash-ingest",

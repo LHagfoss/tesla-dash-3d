@@ -110,7 +110,7 @@ struct Streamer {
 }
 
 #[derive(Component)]
-struct AtlasRoot;
+pub struct AtlasRoot;
 
 /// Takes the depth bias back out of the drawing, leaving only its part in
 /// the order. How much a unit of it is depends on the card: on NVIDIA a
