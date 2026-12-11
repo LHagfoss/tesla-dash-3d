@@ -207,27 +207,27 @@ pub fn run(track: &Track, rig: &[Fitted], boxes: &[Placed], cars: &[ObjectTrack]
             let (ahead, left) = off(&me, p.east, p.north);
             let far = ahead.hypot(left);
             let turn = p.heading - me.heading;
-            let views: Vec<(usize, Seen)> = cams
+            let views: Vec<Seen> = cams
                 .iter()
-                .enumerate()
-                .map(|(i, cam)| (i, cam.of_car(ahead, left, turn, c.size_or_default())))
-                .filter(|(i, s)| cams[*i].sees(s))
+                .map(|cam| cam.of_car(ahead, left, turn, c.size_or_default()))
                 .collect();
-            for (i, s) in &views {
-                spans[*i].push(*s);
+            let mut seen = false;
+            for (i, s) in views.iter().enumerate().filter(|(i, s)| cams[*i].sees(s)) {
+                spans[i].push(*s);
+                seen = true;
             }
-            if !(BESIDE_M..NEAR_M).contains(&far) || views.is_empty() {
+            if !(BESIDE_M..NEAR_M).contains(&far) || !seen {
                 continue;
             }
             let bin = (far / 15.0) as usize;
             out.drawn[bin] += 1;
-            // A box cut off by its picture's edge has no height to go by.
+            // A box cut off by its picture's edge has no height to go by,
+            // and may show the lesser part of the car.
             let backed = near.iter().any(|(ci, b, p)| {
                 let f = &cams[*ci].fitted;
                 let cut = p.bbox[0] <= 3.0 || p.bbox[2] >= f.width - 3.0;
-                views
-                    .iter()
-                    .any(|(i, s)| i == ci && (s.matches(b) || cut && s.overlap(b) > OVERLAP))
+                let s = &views[*ci];
+                cams[*ci].sees(s) && s.matches(b) || cut && s.overlap(b) > OVERLAP
             });
             if !backed {
                 out.ghost[bin] += 1;
