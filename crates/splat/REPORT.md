@@ -81,9 +81,7 @@ Tried and dropped:
 - Taking broad low "standing" areas for rising ground before the walls were
   found: it ate the bridge (119 pictures of wall became 16).
 
-Still empty: past the bridge's barriers (water and marsh, seen by no camera
-from closer than its own lens height allows), and the guard rail before it
-(185-192 s), too thin and see-through for the depth model.
+Still empty: the guard rail before the bridge (185-192 s), too thin and see-through for the depth model.
 
 ## The recipe now: the whole street (2026-12-10)
 
