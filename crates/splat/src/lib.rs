@@ -213,7 +213,7 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
             .map(|(u, v)| mount.ray(u as f32, v as f32, w as f32, h as f32, focal).z)
             .collect();
         let mut names = Vec::new();
-        let mut white: Option<[f32; 3]> = None;
+        let mut white = White::default();
         let mut n = 0usize;
         let mut last: Option<(f64, f64, f64)> = None;
         // A window can span clips: read each clip's part in turn.
@@ -255,12 +255,8 @@ pub fn prep(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> R
                 let name = format!("{}_{n:04}", cam_name(cam.camera));
                 if opts.whole {
                     let sky = open_sky(&rgb, &rise, w as usize);
-                    if let Some(m) = mean_of(&rgb, &sky) {
-                        // The overcast sky is grey, so what it is tinted
-                        // with is the camera's own.
-                        white = Some(white.unwrap_or_else(|| grey_gain(m)));
-                    }
-                    let gain = white.unwrap_or([1.0; 3]);
+                    white.learn(&rgb, &sky);
+                    let gain = white.gain().unwrap_or([1.0; 3]);
                     for (p, &s) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(&sky) {
                         *p = if s {
                             SKY_PAINT
@@ -764,16 +760,49 @@ fn open_sky(rgb: &[u8], rise: &[f32], w: usize) -> Vec<bool> {
     sky
 }
 
-/// Mean colour of the marked pixels, if there are enough of them.
-fn mean_of(rgb: &[u8], on: &[bool]) -> Option<[f32; 3]> {
-    let (mut sum, mut n) = ([0.0f64; 3], 0usize);
-    for (p, _) in rgb.as_chunks::<3>().0.iter().zip(on).filter(|(_, o)| **o) {
-        for k in 0..3 {
-            sum[k] += f64::from(p[k]);
-        }
-        n += 1;
+/// A camera's own tint, from the sky: overcast, it is grey, so what it is
+/// tinted with is the camera's.
+#[derive(Default)]
+pub(crate) struct White {
+    gain: Option<[f32; 3]>,
+    /// How much of the picture the sky it came from filled, 0 to 1.
+    share: f32,
+}
+
+/// Less sky than this, and it may be leaves with light behind them.
+const WHITE_SHARE: f32 = 0.06;
+/// A picture with this much sky settles the tint.
+const WHITE_SETTLED: f32 = 0.2;
+
+impl White {
+    pub(crate) fn settled(&self) -> bool {
+        self.share >= WHITE_SETTLED
     }
-    (n * 50 > on.len()).then(|| sum.map(|s| (s / n as f64) as f32))
+
+    pub(crate) fn gain(&self) -> Option<[f32; 3]> {
+        self.gain
+    }
+
+    /// Learns from one picture, if it shows clearly more sky than the last
+    /// one learned from.
+    pub(crate) fn learn(&mut self, rgb: &[u8], sky: &[bool]) {
+        if self.settled() {
+            return;
+        }
+        let (mut sum, mut n) = ([0.0f64; 3], 0usize);
+        for (p, _) in rgb.as_chunks::<3>().0.iter().zip(sky).filter(|(_, o)| **o) {
+            for k in 0..3 {
+                sum[k] += f64::from(p[k]);
+            }
+            n += 1;
+        }
+        let share = n as f32 / sky.len().max(1) as f32;
+        if share < WHITE_SHARE.max(1.5 * self.share) {
+            return;
+        }
+        self.share = share;
+        self.gain = Some(grey_gain(sum.map(|s| (s / n as f64) as f32)));
+    }
 }
 
 /// Gain per channel that turns colour `m` grey.
@@ -1183,6 +1212,20 @@ mod tests {
 
     /// On a hill 4 m up, what stands on the road stays, as high above the
     /// flat road as it stood above the hill; the road itself goes.
+    #[test]
+    fn a_sliver_of_sky_does_not_set_the_cameras_tint() {
+        let rgb: Vec<u8> = [140, 150, 90].repeat(100);
+        let mut white = White::default();
+        white.learn(&rgb, &(0..100).map(|i| i < 4).collect::<Vec<_>>());
+        assert!(white.gain().is_none());
+        let sky: Vec<u8> = [150, 160, 150].repeat(100);
+        white.learn(&sky, &(0..100).map(|i| i < 30).collect::<Vec<_>>());
+        let g = white.gain().unwrap();
+        assert!(g[0] > 1.0 && g[1] < 1.0 && white.settled());
+        white.learn(&rgb, &[true; 100]);
+        assert_eq!(white.gain(), Some(g));
+    }
+
     #[test]
     fn cleaning_brings_a_hill_down() {
         let dir = std::env::temp_dir().join(format!("tdash-hill-{}", std::process::id()));
