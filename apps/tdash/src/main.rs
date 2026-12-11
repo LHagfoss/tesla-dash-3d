@@ -578,6 +578,7 @@ fn run_cars(drive: &Path, tracks: Option<PathBuf>, worst: usize) -> Result<()> {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
+    let boxes = tdash_core::objects::one_each(boxes);
     let file = tracks.unwrap_or_else(|| dir.join(TRACKS_FILE));
     let cars: Tracks = serde_json::from_slice(&std::fs::read(file)?)?;
     let a = tdash_perceive::audit::run(&track, &rig, &boxes, &cars.tracks);

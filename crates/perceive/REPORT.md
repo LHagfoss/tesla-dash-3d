@@ -334,5 +334,23 @@ front camera:
   only from the side, a car's shape tells nothing (the length is not known):
   those stay a mix.
 
-Left: short doubles of cars that stop beside us (one police car at 184 s),
-and a few bushes and rails taken for vehicles.
+- Doubled cars (a police car at 184 s): the detector reports a vehicle it
+  cannot make up its mind about twice, as a car and as a truck, in the very
+  same box (about 220 times in the drive). The second box started a second
+  track, and the two then took other cars' boxes. Only the surer box is kept
+  now (`one_each` in `crates/core/src/objects.rs`): missed 5.9 to 5.6 %,
+  jumps 7 to 5, ghosts at 30-45 m 3.8 to 3.4 %, 620 tracks to 608. Tried and
+  dropped: cutting tracks where two stand in one place; most of those are
+  real cars in a queue, a little off (missed up to 6.5 %).
+
+- The oncoming queue at 108-120 s came by faster than the first pass dared to
+  believe (22 m/s and more, a car every half second), so it passed the boxes
+  of one car on to the next and dropped the bits as too short. A second pass
+  takes only those bits again and starts them at an oncoming speed
+  (`again` in `src/kalman.rs`): missed 5.6 to 5.0 %, 608 tracks to 662, no
+  more ghosts. Starting every track so was what failed before.
+- `tdash cars` called a car beside us a ghost when the picture's edge cut it:
+  it is judged now by the part that shows, from any camera. Ghosts at 6-15 m
+  were 19 %, and are 1.5 %.
+
+Left: a few bushes and rails taken for vehicles.

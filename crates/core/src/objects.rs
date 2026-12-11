@@ -97,6 +97,48 @@ pub struct Placed {
     pub unplaced: bool,
 }
 
+/// Two boxes of one kind that cover each other at least this much, of all
+/// they cover, are one object.
+const SAME_BOX: f32 = 0.8;
+
+/// One box for each object in a picture. The detector reports a vehicle it
+/// cannot make up its mind about twice, as a car and as a truck, in the
+/// same place: the surer one stays.
+pub fn one_each(mut boxes: Vec<Placed>) -> Vec<Placed> {
+    let frame = |p: &Placed| (p.camera, (p.t_s * 1000.0).round() as i64);
+    boxes.sort_by(|a, b| {
+        frame(a)
+            .1
+            .cmp(&frame(b).1)
+            .then(a.camera.cmp(&b.camera))
+            .then(b.score.total_cmp(&a.score))
+    });
+    let mut keep: Vec<Placed> = Vec::with_capacity(boxes.len());
+    for p in boxes {
+        let again = keep
+            .iter()
+            .rev()
+            .take_while(|k| frame(k) == frame(&p))
+            .any(|k| k.class.family() == p.class.family() && overlap(k.bbox, p.bbox) >= SAME_BOX);
+        if !again {
+            keep.push(p);
+        }
+    }
+    keep
+}
+
+/// The share of what two boxes cover that both cover.
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let area = |r: [f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let both = area([
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]);
+    both / (area(a) + area(b) - both).max(1e-6)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TrackPoint {
     pub t_s: f64,
@@ -188,4 +230,33 @@ pub struct Tracks {
     pub model: String,
     pub rate_hz: f32,
     pub tracks: Vec<ObjectTrack>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vehicle_reported_twice_is_one() {
+        let p = |t_s, class, score, x: f32| Placed {
+            t_s,
+            camera: crate::Camera::Front,
+            class,
+            score,
+            bbox: [x, 0.0, x + 100.0, 60.0],
+            east: 0.0,
+            north: 0.0,
+            range: 0.0,
+            unplaced: false,
+        };
+        let left = one_each(vec![
+            p(1.0, Class::Truck, 0.5, 0.0),
+            p(1.0, Class::Car, 0.6, 1.0),
+            p(1.0, Class::Car, 0.9, 60.0),
+            p(1.0, Class::Person, 0.5, 0.0),
+            p(1.2, Class::Truck, 0.5, 0.0),
+        ]);
+        let left: Vec<_> = left.iter().map(|p| (p.t_s, p.score)).collect();
+        assert_eq!(left, [(1.0, 0.9), (1.0, 0.6), (1.0, 0.5), (1.2, 0.5)]);
+    }
 }

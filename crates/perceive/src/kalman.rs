@@ -127,6 +127,12 @@ const MIN_SPAN_MOVING_S: f64 = 1.5;
 /// Oncoming ones at least this fast, m/s, are past in less.
 const COMING_MPS: f64 = 8.0;
 const MIN_SPAN_COMING_S: f64 = 0.8;
+/// How fast such a car is taken to be going when first seen, and how far
+/// off that may be, m/s.
+const COMING_START_MPS: f64 = 22.0;
+const COMING_START_SD: f64 = 8.0;
+/// With that to go by, this long in view will do.
+const AGAIN_SPAN_S: f64 = 0.55;
 /// Squared Mahalanobis gate (2 dof, 99.97 %).
 const GATE: f64 = 16.0;
 /// And its range may differ from the track's by this much, metres and share
@@ -230,6 +236,11 @@ impl Step {
     fn z(&self) -> [f64; 2] {
         [self.m.east, self.m.north]
     }
+
+    /// The camera frame its box is from: the camera and the milliseconds.
+    fn frame(&self) -> (usize, i64) {
+        (self.m.cam, (self.t * 1000.0).round() as i64)
+    }
 }
 
 struct Open {
@@ -245,9 +256,16 @@ struct Open {
     heights: Vec<f32>,
     elevs: Vec<f32>,
     steps: Vec<Step>,
+    /// Kept however briefly it showed.
+    sure: bool,
 }
 
 impl Open {
+    /// How long it showed, seconds.
+    fn span(&self) -> f64 {
+        self.steps.last().map_or(0.0, |s| s.t) - self.steps[0].t
+    }
+
     fn family(&self) -> u8 {
         self.votes[0].0.family()
     }
@@ -266,21 +284,26 @@ fn predict(x: &[f64; 4], p: &M4, dt: f64, accel: (f64, f64), road: f64) -> ([f64
     (x, p)
 }
 
-/// How fast a thing first seen may be going (a covariance, east and north),
-/// on a road heading `road`.
-fn start_spread(class: Class, road: f64) -> M2 {
-    let (a, c) = if class.is_prop() {
+/// How fast a thing first seen goes, and how far off that may be (a
+/// covariance), east and north, on a road heading `road`.
+fn start_speed(class: Class, road: f64, coming: bool) -> ([f64; 2], M2) {
+    let (go, a, c) = if class.is_prop() {
         // Street furniture stands still from the first sighting.
-        (0.5, 0.5)
+        (0.0, 0.5, 0.5)
+    } else if coming {
+        (-COMING_START_MPS, COMING_START_SD, INIT_ACROSS_SD)
     } else {
-        (INIT_SPEED_SD, INIT_ACROSS_SD)
+        (0.0, INIT_SPEED_SD, INIT_ACROSS_SD)
     };
     let (sn, cs) = road.sin_cos();
     let (a, c) = (a * a, c * c);
-    [
-        [a * sn * sn + c * cs * cs, (a - c) * sn * cs],
-        [(a - c) * sn * cs, a * cs * cs + c * sn * sn],
-    ]
+    (
+        [go * sn, go * cs],
+        [
+            [a * sn * sn + c * cs * cs, (a - c) * sn * cs],
+            [(a - c) * sn * cs, a * cs * cs + c * sn * sn],
+        ],
+    )
 }
 
 /// Whether something that was at `a` when we were at `ua`, and is at `b`
@@ -338,6 +361,8 @@ pub struct Tracker {
     open: Vec<Open>,
     done: Vec<Open>,
     next_id: u32,
+    /// Everything first seen is taken to be coming towards us.
+    coming: bool,
 }
 
 impl Tracker {
@@ -409,8 +434,8 @@ impl Tracker {
             }
             self.next_id += 1;
             // Street furniture stands still from the first sighting.
-            let v = start_spread(m.class, road);
-            let x = [m.east, m.north, 0.0, 0.0];
+            let (go, v) = start_speed(m.class, road, self.coming);
+            let x = [m.east, m.north, go[0], go[1]];
             let mut p = [[0.0; 4]; 4];
             p[0][0] = m.cov[0][0];
             p[0][1] = m.cov[0][1];
@@ -423,6 +448,7 @@ impl Tracker {
             }
             self.open.push(Open {
                 id: self.next_id,
+                sure: false,
                 accel: accel_sd(m.class),
                 x,
                 p,
@@ -481,6 +507,8 @@ impl Tracker {
     ) -> (Vec<ObjectTrack>, Vec<Residuals>) {
         self.done.append(&mut self.open);
         let mut done = stitch(std::mem::take(&mut self.done), ego);
+        let coming = again(&mut done, self.next_id, ego);
+        done.extend(coming);
         if let Some(refine) = refine {
             for o in &mut done {
                 let meas: Vec<Meas> = o.steps.iter().map(|s| s.m).collect();
@@ -497,16 +525,8 @@ impl Tracker {
         let mut res = vec![Residuals::default(); cams];
         let mut out = Vec::new();
         for o in done {
-            let span = o.steps.last().map_or(0.0, |s| s.t) - o.steps[0].t;
             let smooth = rts(&o.steps);
-            let (hits, min_span) = if o.votes[0].0.is_prop() {
-                (MIN_HITS, 0.5)
-            } else if road_speed(&o.steps, &smooth) < -COMING_MPS {
-                (MIN_HITS_MOVING, MIN_SPAN_COMING_S)
-            } else {
-                (MIN_HITS_MOVING, MIN_SPAN_MOVING_S)
-            };
-            if o.steps.len() < hits || span < min_span {
+            if o.steps.len() < MIN_HITS || !o.sure && too_short(&o, &smooth) {
                 continue;
             }
             // Range checks use road users only: furniture is placed from
@@ -684,6 +704,52 @@ fn outline(d: f64, turned: f64) -> Option<(f32, f32)> {
     Some(((most - least) as f32, near as f32))
 }
 
+/// Whether a track shows too briefly to be trusted.
+fn too_short(o: &Open, smooth: &[[f64; 4]]) -> bool {
+    let (hits, min_span) = if o.votes[0].0.is_prop() {
+        (MIN_HITS, 0.5)
+    } else if road_speed(&o.steps, smooth) < -COMING_MPS {
+        (MIN_HITS_MOVING, MIN_SPAN_COMING_S)
+    } else {
+        (MIN_HITS_MOVING, MIN_SPAN_MOVING_S)
+    };
+    o.steps.len() < hits || o.span() < min_span
+}
+
+/// Takes the vehicles seen too briefly out of `done` and follows their
+/// boxes again as cars coming towards us. A queue of those passes our side
+/// cameras so fast that a car is next seen nearer to where the one behind
+/// it was than to where it was itself: taken to stand, they are mixed up.
+fn again(done: &mut Vec<Open>, next_id: u32, ego: &Track) -> Vec<Open> {
+    let (short, kept): (Vec<Open>, Vec<Open>) = std::mem::take(done)
+        .into_iter()
+        .partition(|o| o.family() == Class::Car.family() && too_short(o, &rts(&o.steps)));
+    *done = kept;
+    let mut boxes: Vec<&Step> = short.iter().flat_map(|o| &o.steps).collect();
+    boxes.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.m.cam.cmp(&b.m.cam)));
+    let mut tracker = Tracker {
+        next_id,
+        coming: true,
+        ..Tracker::default()
+    };
+    for frame in boxes.chunk_by(|a, b| a.frame() == b.frame()) {
+        let meas: Vec<Meas> = frame.iter().map(|s| s.m).collect();
+        tracker.frame(&ego.at(frame[0].t), &meas);
+    }
+    tracker.done.append(&mut tracker.open);
+    let mut found = stitch(tracker.done, ego);
+    found.retain(|o| {
+        let smooth = rts(&o.steps);
+        o.steps.len() >= MIN_HITS
+            && o.span() >= AGAIN_SPAN_S
+            && road_speed(&o.steps, &smooth) < -COMING_MPS
+    });
+    for o in &mut found {
+        o.sure = true;
+    }
+    found
+}
+
 /// How fast a track usually goes along the road, our way.
 fn road_speed(steps: &[Step], smooth: &[[f64; 4]]) -> f64 {
     let speeds: Vec<f64> = steps
@@ -715,11 +781,7 @@ fn stitch(pieces: Vec<Open>, ego: &Track) -> Vec<Open> {
         .iter()
         .map(|o| {
             let xs = rts(&o.steps);
-            let mut frames: Vec<(usize, i64)> = o
-                .steps
-                .iter()
-                .map(|s| (s.m.cam, (s.t * 1000.0).round() as i64))
-                .collect();
+            let mut frames: Vec<(usize, i64)> = o.steps.iter().map(Step::frame).collect();
             frames.sort_unstable();
             Piece {
                 t0: o.steps[0].t,
@@ -892,7 +954,7 @@ fn refilter(steps: &[Step], accel: (f64, f64)) -> Vec<Step> {
             p[i][j] = m0.cov[i][j];
         }
     }
-    let v = start_spread(m0.class, steps[0].road);
+    let (_, v) = start_speed(m0.class, steps[0].road, false);
     for i in 0..2 {
         for j in 0..2 {
             p[2 + i][2 + j] = v[i][j];
@@ -1525,6 +1587,42 @@ mod tests {
         };
         assert_eq!(seen(-20.0), 1);
         assert_eq!(seen(0.0), 0);
+    }
+
+    #[test]
+    fn a_fast_queue_coming_by_is_not_mixed_up() {
+        // Two lanes of it, seen only while they pass our side.
+        let mut tr = Tracker::default();
+        let poses: Vec<Pose> = (0..60)
+            .map(|k| Pose {
+                t_s: f64::from(k) * 0.2,
+                ..Pose::default()
+            })
+            .collect();
+        for pose in &poses {
+            let cars: Vec<Meas> = (0..20)
+                .map(|i| {
+                    let i = f64::from(i);
+                    let n = 40.0 + 9.0 * i - 25.0 * pose.t_s;
+                    meas(pose.t_s, -20.0 - 3.0 * (i % 2.0), n)
+                })
+                .filter(|m| m.north.abs() < 11.0)
+                .collect();
+            tr.frame(pose, &cars);
+        }
+        let (tracks, _) = tr.finish(
+            &Track {
+                poses,
+                ..Track::default()
+            },
+            1,
+        );
+        let fits = tracks.iter().filter(|t| {
+            let (a, b) = (t.points[0], t.points[t.points.len() - 1]);
+            let speed = (b.north - a.north) / (b.t_s - a.t_s);
+            (-27.0..-23.0).contains(&speed)
+        });
+        assert!(fits.count() >= 18, "{tracks:?}");
     }
 
     #[test]

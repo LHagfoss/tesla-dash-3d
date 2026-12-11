@@ -6,8 +6,8 @@ replace what is stale instead of appending a log.
 Updated: 2026-12-11. `main` is the checkpoint of 2026-12-10; on top of it
 wait stacked pull requests, merged only with the user's OK: 5 (smooth
 jumping), 6 (cars), 7 (empty places), 8 (`tdash make`), 9 (car colours and
-kinds), 10 (trees and clouds far off), then the land far off, the bridge's
-sides and the kinds of cars.
+kinds), 10 (trees and clouds far off), 11 (the land far off, the bridge's
+sides, SUVs and lorries), 12 (doubled cars, the oncoming queue).
 
 ## Where we are
 
@@ -50,8 +50,8 @@ same 20 stills every time) and `tdash road <drive>`.
 1. Merge the pull requests, then polish the whole drive again (a rented
    GPU; `clips/whole.mp4` still shows the old cars, bridge
    and grey sky).
-2. **Cars**: 5.8 % of the sure boxes have no car (`tdash cars`), and the odd
-   double stands beside us; see `crates/perceive/REPORT.md`.
+2. **Cars**: 5.0 % of the sure boxes have no car (`tdash cars`), and a few
+   bushes and rails are taken for vehicles; see `crates/perceive/REPORT.md`.
 3. A drive of the user's own (needs their OK and the open questions below).
 
 ## Known issues

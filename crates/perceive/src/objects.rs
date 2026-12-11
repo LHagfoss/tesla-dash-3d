@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 use tdash_core::camera::FrontCalib;
-use tdash_core::objects::{Class, DETECTIONS_FILE, Placed, STAGE_DIR, TRACKS_FILE, Tracks};
+use tdash_core::objects::{
+    Class, DETECTIONS_FILE, Placed, STAGE_DIR, TRACKS_FILE, Tracks, one_each,
+};
 use tdash_core::track::{Pose, Track};
 use tdash_core::{Camera, Drive, save};
 
@@ -292,12 +294,13 @@ pub fn retrack(
 /// writes the tracks.
 fn write_tracks(
     dir: &Path,
-    mut placed: Vec<Placed>,
+    placed: Vec<Placed>,
     cams: &mut [Cam<'_>],
     measured: bool,
     track: &Track,
     opts: &Options,
 ) -> Result<usize> {
+    let mut placed = one_each(placed);
     for cam in cams.iter_mut() {
         let boxes: Vec<&Placed> = placed.iter().filter(|p| p.camera == cam.camera).collect();
         let (fix, roll, n) = calibrate_tilt(
