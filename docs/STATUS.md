@@ -4,8 +4,8 @@ Read this first. Update it at the end of every session: keep it under a page,
 replace what is stale instead of appending a log.
 
 Updated: 2026-12-11. `main` is the checkpoint of 2026-12-10; on top of it
-wait four stacked pull requests, merged only with the user's OK: 5 (smooth
-jumping), 6 (cars), 7 (empty places), 8 (`tdash make`).
+wait stacked pull requests, merged only with the user's OK: 5 (smooth
+jumping), 6 (cars), 7 (empty places), 8 (`tdash make`), then car colours and kinds.
 
 ## Where we are
 
@@ -16,7 +16,7 @@ The day drive (`data/drives/cfahlgren1`, public, CC BY 4.0, Model Y HW4, six
 cameras, 5 min) is done from end to end: the real street from the chase
 camera, polished by diffusion, with 3D cars, traffic lights and the path laid
 over it. The whole drive as one video is `clips/whole.mp4` in that folder
-(not in git; from before the four pull requests); `clips/street/` beside it
+(not in git; from before the pull requests); `clips/street/` beside it
 is the polished street without cars.
 `tdash check` finds nothing wrong with the drive. The pipeline,
 in order (`tdash make <drive>` runs whatever is out of date):
@@ -44,7 +44,7 @@ same 20 stills every time) and `tdash road <drive>`.
 
 ## Next
 
-1. Merge the four pull requests, then polish the whole drive again (a rented
+1. Merge the pull requests, then polish the whole drive again (a rented
    GPU; `clips/whole.mp4` still shows the old cars and bridge).
 2. **Cars**: 20 % of the front camera's boxes have no car behind them, see
    `crates/perceive/REPORT.md`.

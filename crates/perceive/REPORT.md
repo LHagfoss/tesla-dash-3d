@@ -302,3 +302,22 @@ of; `TDASH_CUES=1` how the two range cues agree.
 Viewer: the clear coat laid pale grey over every car under the overcast
 light (a black car came out (170, 170, 170)); without it the measured colours
 show.
+
+## Cars against the video (2026-12-11)
+
+A still every ten seconds of the day drive beside the same moment of the
+front camera:
+
+- Colours: what tints a camera is taken from real sky only, not from leaves
+  with light behind them, and once a picture shows enough of it, it stays.
+  The pillar cameras had turned cars blue and violet. A faint tint on light
+  paint is dropped the more the lighter it is, so white cars are white, while
+  a pink van stays pink (`crates/splat/src/paint.rs`).
+- The silver pickup that leads us from 136 s on was a box van or a pickup by
+  the parity of its number. A truck under 2.2 m is a pickup now
+  (`apps/viewer/src/objects.rs`).
+- A vehicle drawing ahead of us left our side too late: it stayed glued to
+  where the side cameras last had it.
+
+Left: short doubles of cars that stop beside us (one police car at 184 s),
+and a few bushes and rails taken for vehicles.

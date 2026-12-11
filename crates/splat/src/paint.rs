@@ -148,14 +148,15 @@ fn vivid(c: [u8; 3]) -> [u8; 3] {
     let c = c.map(f32::from);
     let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
     let violet = c[2] > c[0] && c[0] > c[1];
-    // Bluish is what grey and white paint turn under the sky.
-    let faint = if c[2] > c[0] { 14.0 } else { 9.0 };
+    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
+    // Bluish is what grey and white paint turn under the sky, and white
+    // shows any tint the most.
+    let faint = if c[2] > c[0] { 14.0 } else { 9.0 } + 0.4 * (luma - GREY).max(0.0);
     let keep = if violet {
         0.0
     } else {
         ((tint - faint) / 15.0).clamp(0.0, 1.0)
     };
-    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
     // Measured under a grey sky: black paint reads 40 to 60, grey about 100
     // and white only 135 to 165, so the bright half of the greys is
     // stretched harder. A colour that bright is not white.
@@ -186,8 +187,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn faint_blue_and_violet_come_out_grey_and_colours_stay() {
-        for c in [[120, 122, 132], [100, 96, 130], [150, 150, 160]] {
+    fn faint_tints_and_violet_come_out_grey_and_colours_stay() {
+        for c in [
+            [120, 122, 132],
+            [100, 96, 130],
+            [150, 150, 160],
+            [162, 148, 141],
+        ] {
             let v = vivid(c);
             assert_eq!(v[0], v[1], "{c:?} gave {v:?}");
             assert_eq!(v[1], v[2], "{c:?} gave {v:?}");
