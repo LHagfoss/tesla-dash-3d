@@ -53,8 +53,8 @@ Record a decision here in one line and its reasoning in `docs/decisions/`
 - `tdash make` remakes only the stages whose inputs changed; raise a step's
   recipe number when its code changes its result (`docs/decisions/0005`).
 
-Open, ask the user before settling: the car's hardware (HW3 four cameras or
-HW4 six; check before writing camera code).
+The user's car is a Model 3 Performance, HW3 by its turn signal stalk (four
+cameras); check with `tdash info` on its first clip before relying on it.
 
 ## Reference repositories (outside this repo)
 

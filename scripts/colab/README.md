@@ -14,6 +14,12 @@ script through it (`rx <<< 'nvidia-smi'`), `watch` follows `/content/run.log`.
    `colab download`.
 4. `colab stop -s tdash`. It costs credits until then.
 
+Only the polish: render the frames on the Mac (`STEP=render
+scripts/polish-clip.sh`, 11 min a piece of 30 s, quiet), send each `street`
+as a near-lossless 1024x576 video and run `polish.sh <piece> ...`. It builds
+only `tdash` (6 min) and takes 8 min a piece. Fetched as video, unpack it
+into the piece's `polished/` and run `polish-clip.sh` again.
+
 Found out the hard way:
 
 - SSH is refused (403) on this machine type; `colab exec` works.
