@@ -68,13 +68,17 @@ const MODELS: [(&str, usize); 6] = [
     ("box", 10),
 ];
 
+/// A vehicle too tall for an SUV is a pickup, or a van if it is taller than
+/// this, metres.
+const PICKUP_MAX_M: f32 = 2.2;
+
 /// Which of [`MODELS`] a vehicle is drawn as, by its class and height.
 fn model_for(t: &ObjectTrack) -> Option<usize> {
     let h = t.size_or_default().2;
     Some(match t.class {
         Class::Car if h < 1.53 || (h < 1.6 && t.id % 2 == 0) => usize::from(t.id % 5 == 0),
         Class::Car if h < 1.85 => 2,
-        Class::Car if t.id % 2 == 0 => 3,
+        Class::Car if h < PICKUP_MAX_M => 3,
         Class::Car => 4,
         Class::Truck if h < 2.6 => 4,
         Class::Truck | Class::Bus => 5,

@@ -146,18 +146,22 @@ fn body(rgb: &[u8], (w, h): (u32, u32), [x0, y0, x1, y1]: [f32; 4]) -> Option<[f
 /// which cars are not.
 fn vivid(c: [u8; 3]) -> [u8; 3] {
     let c = c.map(f32::from);
-    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
-    // Measured under a grey sky: black paint reads 40 to 60, grey about 100
-    // and white only 135 to 165, so the bright half is stretched harder.
-    let slope = if luma > GREY { 4.0 } else { 1.9 };
-    let to = ((luma - GREY) * slope + GREY).clamp(24.0, 232.0);
     let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
     let violet = c[2] > c[0] && c[0] > c[1];
+    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
+    // Bluish is what grey and white paint turn under the sky, and white
+    // shows any tint the most.
+    let faint = if c[2] > c[0] { 14.0 } else { 9.0 } + 0.4 * (luma - GREY).max(0.0);
     let keep = if violet {
         0.0
     } else {
-        ((tint - 9.0) / 15.0).clamp(0.0, 1.0)
+        ((tint - faint) / 15.0).clamp(0.0, 1.0)
     };
+    // Measured under a grey sky: black paint reads 40 to 60, grey about 100
+    // and white only 135 to 165, so the bright half of the greys is
+    // stretched harder. A colour that bright is not white.
+    let slope = if luma > GREY { 4.0 - 3.0 * keep } else { 1.9 };
+    let to = ((luma - GREY) * slope + GREY).clamp(24.0, 232.0);
     c.map(|v| ((v - luma) * 1.6 * keep + to).clamp(0.0, 255.0) as u8)
 }
 
@@ -176,4 +180,28 @@ fn middle(seen: &[([f32; 3], f32)]) -> [u8; 3] {
         }
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faint_tints_and_violet_come_out_grey_and_colours_stay() {
+        for c in [
+            [120, 122, 132],
+            [100, 96, 130],
+            [150, 150, 160],
+            [162, 148, 141],
+        ] {
+            let v = vivid(c);
+            assert_eq!(v[0], v[1], "{c:?} gave {v:?}");
+            assert_eq!(v[1], v[2], "{c:?} gave {v:?}");
+        }
+        // A pink van is pink, and not the white its brightness suggests.
+        let [r, g, b] = vivid([161, 116, 131]);
+        assert!(r > 170 && g < 110 && (g..r).contains(&b), "{r} {g} {b}");
+        let [r, g, b] = vivid([50, 70, 120]);
+        assert!(b > 100 && r < g && g < b);
+    }
 }

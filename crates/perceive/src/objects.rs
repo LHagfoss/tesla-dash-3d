@@ -914,13 +914,18 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
     let m = &cam.mount;
     // Boxes cut by an image side: the middle is not the object's middle.
     let cut = b[0] < EDGE_PX || b[2] > cam.width - EDGE_PX;
+    let mut is_beside = None;
     if cut && p.class.on_ground() {
         // Part of a car, or a bumper for its wheels, both look too far
         // away, so the nearer of the two is closer to the truth.
         let near = q.ground.into_iter().chain(q.size).reduce(f32::min)?;
         let lane = NEXT_LANE_M.contains(&(m.pos.y + q.dir.1 * near).abs());
         if lane && let Some(x) = beside(cam, ci, p, pose) {
-            return Some(x);
+            let ahead = rear_seen(cam, p);
+            if ahead <= 0.0 {
+                return Some(x);
+            }
+            is_beside = Some((x, 1.0 - f64::from(ahead)));
         }
         q.ground = q.ground.filter(|g| *g <= near);
         q.size = q.size.filter(|s| *s <= near);
@@ -974,7 +979,7 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
     ];
     let (we, wn) = world(x, y);
     let (fe, fn_) = world(m.pos.x, m.pos.y);
-    Some(Meas {
+    let placed = Meas {
         from: [pose.east + f64::from(fe), pose.north + f64::from(fn_)],
         trusted: cam.trust >= 1.0,
         height: q.span.map(|s| s * range),
@@ -992,7 +997,37 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
         east: pose.east + f64::from(we),
         north: pose.north + f64::from(wn),
         cov,
+    };
+    // On its way from beside us to ahead of us.
+    Some(match is_beside {
+        Some((x, w)) if w > 0.0 => {
+            let mix = |a: f64, b: f64| w * a + (1.0 - w) * b;
+            Meas {
+                cue: None,
+                east: mix(x.east, placed.east),
+                north: mix(x.north, placed.north),
+                cov: std::array::from_fn(|i| {
+                    std::array::from_fn(|j| mix(x.cov[i][j], placed.cov[i][j]))
+                }),
+                ..placed
+            }
+        }
+        _ => placed,
     })
+}
+
+/// How much of the rear (or front) of a vehicle that the front picture's
+/// side cuts off is in view, 0 to 1. Beside us only a sliver of its other
+/// end shows, tall and thin; from ahead the box is about as wide for its
+/// height as the vehicle is, and stands on its near end's wheels.
+fn rear_seen(cam: &Cam, p: &Placed) -> f32 {
+    if cam.camera != Camera::Front || p.bbox[1] < EDGE_PX {
+        return 0.0;
+    }
+    let [x0, y0, x1, y1] = p.bbox;
+    let (_, wide, high) = p.class.size();
+    let shape = (x1 - x0) / (y1 - y0).max(1.0) / (wide / high);
+    ((shape - 0.45) / 0.5).clamp(0.0, 1.0)
 }
 
 /// How much one box's height (from its road contact) is off on its own,

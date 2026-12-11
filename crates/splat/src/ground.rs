@@ -222,7 +222,7 @@ pub(crate) struct Cam {
     shadow: Option<Shadow>,
     /// Gain per channel that takes this camera's own tint out, once enough
     /// grey sky was seen.
-    white: Option<[f32; 3]>,
+    white: crate::White,
     /// How far above the horizon each pixel looks (sine of the angle).
     rise: Vec<f32>,
 }
@@ -462,7 +462,7 @@ impl Cam {
             exact: None,
             view: None,
             shadow: None,
-            white: None,
+            white: crate::White::default(),
             rise,
             pos: fitted.pos.map(f64::from),
             focal: f64::from(fitted.focal * k),
@@ -485,11 +485,13 @@ impl Cam {
     /// Takes the camera's own tint out of a frame: an overcast sky is grey,
     /// so what it is tinted with is the camera's.
     pub(crate) fn untint(&mut self, rgb: &mut [u8]) {
-        if self.white.is_none() {
+        if !self.white.settled() {
             let sky = crate::open_sky(rgb, &self.rise, self.w as usize);
-            self.white = crate::mean_of(rgb, &sky).map(crate::grey_gain);
+            self.white.learn(rgb, &sky);
         }
-        let Some(gain) = self.white else { return };
+        let Some(gain) = self.white.gain() else {
+            return;
+        };
         for p in rgb.as_chunks_mut::<3>().0 {
             *p = std::array::from_fn(|i| (f32::from(p[i]) * gain[i]).min(255.0) as u8);
         }
