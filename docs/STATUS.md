@@ -65,6 +65,8 @@ same 20 stills every time) and `tdash road <drive>`.
 
 ## Open questions
 
-- The user's car: HW3 (four cameras) or HW4 (six)? `tdash info` tells.
+- The user's car is a Model 3 Performance with a turn signal stalk, so HW3
+  (four cameras: front, back, both repeaters); `tdash info` on their first
+  clip confirms it.
 - Does a dashcam.tesla.com download keep the SEI telemetry? `tdash probe`
   answers it on one decrypted clip.
