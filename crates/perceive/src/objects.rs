@@ -447,6 +447,12 @@ fn write_tracks(
         better
     };
     let (tracks, res) = tracker.finish_with(track, cams.len(), Some(&own));
+    let found = tracks.len();
+    let tracks = crate::audit::prune(track, &fitted, &placed, tracks);
+    eprintln!(
+        "objects: {} of {found} tracks backed up by their own boxes",
+        tracks.len()
+    );
     eprintln!(
         "objects: {} of {} road-user tracks ranged from their own height",
         ranged.get(),

@@ -99,6 +99,18 @@ impl Cam {
         seen
     }
 
+    /// The left and right edges of its picture.
+    fn edges(&self) -> (f64, f64) {
+        let f = &self.fitted;
+        let a = |u: f32| {
+            let r = self
+                .mount
+                .ray(u, f.height * 0.5, f.width, f.height, f.focal);
+            self.turned(f64::from(r.x), f64::from(r.y))
+        };
+        (a(2.0), a(f.width - 2.0))
+    }
+
     /// Whether most of it is in the picture.
     fn sees(&self, s: &Seen) -> bool {
         let half = f64::from(self.mount.hfov) / 2.0 * 0.97;
@@ -168,15 +180,194 @@ pub struct Audit {
     pub missed_at: HashMap<i64, usize>,
 }
 
-pub fn run(track: &Track, rig: &[Fitted], boxes: &[Placed], cars: &[ObjectTrack]) -> Audit {
-    let cams: Vec<Cam> = rig
-        .iter()
+/// How well one camera frame backs a drawn car up.
+#[derive(Clone, Copy, Debug)]
+pub struct Backing {
+    pub t_s: f64,
+    pub ahead: f64,
+    pub left: f64,
+    /// Share of what the car and its box cover, across, that both do: 0 when
+    /// no box is left for it.
+    pub fit: f64,
+    /// Height of the drawn car over the height of its box.
+    pub tall: f64,
+}
+
+/// What backs each car up, moment by moment: every box stands for one car at
+/// most, the one it fits best.
+pub fn backing(
+    track: &Track,
+    rig: &[Fitted],
+    boxes: &[Placed],
+    cars: &[ObjectTrack],
+) -> HashMap<u32, Vec<Backing>> {
+    let cams = cams_of(rig);
+    let mut frames: std::collections::BTreeMap<(i64, usize), Vec<&Placed>> = Default::default();
+    for b in boxes.iter().filter(|b| vehicle(b.class)) {
+        if let Some(ci) = cams.iter().position(|c| c.camera == b.camera) {
+            frames
+                .entry(((b.t_s * 1000.0).round() as i64, ci))
+                .or_default()
+                .push(b);
+        }
+    }
+    let cars: Vec<&ObjectTrack> = cars.iter().filter(|t| vehicle(t.class)).collect();
+    let times: std::collections::BTreeSet<i64> = frames.keys().map(|k| k.0).collect();
+    let mut out: HashMap<u32, Vec<Backing>> = HashMap::new();
+    for ms in times {
+        let t = ms as f64 / 1000.0;
+        let me = track.at(t);
+        let here: Vec<(&ObjectTrack, f64, f64, f64)> = cars
+            .iter()
+            .filter_map(|c| {
+                let p = at(c, t)?;
+                let (ahead, left) = off(&me, p.east, p.north);
+                Some((*c, ahead, left, p.heading - me.heading))
+            })
+            .collect();
+        let mut best: Vec<Option<Backing>> = vec![None; here.len()];
+        for (ci, cam) in cams.iter().enumerate() {
+            let (hl, hr) = cam.edges();
+            let none = Vec::new();
+            let boxes = frames.get(&(ms, ci)).unwrap_or(&none);
+            let seen: Vec<Option<(Seen, bool)>> = boxes
+                .iter()
+                .map(|b| {
+                    let f = &cam.fitted;
+                    let cut = b.bbox[0] <= 4.0
+                        || b.bbox[2] >= f.width - 4.0
+                        || b.bbox[3] >= f.height - 8.0;
+                    cam.of_box(b.bbox).map(|s| (s, cut))
+                })
+                .collect();
+            let mut pairs: Vec<(f64, f64, usize, usize)> = Vec::new();
+            for (k, &(c, ahead, left, turn)) in here.iter().enumerate() {
+                let mut s = cam.of_car(ahead, left, turn, c.size_or_default());
+                s.left = s.left.min(hl);
+                s.right = s.right.max(hr);
+                if s.left - s.right < 0.004 || s.left - s.right > 2.6 {
+                    continue;
+                }
+                best[k].get_or_insert(Backing {
+                    t_s: t,
+                    ahead,
+                    left,
+                    fit: 0.0,
+                    tall: 0.0,
+                });
+                for (j, b) in seen.iter().enumerate() {
+                    let Some((b, cut)) = b else { continue };
+                    let both = s.left.min(b.left) - s.right.max(b.right);
+                    let all = s.left.max(b.left) - s.right.min(b.right);
+                    let tall = if *cut { 1.0 } else { s.tall / b.tall };
+                    let fit = both / all * tall.min(1.0 / tall).clamp(0.0, 1.0).sqrt();
+                    if both > 0.0 && fit > 0.1 {
+                        pairs.push((fit, tall, k, j));
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let (mut kd, mut jd) = (vec![false; here.len()], vec![false; seen.len()]);
+            for (fit, tall, k, j) in pairs {
+                if kd[k] || jd[j] {
+                    continue;
+                }
+                (kd[k], jd[j]) = (true, true);
+                if let Some(b) = best[k].as_mut().filter(|b| b.fit < fit) {
+                    (b.fit, b.tall) = (fit, tall);
+                }
+            }
+        }
+        for (h, b) in here.iter().zip(best) {
+            if let Some(b) = b {
+                out.entry(h.0.id).or_default().push(b);
+            }
+        }
+    }
+    out
+}
+
+/// A box this much like a drawn car is of it.
+const FITS: f64 = 0.25;
+/// A car is seen at least this often: the boxes come at 5 Hz, and one is
+/// missed now and then.
+const SEEN_S: f64 = 0.3;
+/// Hidden behind another car or a pole for longer than this, a car is not
+/// drawn through it: it could be anywhere by then.
+const HIDDEN_S: f64 = 1.2;
+/// A car near us is drawn only if its boxes back it up at this many moments
+/// and for this share of its time.
+const SEEN_TIMES: usize = 4;
+const SEEN_SHARE: f64 = 0.5;
+
+/// Leaves of each car what its boxes back up: its ends are cut back to the
+/// first and the last moment it was seen, and so are the sides of a long
+/// while when it was not. A car hardly seen at all goes.
+pub fn prune(
+    track: &Track,
+    rig: &[Fitted],
+    boxes: &[Placed],
+    cars: Vec<ObjectTrack>,
+) -> Vec<ObjectTrack> {
+    let backed = backing(track, rig, boxes, &cars);
+    cars.into_iter()
+        .filter_map(|mut c| {
+            if !vehicle(c.class) {
+                return Some(c);
+            }
+            let all = backed.get(&c.id)?;
+            let mut seen: Vec<f64> = all
+                .iter()
+                .filter(|b| b.fit >= FITS)
+                .map(|b| b.t_s)
+                .collect();
+            seen.sort_by(f64::total_cmp);
+            if seen.len() < SEEN_TIMES {
+                return None;
+            }
+            // The stretches it is drawn for.
+            let mut spans: Vec<(f64, f64)> = Vec::new();
+            for t in seen {
+                match spans.last_mut() {
+                    Some(s) if t - s.1 <= HIDDEN_S => s.1 = t,
+                    _ => spans.push((t, t)),
+                }
+            }
+            spans.retain(|s| s.1 - s.0 > 2.0 * SEEN_S);
+            c.points.retain(|p| {
+                spans
+                    .iter()
+                    .any(|s| (s.0 - 0.06..=s.1 + 0.06).contains(&p.t_s))
+            });
+            let ok = all
+                .iter()
+                .filter(|b| spans.iter().any(|s| (s.0..=s.1).contains(&b.t_s)))
+                .filter(|b| {
+                    all.iter()
+                        .any(|q| q.fit >= FITS && (q.t_s - b.t_s).abs() < SEEN_S)
+                })
+                .count();
+            let of = all
+                .iter()
+                .filter(|b| spans.iter().any(|s| (s.0..=s.1).contains(&b.t_s)))
+                .count();
+            (c.points.len() >= 5 && ok as f64 >= SEEN_SHARE * of as f64).then_some(c)
+        })
+        .collect()
+}
+
+fn cams_of(rig: &[Fitted]) -> Vec<Cam> {
+    rig.iter()
         .map(|r| Cam {
             camera: r.camera,
             mount: r.mount(),
             fitted: r.clone(),
         })
-        .collect();
+        .collect()
+}
+
+pub fn run(track: &Track, rig: &[Fitted], boxes: &[Placed], cars: &[ObjectTrack]) -> Audit {
+    let cams = cams_of(rig);
     let mut out = Audit::default();
     let cars: Vec<&ObjectTrack> = cars.iter().filter(|t| vehicle(t.class)).collect();
     let mut byt: std::collections::BTreeMap<i64, Vec<(usize, Seen, &Placed)>> = Default::default();

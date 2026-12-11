@@ -593,6 +593,19 @@ fn run_cars(drive: &Path, tracks: Option<PathBuf>, worst: usize) -> Result<()> {
     let file = tracks.unwrap_or_else(|| dir.join(TRACKS_FILE));
     let cars: Tracks = serde_json::from_slice(&std::fs::read(file)?)?;
     let a = tdash_perceive::audit::run(&track, &rig, &boxes, &cars.tracks);
+    // TDASH_BACKING=<csv>: how well each moment of each car is backed up.
+    if let Some(csv) = std::env::var_os("TDASH_BACKING") {
+        let mut text = String::from("id,t,ahead,left,fit,tall\n");
+        for (id, v) in tdash_perceive::audit::backing(&track, &rig, &boxes, &cars.tracks) {
+            for b in v {
+                text += &format!(
+                    "{id},{:.3},{:.1},{:.1},{:.3},{:.2}\n",
+                    b.t_s, b.ahead, b.left, b.fit, b.tall
+                );
+            }
+        }
+        std::fs::write(csv, text)?;
+    }
     let pct = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
     for (i, bin) in ["6-15 m", "15-30 m", "30-45 m"].iter().enumerate() {
         println!(
