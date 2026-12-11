@@ -10,6 +10,7 @@ mod camera;
 mod car;
 mod glass;
 mod groundcam;
+mod horizon;
 mod hud;
 mod lanes;
 mod layers;
@@ -404,6 +405,7 @@ fn main() -> Result<()> {
         .insert_resource(real)
         .insert_resource(groundcam::FrontMasks::load(&args.drive))
         .add_plugins(walls::WallsPlugin::new(&args.drive))
+        .add_plugins(horizon::HorizonPlugin::new(&args.drive))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,

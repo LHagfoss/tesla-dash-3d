@@ -216,7 +216,7 @@ pub(crate) struct Cam {
     pub(crate) trust: f32,
     /// The measured camera (`tdash calibrate`), and where it was and how it
     /// was turned for the frame at hand.
-    exact: Option<Calibrated>,
+    pub(crate) exact: Option<Calibrated>,
     pub(crate) view: Option<([f64; 3], [[f64; 3]; 3])>,
     /// How well it sees the ground in that frame.
     shadow: Option<Shadow>,
@@ -224,7 +224,7 @@ pub(crate) struct Cam {
     /// grey sky was seen.
     white: crate::White,
     /// How far above the horizon each pixel looks (sine of the angle).
-    rise: Vec<f32>,
+    pub(crate) rise: Vec<f32>,
 }
 
 struct Tile {

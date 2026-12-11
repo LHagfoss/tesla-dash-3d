@@ -219,6 +219,9 @@ enum Command {
         #[arg(long)]
         secs: Option<f64>,
     },
+    /// Picture what lies far off all round (trees, clouds), from all the
+    /// cameras, into `stages/horizon/` (run after `calibrate`)
+    Horizon { drive: PathBuf },
     /// Run the stages that are out of date, and only those
     Make {
         drive: PathBuf,
@@ -486,6 +489,13 @@ fn main() -> Result<()> {
             let track = tdash_core::track::Track::from_samples(&samples);
             let opts = tdash_splat::ground::Options { from, secs };
             tdash_splat::ground::build(&drive, &d, &track, &opts)?;
+            Ok(())
+        }
+        Command::Horizon { drive } => {
+            let d = ingest::read_drive(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&ingest::read_telemetry(&drive)?);
+            let n = tdash_splat::horizon::build(&drive, &d, &track)?;
+            println!("{n} pictures of the horizon");
             Ok(())
         }
         Command::Make {

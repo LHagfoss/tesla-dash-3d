@@ -30,6 +30,7 @@ use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
 pub mod ground;
+pub mod horizon;
 pub mod lights;
 pub mod paint;
 pub mod refs;
