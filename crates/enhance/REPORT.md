@@ -118,3 +118,9 @@ without it: with the frames kept (`KEEP=1`), delete a piece's `all` (and
 The polished street of the whole test drive is kept as video in
 `clips/street/`: unpack a piece (`ffmpeg -i clips/street/0-30.mp4
 -start_number 0 clips/0-30/polished/f-%03d.png`) to do the same for it.
+
+Again on 2026-12-11, after the far land, the road across the median and the
+cars: this time the Mac rendered (107 min, `QUIET_DUTY=55`) and the L4 only
+polished (`scripts/colab/polish.sh`). 91 min of L4, **3.9 credits** (it waited
+for the Mac's frames at times); laying the cars over on the Mac 3 min a piece.
+Flicker of the first piece 1.36, as before.
