@@ -16,6 +16,8 @@ pub enum Layer {
     All,
     Street,
     Cars,
+    /// Everything but the path: what the picture model is fed.
+    Scene,
 }
 
 /// A shadow under a car.
@@ -35,7 +37,9 @@ impl Plugin for LayersPlugin {
         }
         let before = VisibilitySystems::VisibilityPropagate;
         app.add_systems(PostStartup, mark);
-        if self.0 == Layer::Street {
+        if self.0 == Layer::Scene {
+            app.add_systems(PostUpdate, hide::<With<PathAhead>>.before(before));
+        } else if self.0 == Layer::Street {
             app.add_systems(PostUpdate, hide::<With<OnTop>>.before(before));
         } else {
             app.add_systems(PostUpdate, hide::<SeeThrough>.before(before))

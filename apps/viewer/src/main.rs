@@ -9,6 +9,7 @@ mod across;
 mod atlas;
 mod camera;
 mod car;
+mod eyes;
 mod glass;
 mod groundcam;
 mod horizon;
@@ -18,6 +19,7 @@ mod layers;
 mod lights;
 mod models;
 mod objects;
+mod photo;
 mod plants;
 mod prefs;
 mod preview;
@@ -78,9 +80,23 @@ struct Args {
     /// With --shot: real seconds between frames, for the scene to settle
     #[arg(long, default_value_t = 1.0)]
     shot_gap: f32,
+    /// With --shot: how many pixels wide, at 16:9
+    #[arg(long, default_value_t = 1600)]
+    shot_width: u32,
+    /// With --shots: look from somewhere else each time, as a person
+    /// turning the view would
+    #[arg(long)]
+    shot_wander: bool,
     /// With --shot: which layer of the picture to save (see `layers.rs`)
     #[arg(long, value_enum, default_value_t = layers::Layer::All)]
     layer: layers::Layer,
+    /// With --shot: draw what each camera of this list (`tdash pairs`) saw,
+    /// to `<shot's folder>/<name>.png`, without our own car
+    #[arg(long, requires = "shot")]
+    eyes: Option<PathBuf>,
+    /// Start with the view as a photograph (P switches it)
+    #[arg(long)]
+    photo: bool,
     /// With --shot: draw without a window (a machine with no display)
     #[arg(long, requires = "shot")]
     offscreen: bool,
@@ -125,10 +141,24 @@ struct Shot {
     base: f64,
     step: f64,
     clean: bool,
+    wander: bool,
+    /// The list of `--eyes`, and which of it is on now.
+    eyes: Vec<eyes::Eye>,
+    now: u32,
 }
 
 impl Shot {
+    fn time(&self, i: u32) -> f64 {
+        match self.eyes.get(i as usize) {
+            Some(e) => e.t,
+            None => self.base + self.step * f64::from(i),
+        }
+    }
+
     fn path_for(&self, i: u32) -> PathBuf {
+        if let Some(e) = self.eyes.get(i as usize) {
+            return self.path.with_file_name(format!("{}.png", e.name));
+        }
         if self.count <= 1 {
             return self.path.clone();
         }
@@ -175,10 +205,16 @@ fn shoot(
         let due = shot.wait + shot.gap * k as f32;
         // Move the replay on a moment after the last capture, leaving the
         // rest of the gap for the scene to settle.
-        let want = shot.base + shot.step * f64::from(k);
-        if k > 0 && t > due - shot.gap * 0.7 && replay.t != want {
-            replay.t = want;
-            replay.jumped = true;
+        let want = shot.time(k);
+        if k > 0 && t > due - shot.gap * 0.7 {
+            shot.now = k;
+            if replay.t != want {
+                replay.t = want;
+                replay.jumped = true;
+                if shot.wander {
+                    rig.wander(k);
+                }
+            }
         }
         if t > due {
             let path = shot.path_for(k);
@@ -377,7 +413,7 @@ fn main() -> Result<()> {
     let plugins = DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title,
-            resolution: (1600, 900).into(),
+            resolution: (args.shot_width, args.shot_width * 9 / 16).into(),
             // macOS: the scene runs under a see-through title bar,
             // which still drags the window.
             titlebar_transparent: true,
@@ -408,6 +444,7 @@ fn main() -> Result<()> {
         .add_plugins(walls::WallsPlugin::new(&args.drive))
         .add_plugins(across::AcrossPlugin::new(&args.drive))
         .add_plugins(horizon::HorizonPlugin::new(&args.drive))
+        .add_plugins(photo::PhotoPlugin::new(&args.drive, args.photo))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
@@ -433,17 +470,31 @@ fn main() -> Result<()> {
         .add_systems(Last, log_frame_time)
         .add_systems(Update, shoot.run_if(resource_exists::<Shot>));
     if let Some(path) = args.shot.clone() {
+        let eyes = match &args.eyes {
+            Some(path) => eyes::read(path)?,
+            None => Vec::new(),
+        };
+        if let Some(e) = eyes.first() {
+            app.world_mut().resource_mut::<Replay>().t = e.t;
+            app.add_plugins(eyes::EyesPlugin);
+        }
         let base = app.world().resource::<Replay>().t;
         app.insert_resource(Shot {
             path,
             views: args.shot_view,
             wait: 6.0,
             gap: args.shot_gap,
-            count: args.shots.max(1),
+            count: match eyes.len() {
+                0 => args.shots.max(1),
+                n => n as u32,
+            },
             taken: 0,
             base,
             step: args.shot_step,
             clean: args.shot_clean,
+            wander: args.shot_wander,
+            eyes,
+            now: 0,
         });
     }
     app.run();

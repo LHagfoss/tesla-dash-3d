@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ingest", "crates/perceive", "crates/splat", "crates/calib", "crates/enhance", "apps/tdash", "apps/viewer"]
+members = ["crates/core", "crates/ingest", "crates/perceive", "crates/splat", "crates/calib", "crates/enhance", "crates/live", "apps/tdash", "apps/viewer"]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +15,7 @@ tdash-perceive = { path = "crates/perceive" }
 tdash-calib = { path = "crates/calib" }
 tdash-splat = { path = "crates/splat" }
 tdash-enhance = { path = "crates/enhance" }
+tdash-live = { path = "crates/live" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

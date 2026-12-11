@@ -3,7 +3,8 @@
 Read this first. Update it at the end of every session: keep it under a page,
 replace what is stale instead of appending a log.
 
-Updated: 2026-12-11. Everything up to pull request 13 is on `main`.
+Updated: 2026-12-11. Everything up to pull request 13 is on `main`; after it
+come 14, `fix/perceive-ghost-cars` and `feat/enhance-own-model`, in a stack.
 
 ## Where we are
 
@@ -16,6 +17,9 @@ camera, polished by diffusion, with 3D cars, traffic lights and the path laid
 over it. The whole drive as one video is `clips/whole.mp4` in that folder
 (not in git, made anew on 2026-12-11); `clips/street/` beside it is the
 polished street without cars, `whole-1210.mp4` the one before.
+**The same look live**: our own picture model, 19 ms a picture on the Mac
+(`tdash-viewer <drive> --photo`, or P; `<drive>/quick.onnx`, taught by
+`scripts/colab/`, see `crates/enhance/REPORT.md`).
 `tdash check` finds nothing wrong with the drive. The pipeline,
 in order (`tdash make <drive>` runs whatever is out of date):
 
@@ -46,9 +50,11 @@ same 20 stills every time) and `tdash road <drive>`.
 
 1. **HW3**: the user's car has four cameras; the pipeline only knows HW4
    (`rig.rs` refuses others). Start on the night sample below.
-2. **Cars**: 5.0 % of the sure boxes have no car (`tdash cars`), and a few
+2. **More like a photograph**: cars in the photo view still look like models
+   and smeared trees stay smeared; better splats beside the road help most.
+3. **Cars**: 5.6 % of the sure boxes have no car (`tdash cars`), and a few
    bushes and rails are taken for vehicles; see `crates/perceive/REPORT.md`.
-3. A drive of the user's own; they know how to record it (2026-12-11).
+4. A drive of the user's own; they know how to record it (2026-12-11).
 
 ## Known issues
 

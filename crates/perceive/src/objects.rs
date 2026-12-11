@@ -30,8 +30,10 @@ pub struct Options {
 /// The cameras as fitted to the drive, for later stages.
 pub const RIG_FILE: &str = "rig.json";
 
-/// Further than this from the car, flat-road placement is too rough.
-const MAX_RANGE_M: f32 = 80.0;
+/// Further than this from the car, flat-road placement is too rough. From
+/// 80 m to here puts a fifth more cars in view with no more ghosts; at 130
+/// they start to jump.
+const MAX_RANGE_M: f32 = 115.0;
 
 /// Where a pixel looks, from the car as it stood at that moment.
 #[derive(Clone, Copy, Debug)]

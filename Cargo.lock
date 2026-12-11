@@ -6688,6 +6688,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdash-live"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ort",
+]
+
+[[package]]
 name = "tdash-perceive"
 version = "0.1.0"
 dependencies = [
@@ -6724,6 +6732,7 @@ dependencies = [
  "serde_json",
  "tdash-core",
  "tdash-ingest",
+ "tdash-live",
  "zune-core",
  "zune-jpeg",
 ]
