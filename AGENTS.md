@@ -50,6 +50,8 @@ Record a decision here in one line and its reasoning in `docs/decisions/`
   (MIT) on the front camera, warped to its virtual camera (`docs/decisions/0003`).
 - The scene is flat: the road under the car is height zero, and the photo road
   and splats are brought down to it (`docs/decisions/0004`).
+- `tdash make` remakes only the stages whose inputs changed; raise a step's
+  recipe number when its code changes its result (`docs/decisions/0005`).
 
 Open, ask the user before settling: the car's hardware (HW3 four cameras or
 HW4 six; check before writing camera code).

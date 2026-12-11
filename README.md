@@ -53,7 +53,9 @@ that off. [More on footage](docs/research/01-footage-access.md).
 | Cameras and motion | `tdash calibrate <drive> --windows 3-16,82-92` | [calib](crates/calib/REPORT.md) |
 | Car colours | `tdash paint <drive>` | |
 | Street | `scripts/splat-drive.sh <drive>` | [splat](crates/splat/REPORT.md) |
+| What stands beside the road | `tdash relief <drive>` | [splat](crates/splat/REPORT.md) |
 | Road | `tdash ground <drive>` | [splat](crates/splat/REPORT.md) |
+| All that is out of date | `tdash make <drive>` (`--dry` only says what) | |
 | Check it all | `tdash check <drive>` | |
 | Polished clip | `scripts/polish-clip.sh <drive> <start> <secs> <fps>` | [enhance](crates/enhance/REPORT.md) |
 | Polished drive | `scripts/polish-drive.sh <drive>` | |
