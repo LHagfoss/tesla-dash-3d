@@ -27,6 +27,17 @@ What it took:
 - The viewer's fog takes the colour of the land under the horizon; in the
   sky's grey it left a pale strip across the trees.
 
+- The ground far from the road takes its colour from the same pictures
+  (`apps/viewer/src/horizon.rs`): the land's blurred colour near by, the
+  picture itself from 150 m on, so the plain runs into the trees without a
+  line. The picture laid on near ground broke into shards.
+- Past the bridge's side walls the cameras see the river far below, over the
+  wall: painted at road height it was dirty streaks, and the splats there
+  were rubble. `ground` now leaves the picture out there (`Past`), keeps the
+  coarse ground only where the other carriageway lies (to the left), and
+  `splat-clean` drops what is lower than 2.5 m. The window at 210 s
+  loses 57 % of its splats.
+
 Limits: overcast drives only; trees close by at a standstill smear; nearby
 woods are seen twice, sharp as splats and soft behind them.
 

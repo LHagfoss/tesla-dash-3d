@@ -324,6 +324,15 @@ front camera:
   sure boxes with no car fall from 6.7 to 5.8 %, with no more ghosts. Tried
   and dropped: starting them at an oncoming speed (6.6 %, more ghosts), 0.6 s
   (one car through us), and 1.0 s for everyone (5.4 %, ghosts up).
+- Two in three cars came out exactly 1.5 m tall, the height assumed to range
+  them, and so were drawn as saloons, where the footage has more SUVs and
+  pickups. From behind or ahead, the shape of the box gives the height
+  whatever the range: 1.35-1.45 m for the saloons, 1.7-1.8 m for SUVs, 1.8 m
+  and up for pickups (`car_height` in `src/kalman.rs`). The boxes that say
+  "truck" and stand over 2.6 m by their road contact (tankers, a food
+  trailer, a bucket truck: 20 of them) are lorries now, not pickups. Seen
+  only from the side, a car's shape tells nothing (the length is not known):
+  those stay a mix.
 
 Left: short doubles of cars that stop beside us (one police car at 184 s),
 and a few bushes and rails taken for vehicles.

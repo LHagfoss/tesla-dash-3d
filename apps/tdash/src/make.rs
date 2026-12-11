@@ -20,6 +20,8 @@ use tdash_core::{Drive, save};
 use tdash_ingest as ingest;
 
 const MADE_FILE: &str = "stages/made.json";
+/// Made by `tdash ground`.
+const GROUND: &str = "stages/ground/ground.json";
 const DETECTOR: &str = "data/models/rfdetr/rfdetr_medium.onnx";
 const DRIVER: &str = "data/models/openpilot/driving_supercombo.onnx";
 const DEPTH: &str = "data/models/depth/depth_anything_v2_small.onnx";
@@ -156,7 +158,7 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
                 file(POSES),
                 file(RELIEF),
             ],
-            "stages/ground/ground.json",
+            GROUND,
             &[&["ground", "DRIVE"]],
             false,
         ),
@@ -191,8 +193,8 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
         );
         steps.push(step(
             &format!("splats {t:.0} s"),
-            1,
-            vec![file(&raw), motion],
+            2,
+            vec![file(&raw), motion, file(GROUND)],
             &format!("{win}/splat.ply"),
             &[&["splat-clean", "DRIVE", &w, &r]],
             false,

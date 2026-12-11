@@ -25,7 +25,7 @@ use crate::walls::{self, Canvas, Wall};
 use crate::{read_detections, write_png};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -128,7 +128,11 @@ const WALL_BACK_M: f64 = 0.35;
 /// Past a wall the cameras see ground at a glance, over its top, and lower
 /// than the road's: streaks. From this near to this far behind its line only
 /// the colour of that is used, not the picture.
-const PAST_M: std::ops::Range<f64> = 0.6..45.0;
+const PAST_M: std::ops::Range<f64> = 0.6..80.0;
+/// Past a bridge's left side lies the other carriageway, where traffic
+/// drives on the right: the coarse ground stays over that far, then fades.
+/// Past its right side there is none at all: what shows is the land far off.
+const PAST_LEFT_M: std::ops::Range<f64> = 24.0..30.0;
 /// What such a cell counts for in the coarse ground.
 const PAST_SURE: f32 = 0.01;
 /// Side of the cells in which what lies past a wall is kept, metres.
@@ -318,7 +322,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         eprintln!("ground: {} stretches of wall", canvases.len());
     }
 
-    let past = Past::of(&canvases);
+    let past = Past::of(canvases.iter().map(|c| &c.wall));
 
     let started = Instant::now();
     let mut tiles: HashMap<(i32, i32), Tile> = HashMap::new();
@@ -963,18 +967,25 @@ fn tile_distance(key: &(i32, i32), pose: &Pose) -> f64 {
     (e - pose.east).hypot(n - pose.north)
 }
 
-/// The ground past walls.
+/// The ground past walls, and how much of the coarse ground stays there.
 #[derive(Default)]
-struct Past(HashSet<(i32, i32)>);
+pub(crate) struct Past(HashMap<(i32, i32), f32>);
 
 impl Past {
-    fn of(canvases: &[Canvas]) -> Past {
-        let mut cells = HashSet::new();
-        for c in canvases {
+    pub(crate) fn of<'a>(walls: impl Iterator<Item = &'a Wall>) -> Past {
+        let mut cells = HashMap::new();
+        for wall in walls {
             let mut back = PAST_M.start;
             while back < PAST_M.end {
-                for [e, n, _] in c.wall.spots(back) {
-                    cells.insert(Past::cell(e, n));
+                let stays = if wall.left {
+                    let fade = PAST_LEFT_M.end - PAST_LEFT_M.start;
+                    ((PAST_LEFT_M.end - back) / fade).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                for [e, n, _] in wall.spots(back) {
+                    let cell = cells.entry(Past::cell(e, n)).or_insert(stays);
+                    *cell = cell.max(stays);
                 }
                 back += PAST_CELL_M / 2.0;
             }
@@ -989,15 +1000,20 @@ impl Past {
         )
     }
 
-    /// Whether a tile's cell, of `px` a side, is.
-    fn holds(&self, key: (i32, i32), i: usize, px: usize) -> bool {
+    /// Whether a place, metres, is.
+    pub(crate) fn at(&self, east: f64, north: f64) -> bool {
+        self.0.contains_key(&Past::cell(east, north))
+    }
+
+    /// The same of a tile's cell, of `px` a side: how much stays there.
+    fn tile(&self, key: (i32, i32), i: usize, px: usize) -> Option<f32> {
         if self.0.is_empty() {
-            return false;
+            return None;
         }
         let at = |k: usize| (k as f64 + 0.5) / px as f64;
         let east = (f64::from(key.0) + at(i % px)) * TILE_M;
         let north = (f64::from(key.1) + 1.0 - at(i / px)) * TILE_M;
-        self.0.contains(&Past::cell(east, north))
+        self.0.get(&Past::cell(east, north)).copied()
     }
 }
 
@@ -1018,7 +1034,7 @@ fn flush(
     for key in keys {
         let mut tile = tiles.remove(&key).expect("listed");
         for (i, a) in tile.acc.iter_mut().enumerate() {
-            if a[3] > 0.0 && past.holds(key, i, TILE_PX) {
+            if a[3] > 0.0 && past.tile(key, i, TILE_PX).is_some() {
                 *a = [0.0; 4];
             }
         }
@@ -1091,7 +1107,7 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>, past: &Past) ->
             for (i, a) in tile.acc.iter().enumerate().filter(|(_, a)| a[3] > 0.0) {
                 let c = [0, 1, 2].map(|k| a[k] / a[3]);
                 let mut sure = ((a[3] / WIDE_SURE).min(1.0) * ground_like(c)).max(0.004);
-                if past.holds(k, i, n) {
+                if past.tile(k, i, n).is_some() {
                     sure *= PAST_SURE;
                 }
                 let fills = GREY_FILLS + (1.0 - GREY_FILLS) * colourful(c);
@@ -1186,7 +1202,8 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>, past: &Past) ->
         .flat_map(|i| {
             let at = (n + i / n) * side + n + i % n;
             let c = below[at].map(|v| v.round().clamp(0.0, 255.0) as u8);
-            [c[0], c[1], c[2], (alpha.1[at][0] * 255.0).round() as u8]
+            let stays = alpha.1[at][0] * past.tile(key, i, n).unwrap_or(1.0);
+            [c[0], c[1], c[2], (stays * 255.0).round() as u8]
         })
         .collect()
 }
@@ -1354,7 +1371,7 @@ mod tests {
             posts: (0..17).map(|k| [2.0, k as f32, 0.9]).collect(),
             left: false,
         };
-        let past = Past::of(&[Canvas::new(wall)]);
+        let past = Past::of([wall].iter());
         let cell = |east: f64, north: f64| {
             let px = WIDE.px as f64;
             let at = |v: f64| ((v / TILE_M).rem_euclid(1.0) * px) as usize;
@@ -1362,10 +1379,12 @@ mod tests {
                 (east / TILE_M).floor() as i32,
                 (north / TILE_M).floor() as i32,
             );
-            past.holds(key, (WIDE.px - 1 - at(north)) * WIDE.px + at(east), WIDE.px)
+            past.tile(key, (WIDE.px - 1 - at(north)) * WIDE.px + at(east), WIDE.px)
         };
-        assert!(cell(5.0, 8.0) && cell(30.0, 8.0));
-        assert!(!cell(1.0, 8.0) && !cell(-5.0, 8.0) && !cell(60.0, 8.0));
+        assert_eq!((cell(5.0, 8.0), cell(30.0, 8.0)), (Some(0.0), Some(0.0)));
+        for east in [1.0, -5.0, 90.0] {
+            assert_eq!(cell(east, 8.0), None);
+        }
     }
     use tdash_perceive::rig::Lens;
 

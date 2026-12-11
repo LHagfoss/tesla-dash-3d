@@ -942,6 +942,9 @@ impl Default for CleanOptions {
     }
 }
 
+/// Nothing this low is kept past a wall, metres.
+const PAST_WALL_M: f32 = 2.5;
+
 /// Filters a trained splat (Brush's PLY, all-float properties) and brings it
 /// down to the flat road the rest of the scene stands on, into the
 /// window's `splat.ply` and returns (kept, total).
@@ -950,8 +953,10 @@ pub fn clean(
     input: &Path,
     track: &Track,
     poses: Option<&tdash_calib::Poses>,
+    walls: &[walls::Wall],
     opts: &CleanOptions,
 ) -> Result<(usize, usize)> {
+    let past = ground::Past::of(walls.iter());
     let origin: Origin = serde_json::from_slice(&fs::read(window.join(ORIGIN_FILE))?)?;
     let road = poses
         .and_then(|p| p.window(origin.from + origin.secs / 2.0))
@@ -1045,6 +1050,12 @@ pub fn clean(
             if sky {
                 continue;
             }
+        }
+        // Past a bridge's side wall: what the cameras saw over its top, far
+        // below, floats where it was never seen from two places.
+        let low = py < PAST_WALL_M;
+        if low && past.at(origin.east + f64::from(px), origin.north - f64::from(pz)) {
+            continue;
         }
         if d < opts.road && py < opts.min_height {
             continue;
@@ -1274,7 +1285,7 @@ mod tests {
         }
         fs::write(dir.join("raw.ply"), ply).unwrap();
         let opts = CleanOptions::default();
-        let got = clean(&dir, &dir.join("raw.ply"), &track, Some(&poses), &opts).unwrap();
+        let got = clean(&dir, &dir.join("raw.ply"), &track, Some(&poses), &[], &opts).unwrap();
         let out = fs::read(dir.join("splat.ply")).unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(got, (1, 2));
