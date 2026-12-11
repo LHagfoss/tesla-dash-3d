@@ -110,7 +110,11 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let tracks = load_tracks(&drive_dir.0);
-    let profile = build_profile(&path.points, &lanes, &tracks);
+    let mut profile = build_profile(&path.points, &lanes, &tracks);
+    // The one `tdash across` found takes its place.
+    if drive_dir.0.join(crate::across::FILE).is_file() {
+        profile.far_center.fill(None);
+    }
     let s = &profile.stats;
     if let Some(far_off) = s.median_far_offset_m {
         let med_str = s

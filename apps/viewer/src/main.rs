@@ -5,6 +5,7 @@
 // Bevy systems take their data as many typed parameters by design.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
+mod across;
 mod atlas;
 mod camera;
 mod car;
@@ -405,6 +406,7 @@ fn main() -> Result<()> {
         .insert_resource(real)
         .insert_resource(groundcam::FrontMasks::load(&args.drive))
         .add_plugins(walls::WallsPlugin::new(&args.drive))
+        .add_plugins(across::AcrossPlugin::new(&args.drive))
         .add_plugins(horizon::HorizonPlugin::new(&args.drive))
         .add_plugins((
             prefs::PrefsPlugin,
