@@ -19,6 +19,7 @@ mod layers;
 mod lights;
 mod models;
 mod objects;
+mod photo;
 mod plants;
 mod prefs;
 mod preview;
@@ -79,6 +80,13 @@ struct Args {
     /// With --shot: real seconds between frames, for the scene to settle
     #[arg(long, default_value_t = 1.0)]
     shot_gap: f32,
+    /// With --shot: how many pixels wide, at 16:9
+    #[arg(long, default_value_t = 1600)]
+    shot_width: u32,
+    /// With --shots: look from somewhere else each time, as a person
+    /// turning the view would
+    #[arg(long)]
+    shot_wander: bool,
     /// With --shot: which layer of the picture to save (see `layers.rs`)
     #[arg(long, value_enum, default_value_t = layers::Layer::All)]
     layer: layers::Layer,
@@ -86,6 +94,9 @@ struct Args {
     /// to `<shot's folder>/<name>.png`, without our own car
     #[arg(long, requires = "shot")]
     eyes: Option<PathBuf>,
+    /// Start with the view as a photograph (P switches it)
+    #[arg(long)]
+    photo: bool,
     /// With --shot: draw without a window (a machine with no display)
     #[arg(long, requires = "shot")]
     offscreen: bool,
@@ -130,6 +141,7 @@ struct Shot {
     base: f64,
     step: f64,
     clean: bool,
+    wander: bool,
     /// The list of `--eyes`, and which of it is on now.
     eyes: Vec<eyes::Eye>,
     now: u32,
@@ -199,6 +211,9 @@ fn shoot(
             if replay.t != want {
                 replay.t = want;
                 replay.jumped = true;
+                if shot.wander {
+                    rig.wander(k);
+                }
             }
         }
         if t > due {
@@ -398,7 +413,7 @@ fn main() -> Result<()> {
     let plugins = DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title,
-            resolution: (1600, 900).into(),
+            resolution: (args.shot_width, args.shot_width * 9 / 16).into(),
             // macOS: the scene runs under a see-through title bar,
             // which still drags the window.
             titlebar_transparent: true,
@@ -429,6 +444,7 @@ fn main() -> Result<()> {
         .add_plugins(walls::WallsPlugin::new(&args.drive))
         .add_plugins(across::AcrossPlugin::new(&args.drive))
         .add_plugins(horizon::HorizonPlugin::new(&args.drive))
+        .add_plugins(photo::PhotoPlugin::new(&args.drive, args.photo))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
@@ -476,6 +492,7 @@ fn main() -> Result<()> {
             base,
             step: args.shot_step,
             clean: args.shot_clean,
+            wander: args.shot_wander,
             eyes,
             now: 0,
         });

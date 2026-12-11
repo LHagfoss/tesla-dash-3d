@@ -166,6 +166,17 @@ impl Rig {
         self.idle = 0.0;
     }
 
+    /// The `k`th of an even spread of views around the car (`--shot-wander`).
+    pub fn wander(&mut self, k: u32) {
+        let spread = |step: f64, from: f32, to: f32| {
+            from + (to - from) * (f64::from(k) * step).fract() as f32
+        };
+        self.yaw = Smooth::new(spread(0.7549, -1.2, 1.2));
+        self.pitch = Smooth::new(spread(0.5698, 0.1, 0.8));
+        self.log_dist = Smooth::new(spread(0.6180, 9f32.ln(), 40f32.ln()));
+        self.idle = 0.0;
+    }
+
     fn reset(&mut self) {
         let view = if self.view == View::Orbit {
             View::Chase
