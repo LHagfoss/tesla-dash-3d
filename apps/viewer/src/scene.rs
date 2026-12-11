@@ -100,6 +100,10 @@ struct Headlight;
 #[derive(Component)]
 pub struct PathAhead;
 
+/// The ground under everything, in the photographed land's colour.
+#[derive(Component)]
+pub struct PhotoLand(pub Color);
+
 /// The drawn lane paint; hidden while the camera ground shows real paint.
 #[derive(Component)]
 pub struct LanePaint;
@@ -142,7 +146,7 @@ pub fn setup(
     let size = (hi - lo).max(Vec3::splat(1.0)) + Vec3::splat(4000.0);
     // The photographed land's colour, where there is one.
     let land = drive_dir.and_then(|d| crate::road::photo_land(&d));
-    commands.spawn((
+    let mut ground = commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(size.x, size.z))),
         MeshMaterial3d(materials.add(match land {
             Some([r, g, b]) => StandardMaterial {
@@ -163,6 +167,9 @@ pub fn setup(
         })),
         Transform::from_xyz(center.x, -0.03, center.z),
     ));
+    if let Some([r, g, b]) = land {
+        ground.insert(PhotoLand(Color::srgb_u8(r, g, b)));
+    }
 
     // Lane paint: dashed lines between the lanes, solid edge lines.
     let mut paint = Strips::default();

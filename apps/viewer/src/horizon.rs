@@ -3,7 +3,7 @@
 
 use crate::Replay;
 use crate::glass::Backdrop;
-use crate::scene::Look;
+use crate::scene::{Look, PhotoLand, world};
 use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
@@ -27,7 +27,9 @@ const DIR: &str = "stages/horizon";
 /// Half a side of the box it is hung on, past the edge of the land, metres.
 const FAR_M: f32 = 20_000.0;
 /// Rows of a picture, below its horizon, that show the land far off.
-const LAND_ROWS: std::ops::Range<usize> = 2..12;
+const LAND_ROWS: std::ops::Range<usize> = 2..16;
+/// How far round its colour is smoothed, degrees.
+const SOFT_DEG: f32 = 8.0;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -56,8 +58,16 @@ impl HorizonPlugin {
 
 #[derive(AsBindGroup, Asset, TypePath, Clone)]
 struct Far {
+    /// Elevation of the pictures' top and bottom rows (radians), how far the
+    /// second has come in, and whether it is laid on the ground.
     #[uniform(0)]
     span: Vec4,
+    /// Where the two were taken, on the ground (x, z, x, z).
+    #[uniform(5)]
+    from: Vec4,
+    /// The colour of the ground close by (linear).
+    #[uniform(6)]
+    land: Vec4,
     #[texture(1)]
     #[sampler(2)]
     here: Handle<Image>,
@@ -90,10 +100,21 @@ impl Material for Far {
 #[derive(Resource)]
 struct Pictures {
     span: Vec4,
-    /// When each was taken, and it, once loaded, with the land's colour.
-    list: Vec<(f64, Option<(Handle<Image>, Vec3)>)>,
+    /// When each was taken, and what it shows, once loaded.
+    list: Vec<(f64, Option<Seen>)>,
     decoded: Mutex<Receiver<(usize, Image, Vec3)>>,
-    dome: Option<Entity>,
+}
+
+#[derive(Component)]
+struct Dome;
+
+#[derive(Clone)]
+struct Seen {
+    picture: Handle<Image>,
+    /// The land's colour along the horizon (linear).
+    land: Vec3,
+    /// Where it was taken.
+    from: Vec3,
 }
 
 impl Plugin for HorizonPlugin {
@@ -153,7 +174,6 @@ impl Plugin for HorizonPlugin {
                 ),
                 list: found.pictures.iter().map(|p| (p.t_s, None)).collect(),
                 decoded: Mutex::new(decoded),
-                dome: None,
             })
             .add_systems(Update, show.after(crate::advance_clock));
     }
@@ -165,26 +185,36 @@ fn read(path: &Path, horizon: f32) -> anyhow::Result<(Image, Vec3)> {
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf)?;
     anyhow::ensure!(info.color_type == png::ColorType::Rgb, "not an RGB picture");
-    let rgba: Vec<u8> = buf[..info.buffer_size()]
+    let mut rgba: Vec<u8> = buf[..info.buffer_size()]
         .as_chunks::<3>()
         .0
         .iter()
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect();
-    let row = info.width as usize * 4;
-    let at = (horizon * info.height as f32) as usize;
-    let rows = LAND_ROWS.start + at..(LAND_ROWS.end + at).min(info.height as usize);
-    let land = &rgba[rows.start * row..rows.end * row];
-    let sum: Vec3 = land
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| {
-            let c = Color::srgb_u8(p[0], p[1], p[2]).to_linear();
-            Vec3::new(c.red, c.green, c.blue)
+    let (w, h) = (info.width as usize, info.height as usize);
+    let at = (horizon * h as f32) as usize;
+    let rows = LAND_ROWS.start + at..(LAND_ROWS.end + at).min(h);
+    let columns: Vec<Vec3> = (0..w)
+        .map(|x| {
+            let sum: Vec3 = rows
+                .clone()
+                .map(|y| {
+                    let p = &rgba[(y * w + x) * 4..][..3];
+                    let c = Color::srgb_u8(p[0], p[1], p[2]).to_linear();
+                    Vec3::new(c.red, c.green, c.blue)
+                })
+                .sum();
+            sum / rows.len().max(1) as f32
         })
-        .sum();
-    let land = sum / (land.len() / 4).max(1) as f32;
+        .collect();
+    let land = columns.iter().sum::<Vec3>() / w.max(1) as f32;
+    // The last row, never seen, carries the land's colour all round for the
+    // ground to take.
+    let reach = (SOFT_DEG / 360.0 * w as f32) as usize;
+    for (x, c) in soft(&columns, reach).iter().enumerate() {
+        let [r, g, b, _] = Color::linear_rgb(c.x, c.y, c.z).to_srgba().to_u8_array();
+        rgba[((h - 1) * w + x) * 4..][..3].copy_from_slice(&[r, g, b]);
+    }
     let mut image = Image::new(
         Extent3d {
             width: info.width,
@@ -202,6 +232,20 @@ fn read(path: &Path, horizon: f32) -> anyhow::Result<(Image, Vec3)> {
     Ok((image, land))
 }
 
+/// Smoothed all the way round, over so many either way.
+fn soft(ring: &[Vec3], reach: usize) -> Vec<Vec3> {
+    let n = ring.len();
+    let wide = 2 * reach + 1;
+    let mut sum: Vec3 = (0..wide).map(|k| ring[(k + n - reach % n) % n]).sum();
+    (0..n)
+        .map(|x| {
+            let here = sum / wide as f32;
+            sum += ring[(x + reach + 1) % n] - ring[(x + n - reach % n) % n];
+            here
+        })
+        .collect()
+}
+
 fn show(
     mut commands: Commands,
     replay: Res<Replay>,
@@ -211,52 +255,78 @@ fn show(
     mut materials: ResMut<Assets<Far>>,
     cam: Single<&GlobalTransform, (With<Camera3d>, Without<Backdrop>)>,
     mut fogs: Query<&mut DistanceFog>,
-    mut domes: Query<(&mut Transform, &MeshMaterial3d<Far>)>,
+    mut dome: Query<&mut Transform, With<Dome>>,
+    hung: Query<&MeshMaterial3d<Far>>,
+    ground: Query<(Entity, &PhotoLand), Without<MeshMaterial3d<Far>>>,
 ) {
     let new: Vec<(usize, Image, Vec3)> = match pics.decoded.lock() {
         Ok(d) => d.try_iter().collect(),
         Err(_) => return,
     };
     for (i, image, land) in new {
-        pics.list[i].1 = Some((images.add(image), land));
+        let from = world(&replay.track.at(pics.list[i].0));
+        let picture = images.add(image);
+        pics.list[i].1 = Some(Seen {
+            picture,
+            land,
+            from,
+        });
     }
-    let Some(((here, near), (ahead, next), mix)) = around(&pics.list, replay.t) else {
+    let Some((here, ahead, mix)) = around(&pics.list, replay.t) else {
         return;
     };
     // The land far off fades into what stands at its end, not into the sky.
-    let land = near.lerp(next, mix);
+    let land = here.land.lerp(ahead.land, mix);
     for mut fog in &mut fogs {
         fog.color = Color::linear_rgb(land.x, land.y, land.z);
     }
     let far = Far {
         span: pics.span.with_z(mix),
-        here,
-        ahead,
+        from: Vec4::new(here.from.x, here.from.z, ahead.from.x, ahead.from.z),
+        land: Vec4::ZERO,
+        here: here.picture,
+        ahead: ahead.picture,
     };
     let at = cam.translation();
-    let Some(dome) = pics.dome else {
-        let id = commands
-            .spawn((
+    match dome.single_mut() {
+        Ok(mut place) => place.translation = at,
+        Err(_) => {
+            commands.spawn((
+                Dome,
                 Mesh3d(meshes.add(Cuboid::from_length(2.0 * FAR_M))),
-                MeshMaterial3d(materials.add(far)),
+                MeshMaterial3d(materials.add(far.clone())),
                 Transform::from_translation(at),
                 NoFrustumCulling,
                 NotShadowCaster,
                 NotShadowReceiver,
-            ))
-            .id();
-        pics.dome = Some(id);
-        return;
-    };
-    let Ok((mut place, material)) = domes.get_mut(dome) else {
-        return;
-    };
-    place.translation = at;
-    let same = materials
-        .get(&material.0)
-        .is_some_and(|m| m.span == far.span && m.here == far.here && m.ahead == far.ahead);
-    if !same && let Some(mut m) = materials.get_mut(&material.0) {
-        *m = far;
+            ));
+        }
+    }
+    for (id, land) in &ground {
+        let c = land.0.to_linear();
+        let laid = Far {
+            span: far.span.with_w(1.0),
+            land: Vec4::new(c.red, c.green, c.blue, 1.0),
+            ..far.clone()
+        };
+        commands
+            .entity(id)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(MeshMaterial3d(materials.add(laid)));
+    }
+    for material in &hung {
+        let Some(was) = materials.get(&material.0) else {
+            continue;
+        };
+        let now = Far {
+            span: far.span.with_w(was.span.w),
+            land: was.land,
+            ..far.clone()
+        };
+        let same = was.span == now.span && was.here == now.here && was.ahead == now.ahead;
+        if !same && let Some(mut m) = materials.get_mut(&material.0) {
+            *m = now;
+        }
     }
 }
 
@@ -281,6 +351,17 @@ fn around<T: Clone>(list: &[(f64, Option<T>)], t: f64) -> Option<(T, T, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_are_smoothed_all_round() {
+        let mut ring = vec![Vec3::ZERO; 10];
+        ring[0] = Vec3::ONE;
+        let got: Vec<f32> = soft(&ring, 1).iter().map(|c| c.x * 3.0).collect();
+        for (x, v) in got.iter().enumerate() {
+            let want = if [9, 0, 1].contains(&x) { 1.0 } else { 0.0 };
+            assert!((v - want).abs() < 1e-4, "{got:?}");
+        }
+    }
 
     #[test]
     fn the_pictures_around_a_moment() {
