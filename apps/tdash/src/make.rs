@@ -122,7 +122,7 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
         },
         step(
             "cars",
-            3,
+            4,
             vec![file(BOXES), file(CAMS), file(POSES)],
             "stages/objects/tracks.json",
             &[
@@ -148,7 +148,7 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
         ),
         step(
             "road",
-            1,
+            2,
             vec![
                 From::Footage,
                 file(BOXES),
