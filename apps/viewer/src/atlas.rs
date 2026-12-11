@@ -25,8 +25,8 @@ use bevy::render::render_resource::{
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 const STAGE_DIR: &str = "stages/ground";
 const MANIFEST_FILE: &str = "ground.json";
@@ -34,8 +34,9 @@ const MANIFEST_FILE: &str = "ground.json";
 /// past the second distance, metres.
 const LOAD_M: f32 = 220.0;
 const DROP_M: f32 = 280.0;
-/// Decodes in flight at once.
-const IN_FLIGHT: usize = 6;
+/// Threads decoding tiles, and decodes asked for at once.
+const DECODERS: usize = 4;
+const IN_FLIGHT: usize = 16;
 /// Height above the road surface, metres; the coarse ground under it.
 const LIFT_M: f32 = 0.015;
 const WIDE_LIFT_M: f32 = 0.004;
@@ -165,24 +166,31 @@ fn setup(mut commands: Commands, mut pending: ResMut<Pending>, mut meshes: ResMu
     let (to_worker, jobs) = channel::<Key>();
     let (done, from_worker) = channel::<Decoded>();
     let dir = found.dir.clone();
-    std::thread::Builder::new()
-        .name("road-atlas".into())
-        .spawn(move || {
-            for key in jobs {
-                let path = dir
-                    .join(if key.2 { "wide" } else { "tiles" })
-                    .join(format!("{}_{}.png", key.0, key.1));
-                match decode(&path) {
-                    Ok((size, data, levels)) => {
-                        if done.send((key, size, data, levels)).is_err() {
-                            break;
+    let jobs = Arc::new(Mutex::new(jobs));
+    for _ in 0..DECODERS {
+        let (jobs, done, dir) = (jobs.clone(), done.clone(), dir.clone());
+        std::thread::Builder::new()
+            .name("road-atlas".into())
+            .spawn(move || {
+                loop {
+                    let Some(key) = jobs.lock().ok().and_then(|j| j.recv().ok()) else {
+                        break;
+                    };
+                    let path = dir
+                        .join(if key.2 { "wide" } else { "tiles" })
+                        .join(format!("{}_{}.png", key.0, key.1));
+                    match decode(&path) {
+                        Ok((size, data, levels)) => {
+                            if done.send((key, size, data, levels)).is_err() {
+                                break;
+                            }
                         }
+                        Err(e) => warn!("road atlas: {}: {e}", path.display()),
                     }
-                    Err(e) => warn!("road atlas: {}: {e}", path.display()),
                 }
-            }
-        })
-        .expect("spawning the atlas loader");
+            })
+            .expect("spawning an atlas loader");
+    }
     let mesh = meshes.add(tile_mesh(found.tile_m));
     let root = commands
         .spawn((

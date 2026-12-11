@@ -12,6 +12,9 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 png = "0.18"
+# JPEG strips for scrubbing; Bevy brings the same versions.
+zune-core = "0.5"
+zune-jpeg = "0.5"
 bevy = { workspace = true, features = ["3d", "ui"] }
 # Splats of the surroundings (M5); only what the viewer needs: PLY input,
 # GPU and CPU sorting, no viewer UI or web assets.
@@ -20,7 +23,7 @@ bevy_gaussian_splatting = { version = "=9.0.1", default-features = false, featur
     "io_ply",
     "planar",
     "buffer_storage",
-    "sh3",
+    "sh1",
     "sort_radix",
     "sort_rayon",
     "sort_std",

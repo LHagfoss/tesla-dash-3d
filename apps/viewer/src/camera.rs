@@ -327,7 +327,9 @@ fn rig(
     if snap {
         rig.heading = heading;
     } else {
-        rig.heading += wrap(heading - rig.heading) * ease(4.0, dt);
+        // Through a jump it keeps up with the car, however it turns.
+        let rate = if replay.goal.is_some() { 14.0 } else { 4.0 };
+        rig.heading += wrap(heading - rig.heading) * ease(rate, dt);
     }
     let k = if snap { 1.0 } else { ease(12.0, dt) };
     rig.yaw.step(k);
