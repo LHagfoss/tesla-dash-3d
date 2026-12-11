@@ -124,3 +124,34 @@ cars: this time the Mac rendered (107 min, `QUIET_DUTY=55`) and the L4 only
 polished (`scripts/colab/polish.sh`). 91 min of L4, **3.9 credits** (it waited
 for the Mac's frames at times); laying the cars over on the Mac 3 min a piece.
 Flicker of the first piece 1.36, as before.
+
+## Our own model, live (2026-12-11)
+
+Decision 0006. Pairs: 2,678 of what we draw and what a camera really took
+from there; and 1,570 chase views, which have no photograph. `scripts/colab/`:
+
+- `train.py` teaches Difix (LoRA, 291 places) with the pairs, and on chase
+  views with judges that know what a photograph looks like. Off from the
+  photograph on the 30 s held back (LPIPS): the drawing 0.421, plain Difix
+  0.513, **ours 0.383**.
+- `student.py` teaches `Quick`, 9.8 million numbers, to do the same to chase
+  views, steadily: 4,300 steps in 15 min on an A100.
+
+On the M5 Pro's GPU **19 ms a picture** (1024x576; the Neural Engine takes
+70): 35 to 40 a second in the viewer (P, or `--photo`). Change from frame to
+frame 1.26 times the drawing's own (Difix alone 1.47). 13.9 credits in all,
+failures included.
+
+What went wrong on the way:
+
+- Judges alone: photographic, but lane dashes faded and the road went green.
+- Held hard to the drawing: copied it, blur and all. Held to what plain Difix
+  makes of the chase view, it came right.
+- The teacher tints bands of road teal and pink; the student is shown its
+  pictures with the drawing's broad colours put back.
+- Core ML's cache goes by the model file's name: the untaught model kept
+  running under the taught one's name. `crates/live` keys it by content now.
+
+Not better yet: cars still look like models, trees our splats smear stay
+smeared, and a wet-looking ground can appear where the splats are dark.
+`cargo run --release -p tdash-live --example film` puts a film through it.

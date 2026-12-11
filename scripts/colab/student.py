@@ -16,15 +16,25 @@ import lpips
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from common import Judge, Net, auto, cut, film, half, put
+from common import Judge, Net, auto, blur, cut, film, half, put
 from PIL import Image
 from quick import Quick, export
 
 DATA, DIFIX, PARTS, OUT, HOURS = *sys.argv[1:5], float(sys.argv[5])
 LOT = 8
-PIXEL, LOOKS, REAL = 1.0, 1.0, 0.15
+PIXEL, LOOKS, REAL, STEADY = 1.0, 1.0, 0.15, 2.0
 torch.backends.cudnn.benchmark = True
 torch.manual_seed(1), random.seed(1)
+
+
+
+def toned(made, drawn):
+    """The slow model's detail in the drawing's broad colours: it has
+    a habit of tinting whole bands of the road brown or green."""
+    off = blur(made.float(), 10) - blur(drawn.float(), 10)
+    grey = off.mean(1, keepdim=True)
+    return made - (off - grey) - 0.5 * blur(grey, 10)
+
 
 chase = film(DATA, "chase")
 # 30 s are held back, whatever the rate: chase.json says the moments.
@@ -39,12 +49,12 @@ else:
     begun = time.time()
     with torch.no_grad(), auto():
         for i in range(len(chase)):
-            good[i] = net(put([chase[i]])).clamp(-1, 1).add(1).mul(127.5).round().byte()[0].cpu()
+            x = put([chase[i]])
+            good[i] = toned(net(x), x).clamp(-1, 1).add(1).mul(127.5).round().byte()[0].cpu()
     del net
     torch.cuda.empty_cache()
     torch.save(good, f"{OUT}/taught.pt")
     print(f"the slow model's {len(chase)} pictures: {(time.time() - begun) / len(chase):.2f} s each", flush=True)
-real = film(DATA, "real")
 
 net = Quick().cuda().to(memory_format=torch.channels_last)
 soft = Quick().cuda().eval().requires_grad_(False)
@@ -94,13 +104,19 @@ while time.time() - begun < HOURS * 3600:
     y = y.float()
     few = slice(0, 4)
     with auto():
-        parts = {"pixel": PIXEL * (y - g).abs().mean(), "looks": LOOKS * (sees(y, g).mean() + 0.5 * sees(half(y), half(g)).mean())}
+        # The same street a few pixels further on must look the same, or it
+        # shimmers when we drive.
+        by = (random.randrange(1, 24), random.randrange(-23, 24))
+        moved = net(torch.roll(x[few], by, (2, 3)).to(memory_format=torch.channels_last))
+        inside = (..., slice(64, -64), slice(64, -64))
+        off = (moved.float() - torch.roll(y[few], by, (2, 3)))[inside].abs().mean()
+        parts = {"steady": STEADY * off, "pixel": PIXEL * (y - g).abs().mean(), "looks": LOOKS * (sees(y, g).mean() + 0.5 * sees(half(y), half(g)).mean())}
         judge.requires_grad_(False)
         parts["real"] = REAL * sum(-s.mean() for s in judge(y[few])) / 5
         for p in tell:
             p.requires_grad_(True)
     opt.zero_grad(set_to_none=True)
-    (parts["pixel"] + parts["looks"] + min(1, max(0, step - 1000) / 1000) * parts["real"]).float().backward()
+    (parts["steady"] + parts["pixel"] + parts["looks"] + min(1, max(0, step - 1000) / 1000) * parts["real"]).float().backward()
     nn.utils.clip_grad_norm_(net.parameters(), 1.0)
     opt.step()
     if step > 800:

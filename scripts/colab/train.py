@@ -2,7 +2,7 @@
 the pairs of scripts/pairs.sh to turn the drawn street and cars into what the
 cameras saw.
 
-  train.py <data> <difix folder> <out> <hours>
+  train.py <data> <difix folder> <out> <hours> [teacher.pt to go on from]
 
 Writes sheets to look at (`look-*.jpg`: held-back views drawn, made, real;
 then chase views drawn, made) and the trained parts (`teacher.pt`)."""
@@ -18,13 +18,18 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from common import Judge, Net, auto, blur, cut, film, fine, half, put, spoil
+from common import Judge, Net, auto, blur, cut, film, fine, half, lines, put, spoil
 from PIL import Image
 
 DATA, DIFIX, OUT, HOURS = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
 PAIRS, CHASES = 3, 2
 # How much each thing counts.
-TONE, PIXEL, LOOKS, REAL, CHASE_REAL, CHASE_LOOKS = 2.0, 0.3, 1.0, 0.4, 0.3, 0.8
+TONE, PIXEL, LOOKS, REAL, CHASE_REAL, CHASE_LOOKS = 2.0, 0.3, 1.0, 0.4, 0.25, 1.0
+# From behind the car there is no photograph to learn from: it stays near
+# what Difix made of it, which is crisp, with the colours and the lane
+# markings of the drawing. (Held to the drawing itself it only copies it;
+# not held at all it smears our car and drops the lane markings.)
+CHASE_TONE, CHASE_LINES = 1.0, 0.6
 torch.backends.cudnn.benchmark = True
 torch.manual_seed(1), random.seed(1)
 os.makedirs(OUT, exist_ok=True)
@@ -46,6 +51,12 @@ print(f"{len(kept)} pairs, {len(best)} of them sharp, {len(held)} held back, {le
 
 
 net = Net(DIFIX).cuda()
+before = torch.empty_like(chase)
+with torch.no_grad(), auto():
+    for i in chase_kept:
+        before[i] = net(put([chase[i]])).clamp(-1, 1).add(1).mul(127.5).round().byte()[0].cpu()
+print("Difix's chase views made", flush=True)
+net.go_on(*sys.argv[5:6])
 judge = Judge().cuda()
 sees = lpips.LPIPS(net="vgg", verbose=False).cuda().requires_grad_(False)
 learn = [p for p in net.parameters() if p.requires_grad]
@@ -94,10 +105,11 @@ while time.time() - begun < HOURS * 3600:
     lot = [cut((ours, real, mask), random.choice(kept)) for _ in range(PAIRS)]
     x, r, m = (put([l[k] for l in lot]) for k in range(3))
     m = (m + 1) / 2
-    far = put([cut((chase,), random.choice(chase_kept))[0] for _ in range(CHASES)])
+    lot = [cut((chase, before), random.choice(chase_kept)) for _ in range(CHASES)]
+    far, sharp = (put([l[k] for l in lot]) for k in range(2))
     photo = put([cut((real,), random.choice(best))[0] for _ in range(CHASES)])
     if random.random() < 0.5:
-        x, r, m, far = x.flip(3), r.flip(3), m.flip(3), far.flip(3)
+        x, r, m, far, sharp = (v.flip(3) for v in (x, r, m, far, sharp))
     drawn = torch.cat([spoil(x), far])
     with auto():
         made = net(drawn)
@@ -109,7 +121,9 @@ while time.time() - begun < HOURS * 3600:
             "tone": TONE * (blur(y, 8) - blur(r, 8)).abs().mean(),
             "pixel": PIXEL * (y - r).abs().mean(),
             "looks": LOOKS * (sees(y, r).mean() + sees(half(y), half(r)).mean()),
-            "stay": CHASE_LOOKS * sees(half(c), half(far)).mean(),
+            "stay": CHASE_LOOKS * sees(c, sharp).mean(),
+            "hue": CHASE_TONE * (blur(c, 8) - blur(far, 8)).abs().mean(),
+            "lines": CHASE_LINES * lines(c, far),
         }
         judge.requires_grad_(False)
         says = judge(torch.cat([y, c]))
@@ -117,7 +131,7 @@ while time.time() - begun < HOURS * 3600:
         for p in tell:
             p.requires_grad_(True)
     opt.zero_grad(set_to_none=True)
-    warm = min(1, step / 500)
+    warm = min(1, step / 200)
     (sum(v for k, v in parts.items() if k != "real") + warm * parts["real"]).float().backward()
     nn.utils.clip_grad_norm_(learn, 1.0)
     opt.step()

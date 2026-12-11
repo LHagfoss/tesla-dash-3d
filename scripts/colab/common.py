@@ -64,6 +64,10 @@ class Net(Difix):
                                           "conv_in", "conv_out", "upsamplers.0.conv"))
         self.skips = nn.ParameterList(nn.Parameter(s.detach().float()) for s in self.skips)
         print(f"{n} + {d} places that learn", flush=True)
+        self.go_on(parts)
+
+    def go_on(self, parts=None):
+        """With what it learned before."""
         if parts:
             lost = self.load_state_dict(torch.load(parts, weights_only=True), strict=False).unexpected_keys
             assert not lost, lost
@@ -128,6 +132,16 @@ def blur(x, s):
     k = (k / k.sum()).view(1, 1, 1, -1).repeat(x.shape[1], 1, 1, 1)
     x = F.conv2d(F.pad(x, (r, r, 0, 0), "replicate"), k, groups=x.shape[1])
     return F.conv2d(F.pad(x, (0, 0, r, r), "replicate"), k.transpose(2, 3), groups=x.shape[1])
+
+
+def lines(made, drawn):
+    """How far off the clear edges of a drawing are in what was made of it."""
+    edges = []
+    for x in (made, drawn):
+        x = blur(x.float().mean(1, keepdim=True), 1)
+        edges.append(torch.cat([(x[..., 1:, 1:] - x[..., :-1, 1:]), (x[..., 1:, 1:] - x[..., 1:, :-1])], 1))
+    much = (edges[1].abs().amax(1, keepdim=True) / 0.12).clamp(0, 1) ** 2
+    return (much * (edges[0] - edges[1]).abs()).sum() / (much.sum() + 100) * 10
 
 
 def patchy(x, cells=6, lean=0.0):
