@@ -29,6 +29,7 @@ use tdash_core::{Camera, Drive, save};
 use tdash_perceive::objects::RIG_FILE;
 use tdash_perceive::rig::Fitted;
 
+pub mod across;
 pub mod ground;
 pub mod horizon;
 pub mod lights;
@@ -944,6 +945,10 @@ impl Default for CleanOptions {
 
 /// Nothing this low is kept past a wall, metres.
 const PAST_WALL_M: f32 = 2.5;
+/// Nor this low on the road across the median, where the ground shows none
+/// ([`across`]); the side of the cells in which that is kept, metres.
+const ACROSS_TOP_M: f32 = 2.0;
+const ACROSS_CELL_M: f64 = 0.5;
 
 /// Filters a trained splat (Brush's PLY, all-float properties) and brings it
 /// down to the flat road the rest of the scene stands on, into the
@@ -954,9 +959,11 @@ pub fn clean(
     track: &Track,
     poses: Option<&tdash_calib::Poses>,
     walls: &[walls::Wall],
+    across: &across::Across,
     opts: &CleanOptions,
 ) -> Result<(usize, usize)> {
-    let past = ground::Past::of(walls.iter());
+    let past = ground::Past::of(walls.iter(), &[]);
+    let road_across = across.cells(ACROSS_CELL_M);
     let origin: Origin = serde_json::from_slice(&fs::read(window.join(ORIGIN_FILE))?)?;
     let road = poses
         .and_then(|p| p.window(origin.from + origin.secs / 2.0))
@@ -1056,6 +1063,17 @@ pub fn clean(
         let low = py < PAST_WALL_M;
         if low && past.at(origin.east + f64::from(px), origin.north - f64::from(pz)) {
             continue;
+        }
+        // On the road across the median, as on our own.
+        if py < ACROSS_TOP_M {
+            let cell = |v: f64| (v / ACROSS_CELL_M).floor() as i32;
+            let at = (
+                cell(origin.east + f64::from(px)),
+                cell(origin.north - f64::from(pz)),
+            );
+            if road_across.contains(&at) {
+                continue;
+            }
         }
         if d < opts.road && py < opts.min_height {
             continue;
@@ -1285,7 +1303,16 @@ mod tests {
         }
         fs::write(dir.join("raw.ply"), ply).unwrap();
         let opts = CleanOptions::default();
-        let got = clean(&dir, &dir.join("raw.ply"), &track, Some(&poses), &[], &opts).unwrap();
+        let got = clean(
+            &dir,
+            &dir.join("raw.ply"),
+            &track,
+            Some(&poses),
+            &[],
+            &across::Across::default(),
+            &opts,
+        )
+        .unwrap();
         let out = fs::read(dir.join("splat.ply")).unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(got, (1, 2));

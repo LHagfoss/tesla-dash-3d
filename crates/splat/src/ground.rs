@@ -20,6 +20,7 @@
 //! `[i, i+1) * TILE_M` and north `[j, j+1) * TILE_M`; row 0 is its north
 //! edge, column 0 its west edge.
 
+use crate::across::{self, Post};
 use crate::relief::{Heights, Relief, Shadow};
 use crate::walls::{self, Canvas, Wall};
 use crate::{read_detections, write_png};
@@ -133,6 +134,9 @@ const PAST_M: std::ops::Range<f64> = 0.6..80.0;
 /// drives on the right: the coarse ground stays over that far, then fades.
 /// Past its right side there is none at all: what shows is the land far off.
 const PAST_LEFT_M: std::ops::Range<f64> = 24.0..30.0;
+/// Unless it is known, this near to the wall, from the cars on it
+/// ([`crate::across`]), metres.
+const ACROSS_M: f32 = 40.0;
 /// What such a cell counts for in the coarse ground.
 const PAST_SURE: f32 = 0.01;
 /// Side of the cells in which what lies past a wall is kept, metres.
@@ -322,7 +326,11 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         eprintln!("ground: {} stretches of wall", canvases.len());
     }
 
-    let past = Past::of(canvases.iter().map(|c| &c.wall));
+    let cars = across::cars(drive_dir).unwrap_or_default();
+    let past = Past::of(
+        canvases.iter().map(|c| &c.wall),
+        &across::find(track, &cars),
+    );
 
     let started = Instant::now();
     let mut tiles: HashMap<(i32, i32), Tile> = HashMap::new();
@@ -972,12 +980,18 @@ fn tile_distance(key: &(i32, i32), pose: &Pose) -> f64 {
 pub(crate) struct Past(HashMap<(i32, i32), f32>);
 
 impl Past {
-    pub(crate) fn of<'a>(walls: impl Iterator<Item = &'a Wall>) -> Past {
+    pub(crate) fn of<'a>(walls: impl Iterator<Item = &'a Wall>, across: &[Vec<Post>]) -> Past {
         let mut cells = HashMap::new();
         for wall in walls {
+            // The road over there is known: that is drawn, and no more.
+            let known = wall.left
+                && wall.posts.first().is_some_and(|w| {
+                    let far = |p: &Post| (p.near[0] - w[0]).hypot(p.near[1] - w[1]);
+                    across.iter().flatten().any(|p| far(p) < ACROSS_M)
+                });
             let mut back = PAST_M.start;
             while back < PAST_M.end {
-                let stays = if wall.left {
+                let stays = if wall.left && !known {
                     let fade = PAST_LEFT_M.end - PAST_LEFT_M.start;
                     ((PAST_LEFT_M.end - back) / fade).clamp(0.0, 1.0) as f32
                 } else {
@@ -1236,7 +1250,7 @@ fn asphalt(c: [f32; 3]) -> [f32; 3] {
 
 /// From nothing for greys to one for grass and paint; the darker, the less
 /// colour it takes.
-fn colourful(c: [f32; 3]) -> f32 {
+pub(crate) fn colourful(c: [f32; 3]) -> f32 {
     let luma = luma(c);
     let chroma = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
     // Blue in the dark is the sky's on a shadowed road.
@@ -1258,7 +1272,7 @@ fn luma(c: [f32; 3]) -> f32 {
     (c[0] + 2.0 * c[1] + c[2]) / 4.0
 }
 
-fn ramp(v: f32, [from, to]: [f32; 2]) -> f32 {
+pub(crate) fn ramp(v: f32, [from, to]: [f32; 2]) -> f32 {
     ((v - from) / (to - from)).clamp(0.0, 1.0)
 }
 
@@ -1371,7 +1385,7 @@ mod tests {
             posts: (0..17).map(|k| [2.0, k as f32, 0.9]).collect(),
             left: false,
         };
-        let past = Past::of([wall].iter());
+        let past = Past::of([wall].iter(), &[]);
         let cell = |east: f64, north: f64| {
             let px = WIDE.px as f64;
             let at = |v: f64| ((v / TILE_M).rem_euclid(1.0) * px) as usize;
