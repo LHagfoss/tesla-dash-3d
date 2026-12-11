@@ -124,7 +124,7 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
         },
         step(
             "cars",
-            5,
+            6,
             vec![file(BOXES), file(CAMS), file(POSES)],
             "stages/objects/tracks.json",
             &[
