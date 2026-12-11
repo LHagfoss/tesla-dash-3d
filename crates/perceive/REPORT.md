@@ -319,5 +319,11 @@ front camera:
 - A vehicle drawing ahead of us left our side too late: it stayed glued to
   where the side cameras last had it.
 
+- Oncoming cars on the far carriageway are past within a second; those tracks
+  were dropped as noise (under 1.5 s). At 0.8 s, 21 more cars show and the
+  sure boxes with no car fall from 6.7 to 5.8 %, with no more ghosts. Tried
+  and dropped: starting them at an oncoming speed (6.6 %, more ghosts), 0.6 s
+  (one car through us), and 1.0 s for everyone (5.4 %, ghosts up).
+
 Left: short doubles of cars that stop beside us (one police car at 184 s),
 and a few bushes and rails taken for vehicles.

@@ -107,6 +107,9 @@ const MIN_HITS: usize = 4;
 /// half pops in and out of the scene and is mostly a misplaced box.
 const MIN_HITS_MOVING: usize = 6;
 const MIN_SPAN_MOVING_S: f64 = 1.5;
+/// Oncoming ones at least this fast, m/s, are past in less.
+const COMING_MPS: f64 = 8.0;
+const MIN_SPAN_COMING_S: f64 = 0.8;
 /// Squared Mahalanobis gate (2 dof, 99.97 %).
 const GATE: f64 = 16.0;
 /// And its range may differ from the track's by this much, metres and share
@@ -474,15 +477,17 @@ impl Tracker {
         let mut out = Vec::new();
         for o in done {
             let span = o.steps.last().map_or(0.0, |s| s.t) - o.steps[0].t;
+            let smooth = rts(&o.steps);
             let (hits, min_span) = if o.votes[0].0.is_prop() {
                 (MIN_HITS, 0.5)
+            } else if road_speed(&o.steps, &smooth) < -COMING_MPS {
+                (MIN_HITS_MOVING, MIN_SPAN_COMING_S)
             } else {
                 (MIN_HITS_MOVING, MIN_SPAN_MOVING_S)
             };
             if o.steps.len() < hits || span < min_span {
                 continue;
             }
-            let smooth = rts(&o.steps);
             // Range checks use road users only: furniture is placed from
             // its size alone, with looser priors.
             let prop = o.votes[0].0.is_prop();
@@ -571,6 +576,16 @@ impl Tracker {
         let out = dedupe(out);
         (out, res)
     }
+}
+
+/// How fast a track usually goes along the road, our way.
+fn road_speed(steps: &[Step], smooth: &[[f64; 4]]) -> f64 {
+    let speeds: Vec<f64> = steps
+        .iter()
+        .zip(smooth)
+        .map(|(s, x)| x[2] * s.road.sin() + x[3] * s.road.cos())
+        .collect();
+    median64(&speeds).unwrap_or(0.0)
 }
 
 /// Pieces of one object's track that a camera hand-off or a missed box
@@ -1390,6 +1405,20 @@ mod tests {
             "{mid:?}"
         );
         assert!((mid.heading.abs() - std::f64::consts::PI).abs() < 0.2);
+    }
+
+    #[test]
+    fn an_oncoming_car_needs_less_time() {
+        let seen = |speed: f64| {
+            let mut tr = Tracker::default();
+            for k in 0..7 {
+                let t = k as f64 * 0.16;
+                tr.frame(&away(t), &[meas(t, 3.0, 100.0 + speed * t)]);
+            }
+            tr.finish(&Track::default(), 1).0.len()
+        };
+        assert_eq!(seen(-20.0), 1);
+        assert_eq!(seen(0.0), 0);
     }
 
     #[test]
