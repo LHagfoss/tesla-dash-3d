@@ -354,3 +354,29 @@ front camera:
   were 19 %, and are 1.5 %.
 
 Left: a few bushes and rails taken for vehicles.
+
+## Only what the cameras show (2026-12-11)
+
+The user still saw cars in our lane driving at us with nothing on the
+cameras, though `tdash cars` found few ghosts: it took any box of about the
+right direction for any car. Now each box stands for one car at most
+(`backing` in `src/audit.rs`, `TDASH_BACKING=<csv> tdash cars` writes it out),
+and what no box backs up is cut from the tracks (`prune`):
+
+| | Before | After |
+|---|---|---|
+| Car time within 45 m that no camera backs up | 54.5 s | 32 s |
+| Unbacked at 0-10 / 10-20 / 20-30 / 30-40 m | 0.2 / 1.9 / 1.8 / 2.8 % | 0 / 0.8 / 1.1 / 1.7 % |
+| Sure boxes with no car | 5.0 % | 5.5 % |
+| Tracks | 662 | 636 |
+
+- Cars towards us in our lane, right of it, or in a lane others drive our
+  way in are cut (`wrong_way`): at the light (49-65 s) oncoming cars seen
+  only through the gap between two waiting cars came down that gap at us.
+- Cars that cross our road just ahead of us at speed are two cars, one on
+  either side (`cuts_across`): 515, at 87 s.
+- The viewer drew a car 0.5 s past where it was last seen, 13 m for an
+  oncoming one; 0.2 s now. Zoomed in, the view no longer goes through one.
+
+Checked against all six cameras, not only the front one: the dark SUV beside
+us at 48-90 s and the white pickup behind us are real.

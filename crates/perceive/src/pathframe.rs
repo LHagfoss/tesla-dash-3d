@@ -52,7 +52,7 @@ impl PathFrame {
     }
 
     /// Where the ego car was along its path at `t`.
-    fn s_of(&self, t: f64) -> f64 {
+    pub fn s_of(&self, t: f64) -> f64 {
         let i = self.times.partition_point(|&x| x <= t);
         self.s_at
             .get(i.saturating_sub(1))

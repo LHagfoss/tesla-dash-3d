@@ -20,13 +20,13 @@ use tdash_core::track::{Pose, angle_diff_deg};
 
 /// Show a track this long before its first and after its last point,
 /// coasting at its speed there.
-const EDGE_S: f64 = 0.5;
+const EDGE_S: f64 = 0.2;
 /// Ease a stand-in in or out over this duration at track ends and gaps.
-const FADE_S: f64 = 0.5;
+const FADE_S: f64 = 0.2;
 /// Speed at a track's end is taken over this long, seconds.
 const COAST_FIT_S: f64 = 0.5;
 /// Hide a track across gaps longer than this between points.
-const GAP_S: f64 = 1.5;
+const GAP_S: f64 = 1.3;
 /// Nominal dimensions of `car::SALOON` (length, width, height) in metres.
 const SALOON_SIZE: (f32, f32, f32) = (4.72, 1.85, 1.44);
 /// Nominal height of the `Small` stand-in capsule (`Capsule3d::new(0.25, 1.2)`).
@@ -597,6 +597,7 @@ fn draw(
     mut objects: ResMut<Objects>,
     mut pool: Query<(Entity, &Pooled, &mut Transform, &mut Visibility)>,
     props: Query<&Parts>,
+    eye: Query<&GlobalTransform, With<Camera3d>>,
     mut part_tf: Query<&mut Transform, Without<Pooled>>,
     bodies: Query<&Bodywork>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -677,6 +678,15 @@ fn draw(
             Kind::Model(m) => Vec3::splat((size.0 / objects.models[*m]).clamp(0.9, 1.15) * ease),
             _ => stand_in_scale(*class, *size, *ease),
         };
+        // Zoomed in, the view is down among the cars behind us: not through
+        // the inside of one.
+        let in_the_way = eye.iter().any(|g| {
+            let d = g.translation() - tf.translation;
+            d.y < size.2 + 1.0 && d.xz().length() < size.0 / 2.0 + 1.5
+        });
+        if in_the_way && !class.is_prop() {
+            continue;
+        }
         *vis = Visibility::Inherited;
         let Ok(parts) = props.get(e) else {
             continue;
@@ -758,26 +768,26 @@ mod tests {
             points: vec![pt(10.0), pt(11.0), pt(12.0), pt(15.0), pt(16.0)],
         };
         // Before start edge: hidden.
-        assert!(sample(&tr, 9.49).is_none());
-        // Mid fade-in (start edge 9.5, +0.25 s = half of 0.5 s fade),
+        assert!(sample(&tr, 9.79).is_none());
+        // Mid fade-in (start edge 9.8, +0.1 s = half of 0.2 s fade),
         // already driving at the track's 10 m/s.
-        let (p_in, f_in) = sample(&tr, 9.75).unwrap();
+        let (p_in, f_in) = sample(&tr, 9.9).unwrap();
         assert!((f_in - 0.5).abs() < 1e-4, "fade in {f_in}");
-        assert!((p_in.north - 97.5).abs() < 1e-6, "coasting in {p_in:?}");
+        assert!((p_in.north - 99.0).abs() < 1e-6, "coasting in {p_in:?}");
         // Steady middle of first segment.
         let (_, f_mid) = sample(&tr, 11.0).unwrap();
         assert!((f_mid - 1.0).abs() < 1e-4);
-        // Mid fade-out into gap (end edge 12.5, -0.25 s = 12.25), still
+        // Mid fade-out into gap (end edge 12.2, -0.1 s = 12.1), still
         // driving on.
-        let (p_out, f_gap_out) = sample(&tr, 12.25).unwrap();
+        let (p_out, f_gap_out) = sample(&tr, 12.1).unwrap();
         assert!((f_gap_out - 0.5).abs() < 1e-4, "gap fade out {f_gap_out}");
-        assert!((p_out.north - 122.5).abs() < 1e-6, "coasting out {p_out:?}");
+        assert!((p_out.north - 121.0).abs() < 1e-6, "coasting out {p_out:?}");
         // Inside gap: hidden.
         assert!(sample(&tr, 13.5).is_none());
-        // Mid fade-in after gap (start edge 14.5, +0.25 s = 14.75).
-        let (_, f_gap_in) = sample(&tr, 14.75).unwrap();
+        // Mid fade-in after gap (start edge 14.8, +0.1 s = 14.9).
+        let (_, f_gap_in) = sample(&tr, 14.9).unwrap();
         assert!((f_gap_in - 0.5).abs() < 1e-4, "gap fade in {f_gap_in}");
         // After end edge: hidden.
-        assert!(sample(&tr, 16.51).is_none());
+        assert!(sample(&tr, 16.21).is_none());
     }
 }

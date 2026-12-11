@@ -183,6 +183,17 @@ const SWEEP_TO: f64 = 65.0 * std::f64::consts::PI / 180.0;
 /// Lane width vehicles are settled into, metres (US highway lanes are
 /// 3.66 m; our placements put the next lanes 3.8 to 4 m out).
 const LANE_M: f64 = 3.7;
+/// A car on the other side of our road, this far from our path, within this
+/// long of crossing it.
+const CROSS_M: f64 = 4.0;
+const CROSS_S: f64 = 2.5;
+/// No traffic comes towards us this near our path, left of it positive.
+const OUR_SIDE_M: (f64, f64) = (-8.0, 2.0);
+/// Lanes to the left of ours that others may drive our way in, seen to
+/// within this long.
+const OUR_LANES_M: std::ops::Range<f64> = 2.0..8.5;
+const OUR_LANES_S: f64 = 15.0;
+const COMING_AT_MPS: f64 = 3.0;
 /// Lanes either side of ours that pull.
 const LANE_MAX: f64 = 3.0;
 /// Only tracks heading (median) within this of our path's direction are
@@ -606,7 +617,7 @@ impl Tracker {
                     .map(|h| size_from_height(class, h))
             };
             if class.family() == Class::Car.family() {
-                if sweeps(&points, &frame) {
+                if sweeps(&points, &frame) || cuts_across(&points, &frame) {
                     continue;
                 }
                 settle_in_lane(&mut points, &frame);
@@ -621,6 +632,7 @@ impl Tracker {
                 points,
             });
         }
+        wrong_way(&mut out, &frame);
         let out = dedupe(out);
         (out, res)
     }
@@ -1140,6 +1152,89 @@ fn sweeps(points: &[TrackPoint], frame: &PathFrame) -> bool {
         }
     }
     moving > 0 && slant * 2 > moving
+}
+
+/// Whether a car crosses our road from side to side where we are about to
+/// drive, or have just driven, at speed. Nothing does: it is two parked or
+/// passing cars, one on either side, followed as one.
+fn cuts_across(points: &[TrackPoint], frame: &PathFrame) -> bool {
+    let at: Vec<(f64, f64, f64)> = points
+        .iter()
+        .filter_map(|p| {
+            let l = frame.locate(p.t_s, p.east, p.north)?;
+            Some((p.t_s, l.left, l.s))
+        })
+        .collect();
+    at.windows(2).any(|w| {
+        let (a, b) = (w[0], w[1]);
+        if a.1 * b.1 > 0.0 {
+            return false;
+        }
+        // Off the road on one side within a moment, and on the other.
+        let side = |sign: f64| {
+            at.iter()
+                .any(|q| (q.0 - a.0).abs() < CROSS_S && q.1 * sign > CROSS_M)
+        };
+        let ours = frame.s_of(a.0);
+        let speed = (frame.s_of(a.0 + 0.5) - frame.s_of(a.0 - 0.5)).max(0.0);
+        let ahead = a.2 - ours;
+        speed > 5.0 && side(1.0) && side(-1.0) && (-speed..3.0 * speed).contains(&ahead)
+    })
+}
+
+/// Cuts out the moments a car comes towards us in our lane, to its right,
+/// or in a lane on its left that others drive our way in: traffic keeps to
+/// its own side. What comes there is a box far off whose range is wrong, a
+/// car seen through the gap between two others, or two cars taken for one.
+fn wrong_way(tracks: &mut Vec<ObjectTrack>, frame: &PathFrame) {
+    // Each point's time, distance ahead of us, left offset, speed our way.
+    let seen: Vec<Vec<Option<[f64; 4]>>> = tracks
+        .iter()
+        .map(|t| {
+            let p = &t.points;
+            let car = t.class.family() == Class::Car.family();
+            (0..p.len())
+                .map(|i| {
+                    let q = &p[i];
+                    let l = frame.locate(q.t_s, q.east, q.north).filter(|_| car)?;
+                    let (a, b) = (&p[i.saturating_sub(2)], &p[(i + 2).min(p.len() - 1)]);
+                    let dt = (b.t_s - a.t_s).max(1e-3);
+                    let (sin, cos) = l.heading.sin_cos();
+                    let along = ((b.east - a.east) * sin + (b.north - a.north) * cos) / dt;
+                    Some([q.t_s, l.s - frame.s_of(q.t_s), l.left, along])
+                })
+                .collect()
+        })
+        .collect();
+    let mut with_us: Vec<(f64, f64)> = seen
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|q| q[3] > COMING_AT_MPS && q[1].abs() < 60.0 && OUR_LANES_M.contains(&q[2]))
+        .map(|q| (q[0], q[2]))
+        .collect();
+    with_us.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let left_to = |t: f64| {
+        let lo = with_us.partition_point(|q| q.0 < t - OUR_LANES_S);
+        let hi = with_us.partition_point(|q| q.0 < t + OUR_LANES_S);
+        let mut v: Vec<f64> = with_us[lo..hi].iter().map(|q| q.1).collect();
+        v.sort_by(f64::total_cmp);
+        // A second of it: not a stray point.
+        let far = v.len().checked_sub(10).map_or(0.0, |i| v[i] + 1.6);
+        far.max(OUR_SIDE_M.1)
+    };
+    for (t, at) in tracks.iter_mut().zip(&seen) {
+        let mut at = at.iter();
+        t.points.retain(|_| {
+            at.next()
+                .copied()
+                .flatten()
+                .is_none_or(|[time, _, left, along]| {
+                    !(along < -COMING_AT_MPS && left > OUR_SIDE_M.0 && left < left_to(time))
+                })
+        });
+    }
+    tracks.retain(|t| t.points.len() >= MIN_HITS);
 }
 
 /// A smooth pull of a left offset toward the nearest lane middle within
