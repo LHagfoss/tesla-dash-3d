@@ -10,6 +10,25 @@ use std::path::Path;
 pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 576;
 
+/// Where Core ML keeps what it made of this model. It goes by the file's
+/// name, so a newer model under the same name gets a place of its own, or
+/// the old one runs on.
+#[cfg(target_os = "macos")]
+fn cache_for(file: &Path) -> Result<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    std::fs::read(file)
+        .with_context(|| format!("reading {}", file.display()))?
+        .hash(&mut hash);
+    let all = file.with_extension("coreml-cache");
+    let this = all.join(format!("{:016x}", hash.finish()));
+    if !this.is_dir() && all.is_dir() {
+        std::fs::remove_dir_all(&all)?;
+    }
+    std::fs::create_dir_all(&this)?;
+    Ok(this)
+}
+
 pub struct Quick {
     session: Session,
     input: Vec<f32>,
@@ -35,7 +54,7 @@ impl Quick {
                 .with_model_format(ModelFormat::MLProgram)
                 .with_compute_units(units)
                 .with_static_input_shapes(true)
-                .with_model_cache_dir(file.with_extension("coreml-cache").display())
+                .with_model_cache_dir(cache_for(file)?.display())
                 .build()
                 .error_on_failure()])
         };
