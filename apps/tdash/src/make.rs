@@ -160,6 +160,14 @@ fn recipe(drive_dir: &Path, end: f64) -> Vec<Step> {
             &[&["ground", "DRIVE"]],
             false,
         ),
+        step(
+            "horizon",
+            1,
+            vec![From::Footage, file(BOXES), file(CAMS), file(POSES)],
+            "stages/horizon/horizon.json",
+            &[&["horizon", "DRIVE"]],
+            false,
+        ),
     ];
     let mut t = 0.0;
     while t + TAIL_S < end {

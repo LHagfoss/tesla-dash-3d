@@ -1,5 +1,35 @@
 # Splats of the surroundings (M5)
 
+## Far off: trees and clouds (`tdash horizon`, 2026-12-11)
+
+Past the splats there was flat grey. Now every 60 m of the drive has a
+picture of what lies all round (2880x208, -4 to +22 degrees), hung behind
+everything by the viewer (`apps/viewer/src/horizon.rs`), one fading into the
+next. Each is made of the frames within 100 m either way, all six cameras,
+aimed at points 500 m off: what is close slides past and drops out.
+
+| Check (day drive) | Result |
+|---|---|
+| Whole drive | 97 pictures, about 8 min on the slow cores, 54 MB |
+
+What it took:
+
+- Cameras do not agree on the sky: each is brought to the viewer's sky per
+  channel, after undoing its lens's own shading (found from the sky itself).
+  Without that the front camera stood out as a rectangle.
+- The middle third by brightness per camera, then the cameras blended by how
+  far from its edge each saw the spot. The middle value of everything at once
+  jumped from camera to camera.
+- On the banked bridge the horizon came out tilted by 2 degrees. `tilt`
+  levels it, but only where at least half the horizon lies on one line and
+  the answer is within reach: at 35 % it took a row of trees for the horizon
+  (184 s) and lifted them into the sky.
+- The viewer's fog takes the colour of the land under the horizon; in the
+  sky's grey it left a pale strip across the trees.
+
+Limits: overcast drives only; trees close by at a standstill smear; nearby
+woods are seen twice, sharp as splats and soft behind them.
+
 ## Empty places (2026-12-11)
 
 Beside the road the photo road showed three wrong things: barriers lay flat

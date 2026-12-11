@@ -5,7 +5,8 @@ replace what is stale instead of appending a log.
 
 Updated: 2026-12-11. `main` is the checkpoint of 2026-12-10; on top of it
 wait stacked pull requests, merged only with the user's OK: 5 (smooth
-jumping), 6 (cars), 7 (empty places), 8 (`tdash make`), then car colours and kinds.
+jumping), 6 (cars), 7 (empty places), 8 (`tdash make`), 9 (car colours and
+kinds), then the trees and clouds far off.
 
 ## Where we are
 
@@ -30,6 +31,7 @@ in order (`tdash make <drive>` runs whatever is out of date):
 | Car colours, traffic lights | `tdash paint <drive>`, `tdash lights <drive>` (again after every `objects`) | |
 | What stands beside the road | `tdash relief <drive>` (40 min; `--again`: seconds) | `crates/splat/REPORT.md` |
 | Photo road, walls | `tdash ground <drive>` (8 min; uses the poses and the relief) | `crates/splat/REPORT.md` |
+| Trees and clouds far off | `tdash horizon <drive>` (8 min) | same |
 | Street splats | `scripts/splat-drive.sh <drive>` (about 40 min a 30 s window, quiet) | same |
 | Check | `tdash check <drive>` | |
 | Viewer | `cargo run -p tdash-viewer -- <drive> --start <s>` | `apps/viewer/REPORT.md` |
@@ -45,7 +47,8 @@ same 20 stills every time) and `tdash road <drive>`.
 ## Next
 
 1. Merge the pull requests, then polish the whole drive again (a rented
-   GPU; `clips/whole.mp4` still shows the old cars and bridge).
+   GPU; `clips/whole.mp4` still shows the old cars, bridge
+   and grey sky).
 2. **Cars**: 20 % of the front camera's boxes have no car behind them, see
    `crates/perceive/REPORT.md`.
 3. A drive of the user's own (needs their OK and the open questions below).
