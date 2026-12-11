@@ -221,13 +221,12 @@ fn spawn(
 ) {
     let road = road_cells(&replay, grid.cell_m);
     let mut cells = fill(shape(&smoothed(&grid.cells), &road), FILL_PASSES);
-    // Where the splats show the street, only the ground's colour is left.
-    for (&(i, j), c) in &mut cells {
+    // Where the splats show the street, the land's colour is better (see
+    // `horizon.rs`).
+    cells.retain(|&(i, j), _| {
         let at = |k: i64| (k as f64 + 0.5) * f64::from(grid.cell_m);
-        if real.covers(at(i), at(j)) {
-            c.height = 0.0;
-        }
-    }
+        !real.covers(at(i), at(j))
+    });
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 1.0,
