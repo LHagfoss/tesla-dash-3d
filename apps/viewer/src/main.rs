@@ -25,6 +25,7 @@ mod scene;
 mod splats;
 mod surround;
 mod video;
+mod walls;
 
 use anyhow::{Result, anyhow, bail};
 use bevy::app::ScheduleRunnerPlugin;
@@ -402,6 +403,7 @@ fn main() -> Result<()> {
         .insert_resource(objects)
         .insert_resource(real)
         .insert_resource(groundcam::FrontMasks::load(&args.drive))
+        .add_plugins(walls::WallsPlugin::new(&args.drive))
         .add_plugins((
             prefs::PrefsPlugin,
             scene::ScenePlugin,
