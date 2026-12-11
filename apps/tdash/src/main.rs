@@ -550,7 +550,14 @@ fn main() -> Result<()> {
             let opts = tdash_splat::CleanOptions::default();
             let found = tdash_calib::load(&drive);
             let poses = found.as_ref().map(|(_, p)| p);
-            let (kept, total) = tdash_splat::clean(&window, &input, &track, poses, &opts)?;
+            // Not there before the first `tdash ground`.
+            use tdash_splat::ground;
+            let ground = drive.join(ground::STAGE_DIR).join(ground::MANIFEST_FILE);
+            let walls = std::fs::read(&ground)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<ground::Manifest>(&b).ok())
+                .map_or(Vec::new(), |m| m.walls);
+            let (kept, total) = tdash_splat::clean(&window, &input, &track, poses, &walls, &opts)?;
             eprintln!(
                 "splat: kept {kept} of {total} splats ({:.0} %)",
                 100.0 * kept as f64 / total.max(1) as f64

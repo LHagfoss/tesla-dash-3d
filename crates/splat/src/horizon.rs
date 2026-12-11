@@ -63,7 +63,7 @@ const TILT_DEG: f64 = 4.0;
 const LEVEL_SHARE: f64 = 0.5;
 const LEVEL_DEG: f64 = 0.8;
 /// As much is enough for a tilt this close to the last picture's, degrees.
-const LIKE_SHARE: f64 = 0.35;
+const LIKE_SHARE: f64 = 0.45;
 const LIKE_DEG: f64 = 1.0;
 /// A frame shows the sky's brightness if this share of it is open sky.
 const SKY_SHARE: f32 = 0.03;
@@ -728,8 +728,8 @@ mod tests {
             |got: Option<[f64; 2]>| got.is_some_and(|g| (g[0] - t[0]).hypot(g[1] - t[1]) < 1.1);
         assert!(near(tilt(&scene(t, 0.9), [0.0; 2])));
         // Too little of it, unless the last picture was tilted alike.
-        assert_eq!(tilt(&scene(t, 0.4), [0.0; 2]), None);
-        assert!(near(tilt(&scene(t, 0.4), [2.25, -1.5])));
+        assert_eq!(tilt(&scene(t, 0.47), [0.0; 2]), None);
+        assert!(near(tilt(&scene(t, 0.47), [2.25, -1.5])));
     }
 
     #[test]

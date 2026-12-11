@@ -125,6 +125,18 @@ const WIDE_FADE_M: f32 = 14.0;
 
 /// Ground is hidden by a wall from this far behind its line on, metres.
 const WALL_BACK_M: f64 = 0.35;
+/// Past a wall the cameras see ground at a glance, over its top, and lower
+/// than the road's: streaks. From this near to this far behind its line only
+/// the colour of that is used, not the picture.
+const PAST_M: std::ops::Range<f64> = 0.6..80.0;
+/// Past a bridge's left side lies the other carriageway, where traffic
+/// drives on the right: the coarse ground stays over that far, then fades.
+/// Past its right side there is none at all: what shows is the land far off.
+const PAST_LEFT_M: std::ops::Range<f64> = 24.0..30.0;
+/// What such a cell counts for in the coarse ground.
+const PAST_SURE: f32 = 0.01;
+/// Side of the cells in which what lies past a wall is kept, metres.
+const PAST_CELL_M: f64 = 0.5;
 
 /// Sharper views win this steeply (power of the pixels per metre, which
 /// counts only up to `Grid::sharp_ppm`: more pixels than cells add nothing, and
@@ -310,6 +322,8 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         eprintln!("ground: {} stretches of wall", canvases.len());
     }
 
+    let past = Past::of(canvases.iter().map(|c| &c.wall));
+
     let started = Instant::now();
     let mut tiles: HashMap<(i32, i32), Tile> = HashMap::new();
     let mut wide: HashMap<(i32, i32), Tile> = HashMap::new();
@@ -394,7 +408,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
                 );
             }
             let here = track.at(now);
-            flush(&mut tiles, &mut written, &tiles_dir, |key, tile| {
+            flush(&mut tiles, &mut written, &tiles_dir, &past, |key, tile| {
                 tile.touched < now - 2.0 && tile_distance(key, &here) > FLUSH_M
             })?;
         }
@@ -402,7 +416,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
             f.close();
         }
     }
-    flush(&mut tiles, &mut written, &tiles_dir, |_, _| true)?;
+    flush(&mut tiles, &mut written, &tiles_dir, &past, |_, _| true)?;
     if written.is_empty() {
         bail!("no ground was seen");
     }
@@ -413,7 +427,7 @@ pub fn build(drive_dir: &Path, drive: &Drive, track: &Track, opts: &Options) -> 
         tile_px: TILE_PX,
         tile_m: TILE_M,
         tiles: list,
-        wide: write_wide(&wide, &wide_dir)?,
+        wide: write_wide(&wide, &wide_dir, &past)?,
         walls: walls::write(&canvases, &part.join(walls::DIR))?,
     };
     let old = fs::read(out.join(MANIFEST_FILE))
@@ -953,12 +967,63 @@ fn tile_distance(key: &(i32, i32), pose: &Pose) -> f64 {
     (e - pose.east).hypot(n - pose.north)
 }
 
+/// The ground past walls, and how much of the coarse ground stays there.
+#[derive(Default)]
+pub(crate) struct Past(HashMap<(i32, i32), f32>);
+
+impl Past {
+    pub(crate) fn of<'a>(walls: impl Iterator<Item = &'a Wall>) -> Past {
+        let mut cells = HashMap::new();
+        for wall in walls {
+            let mut back = PAST_M.start;
+            while back < PAST_M.end {
+                let stays = if wall.left {
+                    let fade = PAST_LEFT_M.end - PAST_LEFT_M.start;
+                    ((PAST_LEFT_M.end - back) / fade).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                for [e, n, _] in wall.spots(back) {
+                    let cell = cells.entry(Past::cell(e, n)).or_insert(stays);
+                    *cell = cell.max(stays);
+                }
+                back += PAST_CELL_M / 2.0;
+            }
+        }
+        Past(cells)
+    }
+
+    fn cell(east: f64, north: f64) -> (i32, i32) {
+        (
+            (east / PAST_CELL_M).floor() as i32,
+            (north / PAST_CELL_M).floor() as i32,
+        )
+    }
+
+    /// Whether a place, metres, is.
+    pub(crate) fn at(&self, east: f64, north: f64) -> bool {
+        self.0.contains_key(&Past::cell(east, north))
+    }
+
+    /// The same of a tile's cell, of `px` a side: how much stays there.
+    fn tile(&self, key: (i32, i32), i: usize, px: usize) -> Option<f32> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let at = |k: usize| (k as f64 + 0.5) / px as f64;
+        let east = (f64::from(key.0) + at(i % px)) * TILE_M;
+        let north = (f64::from(key.1) + 1.0 - at(i / px)) * TILE_M;
+        self.0.get(&Past::cell(east, north)).copied()
+    }
+}
+
 /// Writes and drops the tiles `done` picks. A tile written before (the path
 /// came back past it) keeps whichever of the two saw each cell better.
 fn flush(
     tiles: &mut HashMap<(i32, i32), Tile>,
     written: &mut HashMap<(i32, i32), ()>,
     dir: &Path,
+    past: &Past,
     done: impl Fn(&(i32, i32), &Tile) -> bool,
 ) -> Result<()> {
     let keys: Vec<(i32, i32)> = tiles
@@ -967,7 +1032,12 @@ fn flush(
         .map(|(k, _)| *k)
         .collect();
     for key in keys {
-        let tile = tiles.remove(&key).expect("listed");
+        let mut tile = tiles.remove(&key).expect("listed");
+        for (i, a) in tile.acc.iter_mut().enumerate() {
+            if a[3] > 0.0 && past.tile(key, i, TILE_PX).is_some() {
+                *a = [0.0; 4];
+            }
+        }
         let path = dir.join(format!("{}_{}.png", key.0, key.1));
         let mut rgba = to_rgba(&tile.acc);
         if written.contains_key(&key)
@@ -1002,7 +1072,7 @@ fn flush(
 /// The coarse ground as tiles without holes: what no camera saw, or saw
 /// badly, takes the colour of what lies around it, and past the last cell
 /// seen it fades out. Returns the tiles written.
-fn write_wide(tiles: &HashMap<(i32, i32), Tile>, dir: &Path) -> Result<Vec<[i32; 2]>> {
+fn write_wide(tiles: &HashMap<(i32, i32), Tile>, dir: &Path, past: &Past) -> Result<Vec<[i32; 2]>> {
     let mut keys: Vec<(i32, i32)> = tiles
         .keys()
         .flat_map(|&(i, j)| (-1..=1).flat_map(move |a| (-1..=1).map(move |b| (i + a, j + b))))
@@ -1011,7 +1081,7 @@ fn write_wide(tiles: &HashMap<(i32, i32), Tile>, dir: &Path) -> Result<Vec<[i32;
     keys.dedup();
     let mut out = Vec::new();
     for key in keys {
-        let rgba = wide_tile(key, tiles);
+        let rgba = wide_tile(key, tiles, past);
         if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
             continue;
         }
@@ -1023,7 +1093,7 @@ fn write_wide(tiles: &HashMap<(i32, i32), Tile>, dir: &Path) -> Result<Vec<[i32;
     Ok(out)
 }
 
-fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
+fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>, past: &Past) -> Vec<u8> {
     let n = WIDE.px;
     let side = 3 * n;
     // This tile and its neighbours, rows north first: colour times how sure
@@ -1036,7 +1106,10 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
             let Some(tile) = tiles.get(&k) else { continue };
             for (i, a) in tile.acc.iter().enumerate().filter(|(_, a)| a[3] > 0.0) {
                 let c = [0, 1, 2].map(|k| a[k] / a[3]);
-                let sure = ((a[3] / WIDE_SURE).min(1.0) * ground_like(c)).max(0.004);
+                let mut sure = ((a[3] / WIDE_SURE).min(1.0) * ground_like(c)).max(0.004);
+                if past.tile(k, i, n).is_some() {
+                    sure *= PAST_SURE;
+                }
                 let fills = GREY_FILLS + (1.0 - GREY_FILLS) * colourful(c);
                 let c = asphalt(c);
                 let k = (dj * n + i / n) * side + di * n + i % n;
@@ -1129,7 +1202,8 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
         .flat_map(|i| {
             let at = (n + i / n) * side + n + i % n;
             let c = below[at].map(|v| v.round().clamp(0.0, 255.0) as u8);
-            [c[0], c[1], c[2], (alpha.1[at][0] * 255.0).round() as u8]
+            let stays = alpha.1[at][0] * past.tile(key, i, n).unwrap_or(1.0);
+            [c[0], c[1], c[2], (stays * 255.0).round() as u8]
         })
         .collect()
 }
@@ -1289,6 +1363,29 @@ fn read_rgba(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ground_past_a_wall() {
+        // A wall going north at 2 m east, on our right.
+        let wall = Wall {
+            posts: (0..17).map(|k| [2.0, k as f32, 0.9]).collect(),
+            left: false,
+        };
+        let past = Past::of([wall].iter());
+        let cell = |east: f64, north: f64| {
+            let px = WIDE.px as f64;
+            let at = |v: f64| ((v / TILE_M).rem_euclid(1.0) * px) as usize;
+            let key = (
+                (east / TILE_M).floor() as i32,
+                (north / TILE_M).floor() as i32,
+            );
+            past.tile(key, (WIDE.px - 1 - at(north)) * WIDE.px + at(east), WIDE.px)
+        };
+        assert_eq!((cell(5.0, 8.0), cell(30.0, 8.0)), (Some(0.0), Some(0.0)));
+        for east in [1.0, -5.0, 90.0] {
+            assert_eq!(cell(east, 8.0), None);
+        }
+    }
     use tdash_perceive::rig::Lens;
 
     fn front() -> Cam {
@@ -1368,7 +1465,7 @@ mod tests {
         let c = [40.0, 120.0, 60.0].map(|v: f32| v * 2.0);
         tile.acc[WIDE.px * WIDE.px / 2 + WIDE.px / 2] = [c[0], c[1], c[2], 2.0];
         let tiles = HashMap::from([((0, 0), tile)]);
-        let rgba = wide_tile((0, 0), &tiles);
+        let rgba = wide_tile((0, 0), &tiles, &Past::default());
         let (px, _) = rgba.as_chunks::<4>();
         // Around it: its colour, opaque.
         for p in px.iter().filter(|p| p[3] > 0) {
@@ -1376,7 +1473,7 @@ mod tests {
         }
         assert_eq!(px[WIDE.px * WIDE.px / 2 + WIDE.px / 2][3], 255);
         // A neighbour takes the colour over the border, and fades.
-        let next = wide_tile((1, 0), &tiles);
+        let next = wide_tile((1, 0), &tiles, &Past::default());
         let (px, _) = next.as_chunks::<4>();
         assert!(px.iter().any(|p| p[3] > 0) && px.iter().any(|p| p[3] == 0));
     }

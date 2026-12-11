@@ -570,6 +570,8 @@ struct Cues {
     /// Metres the box spans top to bottom per metre away, if its top is in
     /// view.
     span: Option<f32>,
+    /// Angle between the box's sides, radians.
+    wide: f32,
     /// Height of the box's middle above the road, metres, for objects up
     /// on poles.
     elev: Option<f32>,
@@ -591,6 +593,11 @@ fn cues(cam: &Cam, t: f64, b: [f32; 4], class: Class) -> Option<Cues> {
         aside: bottom.aside,
         size: span.map(|s| height_of(class).0 / s),
         span,
+        wide: {
+            let v = (y0 + y1) / 2.0;
+            let (l, r) = (cam.look(t, x0, v).dir, cam.look(t, x1, v).dir);
+            (l.0 * r.0 + l.1 * r.1).clamp(-1.0, 1.0).acos()
+        },
         elev: None,
     })
 }
@@ -618,6 +625,7 @@ fn cues_up(cam: &Cam, t: f64, b: [f32; 4], class: Class) -> Option<Cues> {
         aside: 0.0,
         size: Some(range),
         span: None,
+        wide,
         elev: Some(cam.mount.pos.z + range * mid.rise),
     })
 }
@@ -987,6 +995,7 @@ fn measure(cam: &Cam, ci: usize, p: &Placed, pose: &Pose) -> Option<Meas> {
         cue: p.class.on_ground().then_some(Cue {
             ground: cue_ground,
             span: q.span,
+            wide: (!cut).then_some(q.wide),
             push,
             across,
         }),

@@ -72,11 +72,12 @@ const MODELS: [(&str, usize); 6] = [
 /// this, metres.
 const PICKUP_MAX_M: f32 = 2.2;
 
-/// Which of [`MODELS`] a vehicle is drawn as, by its class and height.
+/// Which of [`MODELS`] a vehicle is drawn as, by its class and height:
+/// between a saloon's and an SUV's, some of each.
 fn model_for(t: &ObjectTrack) -> Option<usize> {
     let h = t.size_or_default().2;
     Some(match t.class {
-        Class::Car if h < 1.53 || (h < 1.6 && t.id % 2 == 0) => usize::from(t.id % 5 == 0),
+        Class::Car if h < 1.47 || (h < 1.56 && t.id % 2 == 0) => usize::from(t.id % 10 == 0),
         Class::Car if h < 1.85 => 2,
         Class::Car if h < PICKUP_MAX_M => 3,
         Class::Car => 4,
