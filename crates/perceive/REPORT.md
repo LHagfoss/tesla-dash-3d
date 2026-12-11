@@ -343,4 +343,14 @@ front camera:
   dropped: cutting tracks where two stand in one place; most of those are
   real cars in a queue, a little off (missed up to 6.5 %).
 
+- The oncoming queue at 108-120 s came by faster than the first pass dared to
+  believe (22 m/s and more, a car every half second), so it passed the boxes
+  of one car on to the next and dropped the bits as too short. A second pass
+  takes only those bits again and starts them at an oncoming speed
+  (`again` in `src/kalman.rs`): missed 5.6 to 5.0 %, 608 tracks to 662, no
+  more ghosts. Starting every track so was what failed before.
+- `tdash cars` called a car beside us a ghost when the picture's edge cut it:
+  it is judged now by the part that shows, from any camera. Ghosts at 6-15 m
+  were 19 %, and are 1.5 %.
+
 Left: a few bushes and rails taken for vehicles.
