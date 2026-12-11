@@ -70,6 +70,8 @@ pub(crate) struct Grid {
     /// Weight fades to nothing over the last this many metres of a reach.
     fade_m: f64,
     min_weight: f32,
+    /// What dark ground that may be hidden weighs besides.
+    hidden_dark: f32,
 }
 
 impl Grid {
@@ -88,6 +90,7 @@ const SHARP: Grid = Grid {
     min_ppm: 3.0,
     fade_m: 5.0,
     min_weight: 1e-5,
+    hidden_dark: 1.0,
 };
 
 /// The verges and what lies past them, coarse (20 cm cells): the right
@@ -101,6 +104,7 @@ const WIDE: Grid = Grid {
     min_ppm: 0.4,
     fade_m: 10.0,
     min_weight: 1e-8,
+    hidden_dark: 1e-4,
 };
 /// A coarse cell is sure of its colour at this total weight; below it, it
 /// takes some of its neighbourhood's.
@@ -109,6 +113,8 @@ const WIDE_SURE: f32 = 0.004;
 /// it, and under a grey sky it is darker than any ground: colours up to the
 /// first brightness count for nothing, from the second in full.
 const SMEAR_LUMA: [f32; 2] = [64.0, 96.0];
+/// The same for ground that something may hide.
+const HIDDEN_LUMA: [f32; 2] = [90.0, 120.0];
 /// Sharp cells of at least this weight were seen from near by, where there
 /// is no smear.
 const NEAR_WEIGHT: f32 = 0.3;
@@ -163,6 +169,11 @@ const FULL_WEIGHT: f32 = 0.03;
 const SOFT_CELLS: f32 = 14.0;
 /// Colour weaker than this (strongest less weakest channel) is tint.
 const TINT_MAX: f32 = 18.0;
+/// On ground at least this bright; on darker, weaker colour is still some.
+const TINT_LUMA: f32 = 100.0;
+/// What a grey coarse cell adds to the colour of the unseen ground around
+/// it, next to a green one: past the verge there is seldom more road.
+const GREY_FILLS: f32 = 0.15;
 /// Tiles this far from the car, and not touched for a while, are written.
 const FLUSH_M: f64 = 90.0;
 
@@ -907,7 +918,14 @@ fn observe(
             if weight < grid.min_weight {
                 continue;
             }
-            out.push(((r * px + c) as u32, bilinear(rgb, w, u, v), weight * clear));
+            let colour = bilinear(rgb, w, u, v);
+            let weight = if clear < 1.0 {
+                let lit = ramp(luma(colour), HIDDEN_LUMA);
+                weight * clear * (grid.hidden_dark + (1.0 - grid.hidden_dark) * lit)
+            } else {
+                weight
+            };
+            out.push(((r * px + c) as u32, colour, weight));
         }
     }
     out
@@ -1009,16 +1027,19 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
     // This tile and its neighbours, rows north first: colour times how sure
     // it is, and that.
     let mut base = vec![[0.0f32; 4]; side * side];
+    let mut fill = base.clone();
     for di in 0..3usize {
         for dj in 0..3usize {
             let k = (key.0 + di as i32 - 1, key.1 + 1 - dj as i32);
             let Some(tile) = tiles.get(&k) else { continue };
             for (i, a) in tile.acc.iter().enumerate().filter(|(_, a)| a[3] > 0.0) {
                 let c = [0, 1, 2].map(|k| a[k] / a[3]);
-                let sure = ((a[3] / WIDE_SURE).min(1.0) * ground_like(c)).max(0.01);
+                let sure = ((a[3] / WIDE_SURE).min(1.0) * ground_like(c)).max(0.004);
+                let fills = GREY_FILLS + (1.0 - GREY_FILLS) * colourful(c);
                 let c = asphalt(c);
-                base[(dj * n + i / n) * side + di * n + i % n] =
-                    [c[0] * sure, c[1] * sure, c[2] * sure, sure];
+                let k = (dj * n + i / n) * side + di * n + i % n;
+                base[k] = [c[0] * sure, c[1] * sure, c[2] * sure, sure];
+                fill[k] = base[k].map(|v| v * fills);
             }
         }
     }
@@ -1046,7 +1067,7 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
 
     // Averages of ever larger squares, then back down: a cell not sure of
     // its colour takes the rest from the square it lies in.
-    let mut levels = vec![(side, base)];
+    let mut levels = vec![(side, fill)];
     while levels.last().is_some_and(|l| l.0 % 2 == 0) {
         let (s, l) = levels.last().expect("at least the first");
         let h = s / 2;
@@ -1071,6 +1092,7 @@ fn wide_tile(key: (i32, i32), tiles: &HashMap<(i32, i32), Tile>) -> Vec<u8> {
             .collect();
         levels.push((h, next));
     }
+    levels[0].1 = base;
     let (mut s, mut below) = {
         let (s, l) = levels.pop().expect("at least the first");
         let mut sum = [0.0f32; 4];
@@ -1131,17 +1153,37 @@ fn smooth(l: &[[f32; 3]], s: usize, x: usize, y: usize) -> [f32; 3] {
 /// Faint colour is the lenses' tint, which changes across the picture, on a
 /// grey road: it goes. Grass, kerb stones and yellow paint keep theirs.
 fn asphalt(c: [f32; 3]) -> [f32; 3] {
-    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
-    let chroma = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
-    let u = ((chroma - TINT_MAX) / TINT_MAX).clamp(0.0, 1.0);
-    let keep = 0.2 + 0.8 * u * u * (3.0 - 2.0 * u);
+    let luma = luma(c);
+    let keep = 0.2 + 0.8 * colourful(c);
     c.map(|v| luma + (v - luma) * keep)
+}
+
+/// From nothing for greys to one for grass and paint; the darker, the less
+/// colour it takes.
+fn colourful(c: [f32; 3]) -> f32 {
+    let luma = luma(c);
+    let chroma = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+    // Blue in the dark is the sky's on a shadowed road.
+    let least = if c[1] > c[2] {
+        TINT_MAX * (luma / TINT_LUMA).clamp(0.4, 1.0)
+    } else {
+        TINT_MAX
+    };
+    let u = ((chroma - least) / least).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
 }
 
 /// How far a colour is from being a smear of something that stands up.
 fn ground_like(c: [f32; 3]) -> f32 {
-    let luma = (c[0] + 2.0 * c[1] + c[2]) / 4.0;
-    ((luma - SMEAR_LUMA[0]) / (SMEAR_LUMA[1] - SMEAR_LUMA[0])).clamp(0.0, 1.0)
+    ramp(luma(c), SMEAR_LUMA)
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    (c[0] + 2.0 * c[1] + c[2]) / 4.0
+}
+
+fn ramp(v: f32, [from, to]: [f32; 2]) -> f32 {
+    ((v - from) / (to - from)).clamp(0.0, 1.0)
 }
 
 /// How many cells each is from the nearest that was not seen.
@@ -1200,7 +1242,8 @@ fn to_rgba(acc: &[[f32; 4]]) -> Vec<u8> {
         out[i * 4 + 3] = ((a[3] / FULL_WEIGHT).min(1.0) * ground * 255.0).round() as u8;
         have[i] = true;
     }
-    let edge = from_hole(&have, n);
+    let solid: Vec<bool> = out.as_chunks::<4>().0.iter().map(|p| p[3] > 40).collect();
+    let edge = from_hole(&solid, n);
     for (p, d) in out.as_chunks_mut::<4>().0.iter_mut().zip(edge) {
         let a = (d / SOFT_CELLS).min(1.0);
         p[3] = (f32::from(p[3]) * a * a * (3.0 - 2.0 * a)) as u8;
