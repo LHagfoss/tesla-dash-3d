@@ -251,6 +251,22 @@ enum Command {
         /// Brush's export, e.g. <window>/export_20000.ply
         input: PathBuf,
     },
+    /// Training pairs for the picture model: what the cameras saw, and where
+    /// the viewer must stand to draw the same (`tdash-viewer --eyes`)
+    Pairs {
+        drive: PathBuf,
+        /// Drive time to start at, seconds
+        #[arg(long)]
+        from: f64,
+        #[arg(long, default_value_t = 30.0)]
+        secs: f64,
+        /// Frames per second per camera
+        #[arg(long, default_value_t = 2.5)]
+        rate: f64,
+        /// Folder to write
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// How closely a trained splat matches the views kept back from training
     SplatScore {
         /// The window folder
@@ -433,6 +449,21 @@ fn main() -> Result<()> {
                 whole,
             };
             tdash_splat::prep(&drive, &d, &track, &opts)?;
+            Ok(())
+        }
+        Command::Pairs {
+            drive,
+            from,
+            secs,
+            rate,
+            out,
+        } => {
+            let d = ingest::read_drive(&drive)?;
+            let samples = ingest::read_telemetry(&drive)?;
+            let track = tdash_core::track::Track::from_samples(&samples);
+            let opts = tdash_splat::pairs::Options { from, secs, rate };
+            let n = tdash_splat::pairs::run(&drive, &d, &track, &opts, &out)?;
+            eprintln!("pairs: {n} pictures into {}", out.display());
             Ok(())
         }
         Command::SplatScore { window, eval } => {

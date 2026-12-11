@@ -44,8 +44,10 @@ Record a decision here in one line and its reasoning in `docs/decisions/`
 - dashsplat is a reference, not a dependency or a base to fork (see below).
 - All Rust: one Cargo workspace, the `tdash` CLI and a Bevy viewer sharing
   `crates/core` (`docs/decisions/0001`).
-- Diffusion is inference only: a fast pretrained one-step model polishes
-  rendered frames as the last layer; no training (`docs/decisions/0002`).
+- A fast pretrained one-step model polishes
+  rendered frames as the last layer (`docs/decisions/0002`).
+- We train our own picture model on pairs of our drawing and the real camera
+  frame, on a rented GPU (`docs/decisions/0006`).
 - Lanes, road edges and the lead car come from openpilot's driving model
   (MIT) on the front camera, warped to its virtual camera (`docs/decisions/0003`).
 - The scene is flat: the road under the car is height zero, and the photo road

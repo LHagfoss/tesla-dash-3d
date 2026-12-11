@@ -34,6 +34,7 @@ pub mod ground;
 pub mod horizon;
 pub mod lights;
 pub mod paint;
+pub mod pairs;
 pub mod refs;
 pub mod relief;
 pub mod walls;
